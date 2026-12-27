@@ -29,6 +29,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --review-from review.json
     jvide --review-from review.json --lines 50: --limit-per-file 10
     jvide --review-from a.json --review-from b.json --unique-by line --sort-review asc --print-review
+    jvide --review-from a.json --review-from b.json --review-op subtract --compare-by line
+    jvide --review-from review.json --repeated-by line --print-locations
     jvide --review-from review.json --items 51:100 --print-paths
     jvide --git-changes --staged --print-review | jvide --review-from -
     jvide --git-changes --staged --print-locations -0 | jvide --locations-from - -0
@@ -85,7 +87,14 @@ On replay, use path, glob, line or per-file limits to open a smaller
 page, e.g. to fit system argument limits. All files are checked first.
 Repeat --review-from to combine reviews of the same kind in order.
 Use --items FIRST:LAST to select original item numbers across inputs
-(1-based, inclusive). Exclusions take priority. Use --unique-items
+(1-based, inclusive). Exclusions take priority.
+After filtering, --review-op intersect keeps groups present in every
+input, subtract keeps groups only in the first input and xor keeps
+groups present in an odd number of inputs. Use --compare-by to choose
+item (default), position, line or file. All rows in a group survive
+together, including multiple occurrences from a single review.
+Use --repeated-by or --single-by to keep groups with multiple rows
+or exactly one row respectively, before deduplication. Use --unique-items
 (--unique-by item) for identical records, or group by position, line
 or file. Keep the first surviving record per group unless --keep-last
 is set. Then optionally sort by path bytes, line and byte column with
@@ -202,7 +211,7 @@ import sys
 import unicodedata
 import venv
 from bisect import bisect_right
-from collections import deque
+from collections import Counter, deque
 from contextlib import closing, contextmanager, nullcontext
 from fnmatch import fnmatchcase
 from io import BytesIO
@@ -1402,11 +1411,15 @@ def decode_review(raw):
     return files, items, git
 
 
+REVIEW_KEYS = {"item": 6, "position": 3, "line": 2, "file": 1}
+
+
 def read_reviews(sources):
     remaining = PATH_LIST_BYTES
     files, items, indices = [], [], {}
+    origins = []
     git = None
-    for source in sources:
+    for origin, source in enumerate(sources):
         with input_stream(source) as stream:
             raw = stream.read(remaining + 1)
         remaining -= len(raw)
@@ -1430,27 +1443,54 @@ def read_reviews(sources):
         for row in rows:
             row[0] = mapping[row[0]]
             items.append(row)
+            origins.append(origin)
     paths, expected = zip(*files)
     verified = verify_review(paths, items, git, expected)
-    return files, items, git, list(verified)
+    return files, list(zip(origins, items)), git, list(verified)
 
 
-def select_review(args, scope, files, items, verified):
+def compare_reviews(args, rows):
+    # Count distinct inputs, never occurrences within one input. A review
+    # emptied by an earlier filter still participates in the intersection.
+    width = REVIEW_KEYS[args.compare_by or "item"]
+    members = {}
+    for origin, item in rows:
+        members.setdefault(tuple(item[:width]), set()).add(origin)
+
+    def keep(sources):
+        if args.review_op == "intersect":
+            return len(sources) == len(args.review_from)
+        if args.review_op == "subtract":
+            return sources == {0}
+        return len(sources) % 2 == 1
+
+    return [item for _, item in rows if keep(members[tuple(item[:width])])]
+
+
+def select_review(args, scope, files, rows, verified):
     # Item numbers always refer to the concatenated, unfiltered inputs.
     numbers = LineFilter(args.items, args.exclude_items)
     allowed = [scope.accepts(path) for path in verified]
-    selected = []
-    for number, item in enumerate(items, 1):
+    filtered = []
+    for number, (origin, item) in enumerate(rows, 1):
         index, line, _, count, _, _ = item
         if not allowed[index] or not numbers.accepts(number, number + 1):
             continue
         if scope.lines and not scope.lines.accepts(line, line + max(1, count)):
             continue
-        selected.append(item)
+        filtered.append((origin, item))
+    selected = compare_reviews(args, filtered) if args.review_op else [item for _, item in filtered]
+    if args.repeated_by or args.single_by:
+        width = REVIEW_KEYS[args.repeated_by or args.single_by]
+        counts = Counter(tuple(item[:width]) for item in selected)
+        if args.repeated_by:
+            selected = [item for item in selected if counts[tuple(item[:width])] > 1]
+        else:
+            selected = [item for item in selected if counts[tuple(item[:width])] == 1]
     if args.unique_by:
         # Compare prefixes of the remapped record. Preserve the order of
         # the actual survivors even when keeping the last row of a group.
-        width = {"file": 1, "line": 2, "position": 3, "item": 6}[args.unique_by]
+        width = REVIEW_KEYS[args.unique_by]
         groups = {}
         for item in reversed(selected) if args.keep_last else selected:
             groups.setdefault(tuple(item[:width]), item)
@@ -1914,10 +1954,19 @@ def main():
                         help="include these original review item numbers (1-based, repeatable)")
     parser.add_argument("--exclude-items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
                         help="omit these original review item numbers (repeatable)")
+    parser.add_argument("--review-op", choices=("intersect", "subtract", "xor"),
+                        help="compare two or more saved reviews before deduplication")
+    parser.add_argument("--compare-by", choices=REVIEW_KEYS,
+                        help="group records for --review-op (default: item)")
+    frequency = parser.add_mutually_exclusive_group()
+    frequency.add_argument("--repeated-by", choices=REVIEW_KEYS,
+                           help="retain every row of groups occurring more than once")
+    frequency.add_argument("--single-by", choices=REVIEW_KEYS,
+                           help="retain groups occurring exactly once")
     unique = parser.add_mutually_exclusive_group()
     unique.add_argument("--unique-items", dest="unique_by", action="store_const", const="item",
                         help="shorthand for --unique-by item")
-    unique.add_argument("--unique-by", choices=("item", "position", "line", "file"),
+    unique.add_argument("--unique-by", choices=REVIEW_KEYS,
                         help="keep the first matching record per group across saved reviews")
     parser.add_argument("--keep-last", action="store_true",
                         help="keep the last matching record per group when deduplicating")
@@ -1995,8 +2044,13 @@ def main():
     args = parser.parse_args()
     search = args.rg_json is not None or args.grep is not None
     filterable = search or args.git_changes or args.review_from is not None
-    if (args.items or args.exclude_items or args.unique_by or args.keep_last or args.sort_review) and not args.review_from:
-        parser.error("--items, --exclude-items, --unique-items, --unique-by, --keep-last and --sort-review require --review-from")
+    if (args.items or args.exclude_items or args.unique_by or args.keep_last or args.sort_review
+            or args.repeated_by or args.single_by or args.review_op or args.compare_by) and not args.review_from:
+        parser.error("review filters, comparisons and sorting require --review-from")
+    if args.compare_by and not args.review_op:
+        parser.error("--compare-by requires --review-op")
+    if args.review_op and len(args.review_from) < 2:
+        parser.error("--review-op requires at least two --review-from inputs")
     if args.keep_last and not args.unique_by:
         parser.error("--keep-last requires --unique-by or --unique-items")
     if (args.lines or args.exclude_lines) and not filterable:
@@ -2104,8 +2158,8 @@ def main():
             elif args.grep is not None:
                 files, metadata = scan.search(changes, output)
             elif args.review_from:
-                table, items, git, verified = read_reviews(args.review_from)
-                items = select_review(args, scope, table, items, verified)
+                table, rows, git, verified = read_reviews(args.review_from)
+                items = select_review(args, scope, table, rows, verified)
                 if args.print_review:
                     return export_review_subset(table, items, git)
                 if output is not None:

@@ -371,22 +371,23 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertEqual(self.exported(option, "--review-from", subset, "--exclude-items", ":1", status=1), b"")
             self.assertIn(b"stale", self.exported(option, *pair, "--items", "2", status=2))
 
+    @staticmethod
+    def match_event(path, line, start, end):
+        text = path.read_text().splitlines(keepends=True)[line - 1]
+        match = text.encode()[start:end].decode()
+        row = {"path": {"text": path.name}, "lines": {"text": text}, "line_number": line,
+               "submatches": [{"start": start, "end": end, "match": {"text": match}}]}
+        return json.dumps({"type": "match", "data": row}).encode() + b"\n"
+
     def test_review_grouping_and_stable_order_before_paging(self):
         second = self.cwd / "a:01"
         second.write_text("one\n")
 
-        def event(path, line, start, end):
-            text = path.read_text().splitlines(keepends=True)[line - 1]
-            match = text.encode()[start:end].decode()
-            row = {"path": {"text": path.name}, "lines": {"text": text}, "line_number": line,
-                   "submatches": [{"start": start, "end": end, "match": {"text": match}}]}
-            return json.dumps({"type": "match", "data": row}).encode() + b"\n"
-
-        later = event(self.source, 2, 3, 6)
-        early = event(self.source, 2, 0, 3)
-        first = event(self.source, 1, 0, 3)
-        short = event(self.source, 1, 0, 1)
-        other = event(second, 1, 0, 1)
+        later = self.match_event(self.source, 2, 3, 6)
+        early = self.match_event(self.source, 2, 0, 3)
+        first = self.match_event(self.source, 1, 0, 3)
+        short = self.match_event(self.source, 1, 0, 1)
+        other = self.match_event(second, 1, 0, 1)
 
         def review(data):
             return self.exported("--print-review", "--rg-json", "-", payload=data)
@@ -414,6 +415,60 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.source.write_text("changed\n")
         self.assertIn(b"stale", self.exported("--print-review", *args, "--items", "3", "--unique-by", "file",
                                               "--sort-review", "desc", payload=right, status=2))
+
+    def test_review_compare_tracks_membership_separately_from_row_counts(self):
+        second = self.cwd / "a:01"
+        second.write_text("one\n")
+
+        short = self.match_event(self.source, 1, 0, 1)
+        long = self.match_event(self.source, 1, 0, 3)
+        early = self.match_event(self.source, 2, 0, 3)
+        late = self.match_event(self.source, 2, 3, 6)
+        other = self.match_event(second, 1, 0, 1)
+
+        def review(data):
+            return self.exported("--print-review", "--rg-json", "-", payload=data)
+
+        left, right = self.home / "left", self.home / "right"
+        left.write_bytes(review(short + early + early + other))
+        right.write_bytes(review(other + long + late))
+        pair = ("--review-from", left, "--review-from", right)
+        third = review(other + short)
+        triple = (*pair, "--review-from", "-")
+        for inputs, flags, expected in (
+                (pair, ("--review-op", "intersect"), other + other),
+                (pair, ("--review-op", "subtract"), short + early + early),
+                (pair, ("--review-op", "xor", "--compare-by", "position"), early + early + late),
+                (pair, ("--review-op", "intersect", "--compare-by", "line", "--unique-by", "line",
+                        "--keep-last", "--sort-review", "desc"), late + long + other),
+                (pair, ("--repeated-by", "item", "--unique-items"), early + other),
+                (pair, ("--single-by", "position"), late),
+                (pair, ("--repeated-by", "file", "--items", "2:6", "--exclude-items", "4"), early + early + long),
+                (triple, ("--review-op", "xor"), early + early + other + other + long + late + other),
+                (triple, ("--review-op", "intersect", "--compare-by", "position", "--single-by", "item"), long),
+                (triple, ("--review-op", "subtract", "--repeated-by", "line", "--skip-per-file", "1"), early),
+                (triple, ("--review-op", "intersect", "--compare-by", "file", "--items", "1:8"), other + other + other)):
+            with self.subTest(flags=flags):
+                data = self.exported("--print-review", *inputs, *flags, payload=third if inputs == triple else b"")
+                self.assertEqual(data, review(expected))
+        self.assertEqual(self.invoke(*pair, "--review-op", "subtract", "--compare-by", "position"),
+                         json.loads(self.tty("--rg-json", "-", payload=early + early)))
+        self.assertEqual(self.locations(*pair, "--single-by", "position", "-0"), os.fsencode(self.source.name + ":2:4\0"))
+        for option in ("--print-review", "--print-locations", "--print-paths"):
+            self.assertEqual(self.exported(option, *triple, "--review-op", "intersect", "--items", ":7",
+                                           payload=third, status=1), b"")
+        # An excluded input still needs to pass all worktree checks.
+        second.write_text("outdated\n")
+        self.assertIn(b"stale", self.exported("--print-review", *pair, "--review-op", "subtract",
+                                              "--items", "1:3", status=2))
+
+    def test_review_comparison_requires_compatible_inputs(self):
+        for flags in (("--compare-by", "line"), ("--review-op", "xor"), ("--review-op", "intersect"),
+                      ("--repeated-by", "file", "--single-by", "file"), ("--repeated-by", "unknown")):
+            error = self.invoke("--review-from", "unused", *flags, ok=False)
+            self.assertNotIn("No such file", error)
+        for flag in ("--compare-by", "--single-by", "--repeated-by"):
+            self.assertIn("require --review-from", self.invoke("--git-changes", flag, "file", ok=False))
 
     def test_review_merge_rejects_conflicts_corrupt_tables_and_combined_overflow(self):
         self.git("init", "-q")
@@ -541,6 +596,13 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertEqual([row[:5] for row in json.loads(path.read_bytes())["items"]], [[0, 1, 1, count, 0]])
 
         args = ("--review-from", wide, "--review-from", short, "--review-from", wide, "--review-from", deleted)
+        self.assertEqual(self.exported("--print-review", *args, "--review-op", "intersect", status=1), b"")
+        matched = (*args, "--review-op", "intersect", "--compare-by", "position", "--unique-by", "line",
+                   "--keep-last")
+        self.assertEqual(self.exported("--print-review", *matched), deleted.read_bytes())
+        self.assertEqual(self.invoke(*matched), self.invoke("--git-changes", "--base", deleted.name))
+        self.assertEqual(self.exported("--print-review", *args, "--repeated-by", "item", "--unique-items"),
+                         wide.read_bytes())
         for extra, winner, counts in (((), wide, [2, 1, 0]), (("--keep-last",), deleted, [1, 2, 0])):
             data = self.exported("--print-review", *args, "--unique-by", "item", *extra)
             self.assertEqual([row[3] for row in json.loads(data)["items"]], counts)
