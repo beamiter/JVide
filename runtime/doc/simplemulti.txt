@@ -5,6 +5,7 @@
 *:SimpleMultiSearch* [pat]    Select matches in the buffer or a line range.
 |:SimpleMultiExtract|          Select matches or fields inside the selections.
 |:SimpleMultiSlice|            Keep selections by position, globally or per line.
+|:SimpleMultiUniqueRows|       Keep whole records by one key or all fields.
 *:SimpleMultiSkip*             Move the primary to the next unselected match.
 *:SimpleMultiFocusNext*        Cycle forward through selections, with count.
 *:SimpleMultiFocusPrev*        Cycle backward through selections, with count.
@@ -253,6 +254,44 @@ keys. Example for copying distinct matching lines to register a >
         :SimpleMultiUnique
         :SimpleMultiYank a
 <
+                                                   *:SimpleMultiUniqueRows*
+:SimpleMultiUniqueRows[!] [column]
+    Keep the first row for each distinct key in file order. Add ! to
+    keep the last row instead. The retained rows stay in file order.
+    All selected fields on a row stay together. This changes only the
+    selections. It never deletes text or moves the cursor.
+
+    With no argument, compare the selected fields of each row in order.
+    Field boundaries matter, so "a,bc" and "ab,c" are distinct when the
+    commas are separators. Labels and gaps outside the selections do
+    not count. Give a column to compare just that selected field. Count
+    from 1 on the left or -1 on the right. Tab completes column numbers.
+    Comparison uses exact bytes even with 'ignorecase'. For example,
+    x2, x02 and X2 are three different keys.
+
+    For example, the letter A occurs twice in this list >
+        甲=apple,A;1
+        乙=梨,B;2
+        丙=banana,A;3
+<
+    Skip the labels and keep the last record for each letter >
+        :SimpleMultiSearch [^=,;]\+
+        :SimpleMultiSlice line 2:
+        :SimpleMultiUniqueRows! 2
+<
+    The six fields on the last two lines remain selected. Omit ! to
+    keep the six fields on the first two lines. |:SimpleMultiUndo|
+    restores the prior selections and cursor. |:SimpleMultiAll| stays
+    within the retained fields. If the primary selection was removed,
+    the first remaining field becomes primary.
+
+    As in |:SimpleMultiSortRows|, select at least two nonempty fields
+    per row on two or more lines with equal field counts. The same
+    buffer, field count and byte limits apply. Invalid input leaves
+    the current selections and history untouched.
+    Normal-mode targets <Plug>(simplemulti-unique-rows) and
+    <Plug>(simplemulti-unique-rows-last) compare all selected fields.
+
 :[range]SimpleMultiSearch [pattern]
     Collect non-overlapping matches in the current buffer, one line at a
     time, using Vim string matching. Omit the pattern to reuse @/. Omit the
@@ -616,11 +655,16 @@ selection when supported. Clipboard reads may be asynchronous. Replacing
 the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
+simplemulti#CanUniqueRows()
 simplemulti#CanSortRows()
 simplemulti#CanTranspose()
     Check the selection counts, shape and editable state without
-    reading any text. The byte limit and result boundaries are checked
-    when applying the edit.
+    reading any text. The command checks the byte limit and field
+    boundaries before applying any change.
+simplemulti#UniqueRows([{args} [, {last}]])
+    Apply |:SimpleMultiUniqueRows|. Pass a column as a string or omit it
+    to compare all selected fields. Pass true for the last occurrence.
+    Return true on success, including an already distinct set.
 simplemulti#SortRows([{args} [, {descending}]])
     Accept the argument string of |:SimpleMultiSortRows|. For example,
     simplemulti#SortRows('-1 natural', true) sorts rows by the last

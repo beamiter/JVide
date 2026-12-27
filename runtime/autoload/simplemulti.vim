@@ -2289,8 +2289,10 @@ enddef
 export def CompleteOrder(lead: string, cmdline: string, pos: number): list<string>
   var prefix = strpart(cmdline, 0, pos - strlen(lead))
   var choices: list<string> = []
-  if prefix =~# '\mSimpleMultiSortRows!\=\s\+$'
-    choices = ['natural']
+  if prefix =~# '\mSimpleMulti\%(Sort\|Unique\)Rows!\=\s\+$'
+    if prefix =~# '\mSimpleMultiSortRows!\=\s\+$'
+      choices = ['natural']
+    endif
     if lead =~# '\m^[+-]\=\d*$'
       var shape = GridShape(EditableState())
       if !empty(shape)
@@ -2375,8 +2377,11 @@ export def CanSortRows(): bool
   return !empty(GridShape(EditableState()))
 enddef
 
-# All grid operations preserve the number of fields and the total byte
-# count. Charge each participating line once, including unselected text.
+export def CanUniqueRows(): bool
+  return !empty(GridShape(EditableState()))
+enddef
+
+# Charge each participating line once, including unselected text.
 def EditableGrid(column: number = 1): dict<any>
   var state = EditableState()
   if empty(state)
@@ -2403,7 +2408,7 @@ def EditableGrid(column: number = 1): dict<any>
     return {}
   endif
   return {rows: rows, cols: cols, key: column < 0 ? cols + column : column - 1,
-    ordered: ordered, fields: fields}
+    ordered: ordered, fields: fields, state: state}
 enddef
 
 export def Transpose(inverse: bool = false): bool
@@ -2442,6 +2447,50 @@ export def SortRows(args: string = '', descending: bool = false): bool
   endif
   var result = SortedFields(grid.fields, grid.cols, grid.key, natural, descending)
   return result !=# grid.fields && Apply(grid.ordered, 'grid', result)
+enddef
+
+# Prefix each value with its byte length. A field can contain any separator
+# and adjacent fields such as ["a", "bc"] and ["ab", "c"] must stay distinct.
+def RowKey(fields: list<string>, start: number, cols: number): string
+  var parts: list<string> = []
+  for i in range(start, start + cols - 1)
+    var value = fields[i]
+    add(parts, strlen(value) .. ':' .. value)
+  endfor
+  return join(parts, '')
+enddef
+
+export def UniqueRows(args: string = '', last: bool = false): bool
+  var column = trim(args, " \t")
+  var parsed = column ==# '' ? [1] : Decimal(column)
+  if empty(parsed)
+    echo '[SimpleMulti] Expected a selected column or no argument'
+    return false
+  endif
+  var grid = EditableGrid(parsed[0])
+  if empty(grid)
+    return false
+  endif
+  # Scan backwards for the last occurrence. Reverse only the retained
+  # row offsets so fields within a record always stay in file order.
+  var seen: dict<bool> = {}
+  var starts: list<number> = []
+  for row in range(grid.rows)
+    var start = (last ? grid.rows - row - 1 : row) * grid.cols
+    var key = column ==# '' ? RowKey(grid.fields, start, grid.cols) : grid.fields[start + grid.key]
+    if !has_key(seen, key)
+      seen[key] = true
+      add(starts, start)
+    endif
+  endfor
+  if last
+    reverse(starts)
+  endif
+  var kept: list<dict<any>> = []
+  for start in starts
+    extend(kept, grid.ordered[start : start + grid.cols - 1])
+  endfor
+  return Refine(grid.state, kept, grid.state.items[grid.state.primary])
 enddef
 
 # Matching columns belong to physical lines, not the potentially wrapped

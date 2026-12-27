@@ -40,6 +40,7 @@ command! -bang -nargs=+ SimpleMultiExtract simplemulti#Extract(<q-args>, '<bang>
 command! -bang -nargs=+ -complete=customlist,simplemulti#CompleteSlice SimpleMultiSlice simplemulti#Slice(<q-args>, '<bang>' ==# '!')
 command! -bang SimpleMultiLines simplemulti#Lines('<bang>' ==# '!')
 command! -bang SimpleMultiUnique simplemulti#Unique('<bang>' ==# '!')
+command! -bang -nargs=? -complete=customlist,simplemulti#CompleteOrder SimpleMultiUniqueRows simplemulti#UniqueRows(<q-args>, '<bang>' ==# '!')
 command! SimpleMultiLoclist simplemulti#Loclist()
 command! SimpleMultiFromLoclist simplemulti#FromLoclist()
 command! -bang -range=% -nargs=* SimpleMultiFromQuickfix simplemulti#FromQuickfix('<bang>' ==# '!', <q-args>, <line1>, <line2>)
@@ -80,6 +81,8 @@ xnoremap <silent> <Plug>(simplemulti-next) <ScriptCmd>simplemulti#SelectVisual(f
 xnoremap <silent> <Plug>(simplemulti-all) <ScriptCmd>simplemulti#SelectVisual(true)<CR>
 nnoremap <silent> <Plug>(simplemulti-lines) <Cmd>SimpleMultiLines<CR>
 nnoremap <silent> <Plug>(simplemulti-unique) <Cmd>SimpleMultiUnique<CR>
+nnoremap <silent> <Plug>(simplemulti-unique-rows) <Cmd>SimpleMultiUniqueRows<CR>
+nnoremap <silent> <Plug>(simplemulti-unique-rows-last) <Cmd>SimpleMultiUniqueRows!<CR>
 nnoremap <silent> <Plug>(simplemulti-rotate-right) <ScriptCmd>simplemulti#Rotate(string(v:count1))<CR>
 nnoremap <silent> <Plug>(simplemulti-rotate-left) <ScriptCmd>simplemulti#Rotate(string(-v:count1))<CR>
 nnoremap <silent> <Plug>(simplemulti-sort-rows) <Cmd>SimpleMultiSortRows<CR>
