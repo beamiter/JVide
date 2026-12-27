@@ -2069,6 +2069,9 @@ def PanelRender()
     help = ConfigFlag('terminal_ui', false)
       ? ' Tab 取消标记  ^B 多选  ^Q Quickfix  ^L 位置列表'
       : ' Tab unmark  ^b select  ^q qf  ^l loc  ^e preview'
+    if len(s_items) > 1
+      help = s_review.filter_hint .. help
+    endif
   elseif s_mode ==# 'list' && has_key(s_list_hooks, '_result_source') && width < 50
     help = ' Tab ^A ^D ^R ^Q ^L'
   elseif s_mode ==# 'list' && has_key(s_list_hooks, 'hint')
@@ -2156,10 +2159,9 @@ def SyncCursorLine()
   if s_panel_winid == 0 || empty(getwininfo(s_panel_winid)) || s_panel_bufnr < 0
     return
   endif
-  if empty(s_items)
-    return
-  endif
-  var bufline = s_cursor_idx - s_scroll_off + 4
+  # Returning to a zero-hit query must not leave the cursor on a
+  # blank row at the former review position.
+  var bufline = empty(s_items) ? 4 : s_cursor_idx - s_scroll_off + 4
   win_execute(s_panel_winid, 'normal! ' .. bufline .. 'G')
 enddef
 
@@ -3436,6 +3438,8 @@ def SetupReviewKeys()
   var down = SetupMarkKey('<S-Down>', '<Cmd>SimpleFinderMarkDown<CR>', active)
   var sort_key = SetupMarkKey('<S-F4>', '<ScriptCmd>SortMarks(ReviewAscending())<CR>', active, '<F16>')
   var unique_key = SetupMarkKey('<S-F6>', '<Cmd>SimpleFinderMarkUnique<CR>', active, '<F18>')
+  var repeated_key = SetupMarkKey('<S-F2>', '<Cmd>SimpleFinderMarkRepeated<CR>', active, '<F14>')
+  var single_key = SetupMarkKey('<S-F3>', '<Cmd>SimpleFinderMarkRepeated!<CR>', active, '<F15>')
   if active
     var terminal = ConfigFlag('terminal_ui', false)
     var arrows = (up ? '↑' : '') .. (down ? '↓' : '')
@@ -3443,6 +3447,8 @@ def SetupReviewKeys()
       .. (terminal ? ' 移动' : ' move')
     s_review.sort_hint = sort_key ? '  Shift-F4 ' .. (terminal ? '排序' : 'sort') : ''
     s_review.unique_key = unique_key
+    s_review.filter_hint = (repeated_key ? ' Shift-F2 ' .. (terminal ? '重复' : 'repeats') : '')
+      .. (single_key ? ' Shift-F3 ' .. (terminal ? '单次' : 'singles') : '')
   endif
 enddef
 
@@ -3524,11 +3530,11 @@ export def CompleteMarkScope(prefix: string, _line: string, _pos: number): list<
 enddef
 
 export def UniqueMarks(scope: string = 'line', last: bool = false): bool
-  if !FocusedPanel() || empty(s_review)
-    return false
-  endif
-  BeginPanelAction(0)
-  return UniqueReview(scope ==# '' ? 'line' : scope, last)
+  return FilterReviewMarks(scope, last ? 'last' : 'first')
+enddef
+
+export def RepeatedMarks(scope: string = 'line', singles: bool = false): bool
+  return FilterReviewMarks(scope, singles ? 'singles' : 'repeated')
 enddef
 
 export def Review()
@@ -5416,11 +5422,11 @@ def ClearMarks()
   ResetMarkHistory()
 enddef
 
-def RecordMarks(rows: list<dict<any>>, positions: list<number> = [], unique: string = '')
+def RecordMarks(rows: list<dict<any>>, positions: list<number> = [], scope: string = '')
   if empty(rows) || !GrepPanel()
     return
   endif
-  RecordMarkChange({rows: rows, positions: positions, unique: unique,
+  RecordMarkChange({rows: rows, positions: positions, scope: scope,
     focus: empty(s_review) ? -1 : s_cursor_idx})
 enddef
 
@@ -5553,7 +5559,12 @@ def MarkGroup(row: dict<any>, scope: string): string
     scope ==# 'position' ? max([1, row.col]) : 0])
 enddef
 
-def UniqueReview(scope: string, last: bool): bool
+def FilterReviewMarks(requested: string, action: string): bool
+  if !FocusedPanel() || empty(s_review)
+    return false
+  endif
+  BeginPanelAction(0)
+  var scope = requested ==# '' ? 'line' : requested
   if s_error !=# '' || GrepBusy() || empty(s_review)
     return false
   elseif index(MARK_SCOPES, scope) < 0
@@ -5563,36 +5574,72 @@ def UniqueReview(scope: string, last: bool): bool
   elseif !ValidGrepBuffers(s_items, 'review')
     return false
   endif
-  # A reverse scan chooses the last occurrence. Compact in the original
-  # order in either case and leave history untouched if nothing changed.
-  var seen: dict<bool> = {}
-  var duplicates: list<dict<any>> = []
+  var terminal = ConfigFlag('terminal_ui', false)
+  var unique = action ==# 'first' || action ==# 'last'
+  var singles = action ==# 'singles'
+  var groups: dict<number> = {}
+  if !unique
+    # Count snapshots, including hidden marks and the first occurrence.
+    # A mark can hold several byte ranges but contributes only one row.
+    for item in s_items
+      var key = MarkGroup(item, scope)
+      groups[key] = get(groups, key, 0) + 1
+    endfor
+    if singles ? index(values(groups), 1) < 0 : len(groups) == len(s_items)
+      s_notice = singles ? (terminal ? '没有单次标记' : 'No single marks.')
+        : (terminal ? '没有重复标记' : 'No duplicate marks.')
+      PanelRender()
+      return false
+    endif
+  endif
+  # A reverse scan chooses the last occurrence. Compact in export order
+  # after verifying that the whole change fits a single undo step.
+  var removed: list<dict<any>> = []
   for i in range(len(s_items))
-    var row = s_items[last ? len(s_items) - i - 1 : i]
+    var row = s_items[action ==# 'last' ? len(s_items) - i - 1 : i]
     var group = MarkGroup(row, scope)
-    if !has_key(seen, group)
-      seen[group] = true
-    elseif len(duplicates) == MARK_ROWS
+    if unique && !has_key(groups, group)
+      groups[group] = 1
+      continue
+    elseif !unique && (groups[group] == 1) == singles
+      continue
+    endif
+    if len(removed) == MARK_ROWS
       s_notice = 'Too many rows for one undo step. Reduce the selection.'
       PanelRender()
       return false
-    else
-      add(duplicates, row)
     endif
+    add(removed, row)
   endfor
-  if empty(duplicates)
-    s_notice = ConfigFlag('terminal_ui', false) ? '没有重复标记' : 'No duplicate marks.'
+  if empty(removed)
+    s_notice = unique ? (terminal ? '没有重复标记' : 'No duplicate marks.')
+      : (terminal ? '全部标记均符合条件' : 'All marks already match.')
     PanelRender()
     return false
   endif
-  RemoveRowMarks(duplicates, scope)
+  RemoveRowMarks(removed, scope)
   PanelRender()
   return true
 enddef
 
-def GroupFocus(row: dict<any>, scope: string): number
-  var group = MarkGroup(row, scope)
-  return indexof(s_items, (_, item) => MarkGroup(item, scope) ==# group)
+# Prefer the remaining member of the same group. If the whole group
+# disappeared, follow the next surviving row or the previous tail.
+def FocusAfterRemoval(row: dict<any>, positions: list<number>, scope: string): number
+  if scope !=# '' && !has_key(s_marked, ItemIdentity(row))
+    var group = MarkGroup(row, scope)
+    var kept = indexof(s_items, (_, item) => MarkGroup(item, scope) ==# group)
+    if kept >= 0
+      return kept
+    endif
+  endif
+  var next = s_cursor_idx
+  for pos in positions
+    if pos >= s_cursor_idx
+      break
+    endif
+    next -= 1
+  endfor
+  return min([next, len(s_items) - 1])
 enddef
 
 def RestoreMarks(rows: list<dict<any>>, positions: list<number>)
@@ -5653,15 +5700,18 @@ def ReplayMarks(redo: bool)
     # An empty slot list denotes an append. Undo removes those rows.
     var restore = redo == !!empty(change.positions)
     var focus = empty(s_review) ? '' : get(s_mark_order, s_cursor_idx, '')
-    var selected = empty(s_review) || change.unique ==# '' ? {} : s_items[s_cursor_idx]
-    # Each group retains a representative, so checking the current marks
-    # covers every participating buffer on both undo and redo.
-    if change.unique !=# '' && s_mode ==# 'list' && !ValidGrepBuffers(SelectedRows(), 'review')
-      return
+    var selected = empty(s_review) || change.scope ==# '' ? {} : s_items[s_cursor_idx]
+    # A whole buffer may have disappeared. Check the hidden survivors
+    # and the rows being restored before moving the history cursor.
+    if change.scope !=# '' && s_mode ==# 'list'
+      var participants = restore ? SelectedRows() + change.rows : SelectedRows()
+      if !ValidGrepBuffers(participants, 'review')
+        return
+      endif
     endif
     if restore
       # Also check hidden snapshots before changing any part of the batch.
-      if change.unique ==# '' && !ValidGrepBuffers(change.rows)
+      if change.scope ==# '' && !ValidGrepBuffers(change.rows)
         return
       endif
       RestoreMarks(change.rows, change.positions)
@@ -5694,9 +5744,11 @@ def ReplayMarks(redo: bool)
         s_items = mapnew(s_mark_order, (_, id) => s_marked_items[id])
       endif
       var idx = restore && change.focus >= 0 ? change.focus : index(s_mark_order, focus)
-      if change.unique !=# ''
-        if idx < 0
-          idx = GroupFocus(selected, change.unique)
+      # Replay F9 and other bulk removals with the same neighbor and
+      # scroll rules as the original action, even for disjoint slots.
+      if change.scope !=# '' || len(change.positions) > 1
+        if idx < 0 && !restore
+          idx = FocusAfterRemoval(selected, change.positions, change.scope)
         endif
         s_scroll_off = max([0, s_scroll_off + idx - s_cursor_idx])
       endif
@@ -5755,7 +5807,7 @@ enddef
 
 # The entire group is marked. Compact just once, keeping hidden marks
 # and the original position of each removed row for undo.
-def RemoveRowMarks(rows: list<dict<any>>, unique: string = '')
+def RemoveRowMarks(rows: list<dict<any>>, scope: string = '')
   for item in rows
     remove(s_marked, ItemIdentity(item))
   endfor
@@ -5772,22 +5824,14 @@ def RemoveRowMarks(rows: list<dict<any>>, unique: string = '')
     endif
   endfor
   s_mark_order = kept
-  RecordMarks(removed, positions, unique)
+  RecordMarks(removed, positions, scope)
   if !empty(s_review)
     # Rows before the focus can disappear. Keep the same focused row
     # and its preview if possible, otherwise advance to its successor.
-    var next = 0
-    for i in range(s_cursor_idx)
-      if has_key(s_marked, ItemIdentity(s_items[i]))
-        next += 1
-      endif
-    endfor
     var selected = s_items[s_cursor_idx]
     var same = has_key(s_marked, ItemIdentity(selected))
     filter(s_items, (_, item) => has_key(s_marked, ItemIdentity(item)))
-    if !same && unique !=# ''
-      next = GroupFocus(selected, unique)
-    endif
+    var next = FocusAfterRemoval(selected, positions, scope)
     s_scroll_off = max([0, s_scroll_off + next - s_cursor_idx])
     UpdateReview(next, same)
   endif

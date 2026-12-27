@@ -228,6 +228,13 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                              to keep the last occurrence in export order.
                              See |simplefinder-mark-unique|.
 
+                                                   *:SimpleFinderMarkRepeated*
+:SimpleFinderMarkRepeated[!] [scope]
+                             In review, keep all marks in repeated groups.
+                             Choose file, line (default) or position. Use !
+                             to keep only groups with one mark.
+                             See |simplefinder-mark-repeated|.
+
                                                        *:SimpleFinderMarkUndo*
 :SimpleFinderMarkUndo        Undo one grep mark change in the focused panel.
                              See |simplefinder-mark-history|.
@@ -577,6 +584,8 @@ Multi-select and quickfix/location lists~
   <F4>            review marked grep rows or return to the search
   <S-Up>          move the focused mark up one row in review
   <S-Down>        move the focused mark down one row in review
+  <S-F2>          in review, keep all marks on lines marked more than once
+  <S-F3>          in review, keep marks on lines marked just once
   <S-F4>          sort marks in review, descending if already ascending
   <S-F6>          in review, keep the first mark on each line
   <F5>            add marked grep files to the open tree
@@ -720,6 +729,39 @@ simplefinder#UniqueMarks() uses the same defaults as Shift-F6.
 simplefinder#UniqueMarks('position', v:true) keeps the last mark per
 position. The function returns true only if marks were removed.
 
+                                                   *simplefinder-mark-repeated*
+Finding repeated grep marks~
+Press <F4> to review all marks, then Shift-F2 to keep every mark on
+lines marked more than once. For example, mark the results of two
+different queries with <F10> each time. Shift-F2 keeps both snapshots
+of each line they have in common, including all their match ranges.
+Press Shift-F3 instead to keep only lines marked once. Several matches
+in a single snapshot count as just one mark.
+
+|:SimpleFinderMarkRepeated| uses the same groups as
+|:SimpleFinderMarkUnique|. The default scope is line. Examples follow. >
+    :SimpleFinderMarkRepeated file
+    :SimpleFinderMarkRepeated! line
+    :SimpleFinderMarkRepeated position
+<
+The first keeps all marks in files with multiple marks. The second
+keeps only lines marked once. The third keeps all marks sharing a file,
+line and starting byte column with at least one other mark.
+
+The filter includes hidden marks and preserves export order. If the
+focused mark disappears, focus moves to the next survivor or the last
+one if none follows. An empty result leaves all marks, focus and
+history intact. Press Shift-F9 to restore a filtered batch in one step.
+A renamed, changed or unavailable GrepBuffers source blocks filtering,
+undo and redo, even if all of its marks were removed by the filter.
+
+The terminal hints are "Shift-F2 重复" and "Shift-F3 单次". Both keys
+are local to review. Mappings for <S-F2> and <S-F3> or their terminal
+aliases <F14> and <F15> take precedence.
+simplefinder#RepeatedMarks() works like Shift-F2. To run Shift-F3 use
+simplefinder#RepeatedMarks('line', v:true). The function returns true
+only if marks were removed.
+
                                                       *simplefinder-tree-marks*
 Sending grep marks to SimpleTree~
 With SimpleTree open in the same tab, mark rows in Grep, IGrep or
@@ -781,7 +823,8 @@ the selection changes.
 Undoing grep marks~
 Press Shift-F9 to undo a mark change in Grep, IGrep or GrepBuffers.
 Shift-F10 redoes it. Each change with <Tab>, <S-Tab>, <F9>, <F10>,
-<F11>, <S-F11>, <S-Up>, <S-Down>, <S-F4> or <S-F6> counts as one step.
+<F11>, <S-F11>, <S-Up>, <S-Down>, <S-F2>, <S-F3>, <S-F4> or <S-F6>
+counts as one step.
 If you marked two lines before <F10>, Shift-F9 leaves those two marks in place.
 In |simplefinder-review| you can undo even after removing the last mark.
 
@@ -800,9 +843,9 @@ Undo and redo share a limit of 64 steps and 8,192 changed rows. Each
 step retains only the rows it changed. The oldest steps expire first.
 A change to more than 8,192 rows with <F9> or <F10> takes effect in
 full and clears the history. The panel reports that it cannot undo this
-change. Tree imports, sorting and removing duplicates reject a change
-this large. Sorting counts only marks that move. Removing duplicates
-counts only marks that would be discarded.
+change. Tree imports, sorting and filtering by group reject a change
+this large. Sorting counts only marks that move. Shift-F2, Shift-F3 and
+Shift-F6 count only marks that would be discarded.
 
 Existing mappings take precedence, including <F21> and <F22> on terminals
 that use those codes for shifted function keys. If the keys are unavailable,

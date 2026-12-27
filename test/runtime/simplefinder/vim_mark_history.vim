@@ -35,9 +35,24 @@ try
   execute 'cd ' .. fnameescape(g:simplefinder_root)
   call writefile(['中 hit hit', 'hit red', 'hit next'], 'a.txt')
   call writefile(['hit first', 'hit last'], 'b.txt')
-  call writefile(repeat(['largeA largeB'], 4096) + ['largeA', 'largeA'], 'large.txt')
+  call writefile(repeat(['largeA largeB'], 4097) + ['largeA', 'largeA'], 'large.txt')
   SimpleFinderIGrep hit
   call s:Wait('5 results')
+  " F9 from the middle of a file follows its next surviving neighbor,
+  " even on redo. Removing the tail should return to the previous file.
+  call feedkeys("\<F10>\<F4>\<Down>\<Down>\<F9>", 'xt')
+  call assert_match('b.txt:1:', getline('.'))
+  call feedkeys("\<S-F9>", 'xt')
+  call assert_match('a.txt:3:', getline('.'))
+  call feedkeys("\<S-F10>", 'xt')
+  call assert_match('b.txt:1:', getline('.'))
+  call feedkeys("\<S-F9>\<Down>\<Down>\<F9>", 'xt')
+  call assert_match('a.txt:3:', getline('.'))
+  call feedkeys("\<S-F9>\<S-F10>", 'xt')
+  call assert_match('a.txt:3:', getline('.'))
+  call feedkeys("\<S-F9>\<F4>\<S-F9>", 'xt')
+  call s:Marks(0)
+  call assert_match('a.txt:1:', getline('.'))
   " Partial group additions must undo just the new marks. File removal
   " touches non-contiguous slots across both sides of the current row.
   call feedkeys("\<Down>\<Tab>\<Tab>\<Tab>\<F10>\<S-F9>", 'xt')
@@ -100,19 +115,21 @@ try
   " result cap. Apply the entire clear, invalidate unreachable undo steps.
   let g:simplefinder_max_results = 5000
   SimpleFinderIGrep largeA
-  call s:Wait('4098 results')
+  call s:Wait('4099 results')
   call feedkeys("\<F10>\<C-u>largeB", 'xt')
-  call s:Wait('4098 marked.*4096 results')
+  call s:Wait('4099 marked.*4097 results')
   call feedkeys("\<F10>\<F4>", 'xt')
   " Reject an edit too large to undo without discarding earlier history.
   call assert_false(simplefinder#UniqueMarks('file'))
   call assert_match('Too many rows for one undo step', getline('$'))
-  call s:Marks(8194)
+  call assert_false(simplefinder#RepeatedMarks('line', 1))
+  call assert_match('Too many rows for one undo step', getline('$'))
+  call s:Marks(8196)
   call assert_false(simplefinder#SortMarks(1))
   call assert_match('Too many rows for one undo step', getline('$'))
   call assert_match('large.txt:1:', getline(4))
   call feedkeys("\<S-F9>", 'xt')
-  call s:Marks(4098)
+  call s:Marks(4099)
   call feedkeys("\<S-F10>\<F10>", 'xt')
   call s:Review([])
   call assert_match('Too many rows to undo', getline('$'))
