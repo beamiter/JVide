@@ -204,6 +204,10 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
 :SimpleFinderResume          Re-open the last search: same mode, query and
                              option toggles.
 
+                                                         *:SimpleFinderReview*
+:SimpleFinderReview          Toggle |simplefinder-review| in the focused Grep,
+                             IGrep or GrepBuffers panel. See also <F4> below.
+
                                                           *:SimpleFinderMarks*
 :SimpleFinderMarks           Fuzzy-find marks: this buffer's a-z first, then
                              the file marks A-Z and 0-9. Rows show the mark,
@@ -455,7 +459,8 @@ Navigation and opening~
   <C-t>           open in a new tab
   <C-j> <C-n> <Down>   next result
   <C-k> <C-p> <Up>     previous result
-  <Esc> <C-c>     close the panel
+  <Esc>           leave mark review, otherwise close the panel
+  <C-c>           close the panel even during mark review
 
                                                *g:simplefinder_terminal_ui*
 In ordinary Anvil, Forge, Ember, Frost and Aether terminals, JVide enables
@@ -530,6 +535,7 @@ immediately. Exporting all results waits for the final batch.
 Multi-select and quickfix/location lists~
   <Tab>           toggle mark on the current result, then move down
   <S-Tab>         toggle mark, then move up
+  <F4>            review marked grep rows or return to the search
   <F9>            mark matching lines in the focused file or buffer
   <F10>           mark matching lines across all current results
   <C-q>           send marked results (or all, when none are marked) to the
@@ -542,7 +548,7 @@ Multi-select and quickfix/location lists~
                   and reports an error; SimpleFinder never writes or opens
                   the list in a replacement context.
 
-  <C-b>           in Grep or IGrep, select all matches in the focused file
+  <C-b>           in a grep panel, select all matches in the focused file
                   with SimpleMulti. Mark rows in one file with <Tab> to
                   restrict the selection. This does not change any text.
                   Review the ranges, then use :SimpleMultiReplace to edit
@@ -564,6 +570,32 @@ is marked. Existing mappings take precedence. Custom bindings can call
 simplefinder#MarkGrep(1) for the focused file or simplefinder#MarkGrep(0)
 for all matching rows.
 
+                                                          *simplefinder-review*
+Reviewing grep marks~
+After marking rows, press <F4> in Grep, IGrep or GrepBuffers to see them
+in first-mark order, including lines hidden by the current query. The
+prompt keeps your query. Each row keeps its own original match ranges,
+so one line can appear twice for different matches. Terminal panels show
+"F4 复核标记" and the review title "标记复核". If you already mapped <F4>,
+use |:SimpleFinderReview| from your own mapping.
+
+Wait for project grep to finish. Pressing <F4> during a search never
+queues a later switch. You can review individual marks from a capped
+search. Returning to that search keeps the original result limits.
+
+In review, <Tab> removes the focused mark and selects the next row.
+<S-Tab> moves back after removal. <F9> clears the focused file's marks,
+and <F10> clears all marks, including those hidden in the search. Use
+<C-q> or <C-l> to export the remaining rows in order, or <C-b> to select
+matches in one file. An empty review stays open, so these keys cannot
+act on the entire search by accident.
+
+Press <F4> or <Esc> to return to your original result and scroll position.
+Removed marks stay removed. Editing the query or changing search options
+returns to the normal search automatically. Changing a path glob clears
+the marks as usual. <C-c> closes the panel directly.
+
+Selecting matches~
 Pressing <C-b> before the first result waits for the final batch. If a
 partial batch is already visible, finish the search before pressing <C-b>
 so the focused file is unambiguous. Capped results require explicit marks.

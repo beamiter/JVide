@@ -91,10 +91,19 @@ try
   sleep 120m
   call assert_equal([], s:Positions(), 'cancel a pending selection')
   call s:Search()
-  call feedkeys("\<Tab>\<C-j>\<Tab>\<C-b>", 'xt')
+  call feedkeys("\<Tab>\<C-j>\<Tab>\<F4>\<C-b>", 'xt')
   call assert_equal('SimpleFinder', bufname(), 'mixed files stay in the panel')
   call assert_equal([], g:received)
-  call feedkeys("\<Esc>", 'xt')
+  call feedkeys("\<Down>\<Tab>\<C-b>", 'xt')
+  call assert_equal([[1, 8, 3], [1, 12, 3]], s:Positions(), 'only remaining review row')
+  if s:real
+    SimpleMultiClear
+  endif
+  call s:Search()
+  call feedkeys("\<F10>\<F4>\<F10>\<C-b>", 'xt')
+  call assert_match('Review marks.*0 marked', getline(1))
+  call assert_equal([], s:Positions(), 'empty review cannot select a whole file')
+  call feedkeys("\<Esc>\<Esc>", 'xt')
 
   " Disk search and the unsaved buffer disagree on a selected line.
   call setline(1, 'unsaved text')

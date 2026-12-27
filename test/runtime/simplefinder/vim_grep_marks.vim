@@ -125,8 +125,11 @@ try
   SimpleFinderGrepBuffers! 2000 rows
   call feedkeys("\<F9>", 'xt')
   call s:Marks(2000)
-  call feedkeys("\<F10>", 'xt')
+  call feedkeys("\<F4>", 'xt')
+  call assert_match('Review marks.*2000 marked', getline(1))
+  call feedkeys("\<F10>\<Esc>", 'xt')
   call s:Marks(0)
+  call assert_match('2000 results', getline(1))
   call feedkeys("\<Esc>", 'xt')
   SimpleFinderGrepBuffers! 2000 rows
   call setbufvar(s:large, '&buflisted', 0)
@@ -197,6 +200,12 @@ try
   call feedkeys("\<F9>\<F10>", 'xt')
   call s:Marks(0)
   call assert_match('Search was still running', getline('$'))
+  " Review cannot park a partial batch or run on the later final response.
+  call feedkeys("\<Tab>\<F4>", 'xt')
+  call s:Marks(1)
+  call assert_match('1 result.*searching', getline(1))
+  call assert_match('Search was still running', getline('$'))
+  call feedkeys("\<Tab>", 'xt')
   call writefile([], 'partial')
   call s:Wait('2 results')
   call s:Marks(0)
@@ -206,7 +215,7 @@ try
 
   let s:prior = getqflist({'id': 0, 'changedtick': 0})
   SimpleFinderGrep waiting
-  call feedkeys("\<C-q>\<F10>", 'xt')
+  call feedkeys("\<C-q>\<F10>\<C-q>\<F4>", 'xt')
   call writefile([], 'waiting')
   call s:Wait('2 results')
   call s:Marks(0)

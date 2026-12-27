@@ -28,6 +28,7 @@ var s_query: string = ''
 var s_file_target: dict<any> = {query: '', suffix: '', lnum: 0, col: 0}
 var s_pending_key = ''
 var s_expand_key = false
+var s_review_key = false
 var s_expand_start = -1
 const EXPAND_HINT = 'F4 放大'
 var s_query_cursor: number = 0   # insertion point, in characters, within s_query
@@ -57,6 +58,7 @@ var s_no_ignore: bool = false
 var s_marked: dict<bool> = {}       # stable item identity -> marked
 var s_marked_items: dict<dict<any>> = {} # complete snapshots, including hidden marks
 var s_mark_order: list<string> = [] # first-mark order, independent of result sorting
+var s_review: dict<any> = {}       # search view parked while inspecting grep marks
 var s_omitted: dict<bool> = {}      # quickfix/location picker only, keyed by original row
 var s_omit_history: list<dict<any>> = []
 var s_list_generation = 0           # changes whenever FilterList recomputes row order
@@ -68,6 +70,7 @@ var s_exclude_globs: list<string> = []
 var s_glob_error: string = ''
 var s_glob_key = false
 var s_grep_mark_hint = ''
+var s_grep_clear_hint = ''
 var s_panel_globs: list<string> = []  # newest first, signed +include or !exclude
 var s_files_globs: list<any> = []     # snapshot while cycling through other lists
 
@@ -1517,6 +1520,7 @@ def CycleSource(delta: number)
 enddef
 
 def ClearSearchRows()
+  s_review = {}
   s_items = []
   s_cursor_idx = 0
   s_scroll_off = 0
@@ -1614,7 +1618,7 @@ def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = fal
     EnsurePanel()
     SetupSyntax()
   endif
-  SetupExpandKey()
+  SetupPanelF4()
   SetupGlobKey()
   SetupGrepMarkKeys()
   PanelRender()
@@ -1701,6 +1705,7 @@ def EnsurePanel()
 enddef
 
 def PanelClose()
+  RestoreSearchView()
   CancelRelated()
   StopClicks()
   CancelTreeRefresh()
@@ -1778,9 +1783,9 @@ def IndexSnapshot(items: list<dict<any>>)
 enddef
 
 def EnsureSearchIdentities()
-  # Only these sources accept fresh rows while retaining marks. For
-  # snapshots a scan on every Tab or scroll can cost more than a redraw.
-  if index(['files', 'grep', 'igrep', 'symbols'], s_mode) < 0
+  # Only these sources accept fresh rows while retaining marks. All
+  # snapshots, including the review, already have stable identities.
+  if !empty(s_review) || index(['files', 'grep', 'igrep', 'symbols'], s_mode) < 0
     return
   endif
   var needs_ids = false
@@ -1804,7 +1809,10 @@ enddef
 
 def ItemIdentity(item: dict<any>): string
   var identity = get(item, '_simplefinder_mark_id', '')
-  return type(identity) == v:t_string && identity !=# '' ? identity .. s_file_target.suffix : ''
+  if type(identity) != v:t_string || identity ==# ''
+    return ''
+  endif
+  return s_file_target.suffix ==# '' ? identity : identity .. s_file_target.suffix
 enddef
 
 # Truncate a string to a maximum display width (handles wide/ambiguous glyphs),
@@ -1889,7 +1897,10 @@ def PanelRender()
   if !s_loading && s_error ==# '' && s_elapsed_ms > 0
     count_str ..= ' · ' .. string(s_elapsed_ms) .. 'ms'
   endif
-  if !empty(s_mark_order)
+  if !empty(s_review)
+    title = ConfigFlag('terminal_ui', false) ? '标记复核' : 'Review marks'
+    count_str = string(len(s_mark_order)) .. ' marked'
+  elseif !empty(s_mark_order)
     count_str = string(len(s_mark_order)) .. ' marked · ' .. count_str
   endif
   if !empty(s_omitted)
@@ -1953,7 +1964,16 @@ def PanelRender()
         .. (len(s_panel_globs) > 3 ? ' … ' : ' ')
     endif
   endif
-  label = TruncDisplay(label .. s_grep_mark_hint, width)
+  if empty(s_review)
+    label ..= s_grep_mark_hint
+    if s_review_key
+      label ..= ConfigFlag('terminal_ui', false) ? ' F4 复核标记 ' : ' F4 review '
+    endif
+  else
+    label = (s_review_key ? ' F4/Esc' : ' Esc')
+      .. (ConfigFlag('terminal_ui', false) ? ' 返回 ' : ' back ') .. s_grep_clear_hint
+  endif
+  label = TruncDisplay(label, width)
   add(lines, label .. repeat('─', max([0, width - strdisplaywidth(label)])))
 
   # Result items
@@ -1996,6 +2016,9 @@ def PanelRender()
     elseif s_loading
       add(lines, '   Searching…')
       display_count += 1
+    elseif !empty(s_review)
+      add(lines, ConfigFlag('terminal_ui', false) ? '   无标记，Esc 返回' : '   No marks. Esc to return.')
+      display_count += 1
     elseif (s_mode ==# 'grep' || s_mode ==# 'igrep') && s_query ==# ''
       add(lines, '   Type to search project text')
       display_count += 1
@@ -2017,6 +2040,10 @@ def PanelRender()
     help = ' ! ' .. s_error
   elseif s_notice !=# ''
     help = ' ! ' .. s_notice
+  elseif !empty(s_review)
+    help = ConfigFlag('terminal_ui', false)
+      ? ' Tab 取消标记  ^B 多选  ^Q Quickfix  ^L 位置列表'
+      : ' Tab unmark  ^b select  ^q qf  ^l loc  ^e preview'
   elseif s_mode ==# 'list' && has_key(s_list_hooks, '_result_source') && width < 50
     help = ' Tab ^A ^D ^R ^Q ^L'
   elseif s_mode ==# 'list' && has_key(s_list_hooks, 'hint')
@@ -2253,6 +2280,10 @@ def AddItemProps(idx: number, line: string, clip: dict<number>)
         prop_add(bufline, start + 1, {type: 'sf_match', bufnr: s_panel_bufnr, length: length})
       endfor
     else
+      # GrepBuffers marks can come from different fuzzy filters.
+      if !empty(s_review)
+        return
+      endif
       var truncated = line =~# "\u2026$"
       # byteidx() below counts a base and its composing marks together.
       var last_ci = strchars(line, true) - 1
@@ -3285,15 +3316,20 @@ def CanExpand(): bool
     && exists('*g:VimrcShowTextPreview') && exists('*g:VimrcLocalTerminal') && g:VimrcLocalTerminal()
 enddef
 
-def SetupExpandKey()
+def SetupPanelF4()
   # A source cycle reuses the scratch buffer, even for non-file pickers.
   var mapping = maparg('<F4>', 'n', false, true)
-  if get(mapping, 'buffer', 0) && mapping.rhs ==# '<Cmd>call simplefinder#ExpandFile()<CR>'
+  if get(mapping, 'buffer', 0) && expand('<SID>') ==# '<SNR>' .. mapping.sid .. '_'
+      && index(['<Cmd>call simplefinder#ExpandFile()<CR>', '<Cmd>SimpleFinderReview<CR>'], mapping.rhs) >= 0
     nunmap <buffer> <F4>
   endif
-  s_expand_key = CanExpand() && empty(mapcheck('<F4>', 'n'))
+  var available = empty(mapcheck('<F4>', 'n'))
+  s_expand_key = available && CanExpand()
+  s_review_key = available && GrepPanel()
   if s_expand_key
     nnoremap <silent><buffer> <F4> <Cmd>call simplefinder#ExpandFile()<CR>
+  elseif s_review_key
+    nnoremap <silent><buffer> <F4> <Cmd>SimpleFinderReview<CR>
   endif
 enddef
 
@@ -3323,10 +3359,12 @@ enddef
 
 def SetupGrepMarkKeys()
   s_grep_mark_hint = ''
+  s_grep_clear_hint = ''
   var grep = GrepPanel()
   var terminal = ConfigFlag('terminal_ui', false)
-  for [key, arg, hint] in [['F9', '1', terminal ? '标记本文件' : 'mark file'],
-                          ['F10', '0', terminal ? '标记全部' : 'mark all']]
+  for [key, arg, hint, clear] in [
+      ['F9', '1', terminal ? '标记本文件' : 'mark file', terminal ? '清除本文件' : 'clear file'],
+      ['F10', '0', terminal ? '标记全部' : 'mark all', terminal ? '清除全部' : 'clear all']]
     var lhs = '<' .. key .. '>'
     var rhs = '<Cmd>call simplefinder#MarkGrep(' .. arg .. ')<CR>'
     var mapping = maparg(lhs, 'n', false, true)
@@ -3337,8 +3375,15 @@ def SetupGrepMarkKeys()
     if grep && empty(mapcheck(lhs, 'n'))
       execute 'nnoremap <silent><buffer> ' .. lhs .. ' ' .. rhs
       s_grep_mark_hint ..= ' ' .. key .. ' ' .. hint .. ' '
+      s_grep_clear_hint ..= ' ' .. key .. ' ' .. clear .. ' '
     endif
   endfor
+enddef
+
+export def Review()
+  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && GrepPanel()
+    PanelHandleKey(0, "\<F4>")
+  endif
 enddef
 
 export def MarkGrep(file_only: bool)
@@ -3624,6 +3669,10 @@ def PanelHandleKey(winid: number, key: string): bool
     k = special_keys[key]
   endif
 
+  if (k ==# "\<F4>" && GrepPanel()) || (k ==# "\<Esc>" && !empty(s_review))
+    ToggleReview()
+    return true
+  endif
   if k ==# "\<Esc>" || k ==# "\<C-c>"
     PanelClose()
     return true
@@ -3768,22 +3817,15 @@ def PanelHandleKey(winid: number, key: string): bool
   endif
 
   # Multi-select: mark and move
-  if k ==# "\<Tab>"
-    if !empty(s_items) && s_cursor_idx < len(s_items)
+  if k ==# "\<Tab>" || k ==# "\<S-Tab>"
+    if s_cursor_idx < len(s_items)
+      var backward = k ==# "\<S-Tab>"
       ToggleMark(s_cursor_idx)
-      if s_cursor_idx < len(s_items) - 1
-        s_cursor_idx += 1
-        PreviewReset()
-      endif
-      PanelRender()
-    endif
-    return true
-  endif
-  if k ==# "\<S-Tab>"
-    if !empty(s_items) && s_cursor_idx < len(s_items)
-      ToggleMark(s_cursor_idx)
-      if s_cursor_idx > 0
-        s_cursor_idx -= 1
+      if !empty(s_review)
+        remove(s_items, s_cursor_idx)
+        UpdateReview(s_cursor_idx - (backward ? 1 : 0))
+      elseif backward ? s_cursor_idx > 0 : s_cursor_idx < len(s_items) - 1
+        s_cursor_idx += backward ? -1 : 1
         PreviewReset()
       endif
       PanelRender()
@@ -3962,6 +4004,7 @@ def SetQuery(text: string)
 enddef
 
 def QueryChanged(before: dict<any>)
+  RestoreSearchView()
   s_pending_key = ''
   s_source_views = {}
   PreviewReset()
@@ -4205,6 +4248,7 @@ def DebouncedSearch()
 enddef
 
 def DispatchSearch(may_start: bool = true)
+  RestoreSearchView()
   CancelTreeRefresh()
   if s_debounce_timer > 0
     timer_stop(s_debounce_timer)
@@ -5101,6 +5145,63 @@ enddef
 # Multi-select & quickfix/location lists
 # =============================================================
 
+# Only a settled search can be parked. Keep the original list by reference
+# and use a separate ordered list of mark snapshots, including hidden rows.
+def RestoreSearchView()
+  if empty(s_review)
+    return
+  endif
+  s_items = s_review.items
+  s_total = s_review.total
+  s_capped = s_review.capped
+  s_total_exact = s_review.exact
+  s_elapsed_ms = s_review.elapsed
+  s_cursor_idx = s_review.cursor
+  s_scroll_off = s_review.scroll
+  s_preview_scroll = s_review.preview
+  s_review = {}
+enddef
+
+def UpdateReview(idx: number)
+  # Stay in review even when it becomes empty. A following Ctrl-Q or
+  # Ctrl-B must never fall back to the entire underlying search.
+  s_total = len(s_items)
+  s_cursor_idx = max([0, min([idx, s_total - 1])])
+  PreviewReset()
+enddef
+
+def GrepBusy(): bool
+  # A local fuzzy filter can settle immediately, even within a key burst.
+  if s_mode ==# 'list' && s_debounce_timer > 0
+    DispatchSearch()
+  endif
+  return s_debounce_timer > 0 || s_tree_refresh_timer > 0 || s_loading || s_current_id > 0
+enddef
+
+def ToggleReview()
+  if !empty(s_review)
+    s_query_cursor = s_review.insertion
+    RestoreSearchView()
+  elseif s_error !=# ''
+    return
+  elseif GrepBusy()
+    s_notice = 'Search was still running. Review again.'
+  elseif empty(s_mark_order)
+    s_notice = ConfigFlag('terminal_ui', false) ? '请先用 Tab 标记' : 'Mark rows with Tab first.'
+  else
+    s_review = {items: s_items, total: s_total, capped: s_capped, exact: s_total_exact,
+      elapsed: s_elapsed_ms, cursor: s_cursor_idx, scroll: s_scroll_off,
+      insertion: s_query_cursor, preview: s_preview_scroll}
+    s_items = SelectedRows()
+    s_capped = false
+    s_total_exact = true
+    s_elapsed_ms = 0
+    s_scroll_off = 0
+    UpdateReview(0)
+  endif
+  PanelRender()
+enddef
+
 def ToggleMark(idx: number)
   if idx < 0 || idx >= len(s_items)
     return
@@ -5116,7 +5217,12 @@ def ToggleMark(idx: number)
     if has_key(s_marked_items, key)
       remove(s_marked_items, key)
     endif
-    filter(s_mark_order, (_, identity) => identity !=# key)
+    if empty(s_review)
+      filter(s_mark_order, (_, identity) => identity !=# key)
+    else
+      # Review rows and keys have the same order, even for duplicate lines.
+      remove(s_mark_order, idx)
+    endif
   else
     s_marked[key] = true
     s_marked_items[key] = deepcopy(Located(item))
@@ -5148,14 +5254,11 @@ def ToggleRowMarks(rows: list<dict<any>>)
 enddef
 
 def ToggleGrepMarks(file_only: bool)
-  # Live buffer filtering is synchronous. A disk search may still be
-  # reordering rows, so never queue a bulk action for a different focus.
-  if s_mode ==# 'list' && s_debounce_timer > 0
-    DispatchSearch()
-  endif
+  # A disk search may still be reordering rows. Never queue a bulk
+  # action against a future result set or a different focus.
   if s_error !=# ''
     return
-  elseif s_debounce_timer > 0 || s_tree_refresh_timer > 0 || s_loading || s_current_id > 0
+  elseif GrepBusy()
     s_notice = 'Search was still running. Mark again.'
   elseif s_capped || !s_total_exact || s_total != len(s_items)
     s_notice = 'Incomplete results. Narrow the search or mark rows with Tab.'
@@ -5188,6 +5291,17 @@ def ToggleGrepMarks(file_only: bool)
     endif
     EnsureSearchIdentities()
     ToggleRowMarks(rows)
+    if !empty(s_review)
+      # F9 may remove other rows before the cursor in first-mark order.
+      var next = 0
+      for i in range(s_cursor_idx)
+        if has_key(s_marked, ItemIdentity(s_items[i]))
+          next += 1
+        endif
+      endfor
+      filter(s_items, (_, item) => has_key(s_marked, ItemIdentity(item)))
+      UpdateReview(next)
+    endif
   endif
   PanelRender()
 enddef
@@ -7816,6 +7930,7 @@ export def OnTreeMutation(event: string)
       PathsOverlap(s_project_root, path)
       || (s_local_search_root !=# '' && PathsOverlap(s_local_search_root, path))))
   if refresh
+    RestoreSearchView()
     RememberSourceView()
     # Retire the old local id before any I/O or rendering. Replies already
     # queued on the channel must not paint into the replacement search.
