@@ -295,6 +295,12 @@ temporary filters, enter - at the F6 prompt. In Grep and IGrep, CTRL-B
 selects the focused file's matches. Use Space xt and enter {text}_{n}
 to preview numbered names. See |:SimpleMultiTemplate|.
 
+After a Grep, IGrep or GrepBuffers search, press F9 to mark the focused
+file's matching rows or F10 to mark all current results. Repeat to clear
+the group. See |simplefinder-keys|. To reorder selections press Space xo.
+Use |:SimpleMultiSort| with line natural to keep the rows independent.
+Space x[ and Space x] rotate all selections left and right respectively.
+
                                                       *jvide-git-changes*
 Review tracked changes from anywhere in a Git worktree. For example: >
     jvide --git-changes

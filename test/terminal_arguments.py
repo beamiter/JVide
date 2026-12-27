@@ -1015,6 +1015,65 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    def test_finder_file_and_global_marks_then_rotate_in_the_focused_file(self):
+        setup = self.setup + self.multi + """
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+let g:simplefinder_regex = 1
+call writefile(['中 item10 + item2', 'item4'], 'first.txt')
+call writefile(['中 item10 + item2', 'item4'], 'other.txt')
+"""
+        f9, f10 = "\x1b[20~", "\x1b[21~"
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleFinderIGrep item[0-9]+\r")
+            panel = self.pty.wait(lambda s: "4 results" in s["finder_status"]
+                                  and "searching" not in s["finder_status"])
+            for key in ("F9", "F10"):
+                self.assertIn(key, panel["finder_globs"])
+            for key, count in ((f9, 2), (f10, 4), (f9, 2), (f10, 4)):
+                self.pty.send(key)
+                self.pty.wait(lambda s: f"{count} marked" in s["finder_status"])
+            self.pty.send(f10)
+            clear = self.pty.wait(lambda s: "4 results" in s["finder_status"] and "marked" not in s["finder_status"])
+            self.assertEqual(panel["results"], clear["results"])
+            self.pty.send(f9 + "\x02")
+            selected = self.pty.wait(lambda s: s["multi"] == ["item10", "item2", "item4"])
+            self.assertIn(selected["name"], panel["results"][0])
+            self.pty.send(" x]")
+            self.pty.wait(lambda s: s["text"] == "中 item4 + item10" and not s["multi"])
+            self.pty.send("G")
+            self.pty.wait(lambda s: s["text"] == "item2")
+            self.pty.send("u")
+            self.pty.wait(lambda s: not s["modified"] and not s["exported"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_change_context_orders_each_row_without_moving_separators(self):
+        initial = "中 v10 | v2 | v1"
+        original = f"v90 v4\n{initial}\nold\nv20, v3\nv22 v7\n"
+
+        def launch(home):
+            self.git(home, "init", "-q")
+            path = home / "versions.txt"
+            path.write_text(original)
+            self.git(home, "add", path.name)
+            self.git(home, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+                     "commit", "--no-gpg-sign", "-qm", "base")
+            path.write_text(original.replace("old", "changed"))
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "v[0-9]+", "--changed-lines", "--change-context", "1"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual((start["argc"], start["line"], start["col"]), (5, 2, 5))
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["v10", "v2", "v1", "v20", "v3"])
+            self.pty.send(" xo line natural\r")
+            self.pty.wait(lambda s: s["text"] == "中 v1 | v2 | v10" and not s["multi"])
+            self.pty.send("4G")
+            self.pty.wait(lambda s: s["text"] == "v3, v20")
+            self.pty.send("u2G")
+            self.pty.wait(lambda s: not s["modified"] and s["text"] == initial)
+
     def test_finder_globs_limit_live_grep_and_handoff_to_multiedit(self):
         setup = self.setup + self.multi + """
 let g:watch_finder = 1
