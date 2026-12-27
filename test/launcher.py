@@ -274,6 +274,80 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         paths.write_text("a\nb\0")
         self.invoke("--files-from", paths, "-0", ok=False)
 
+    def printed(self, *args, payload=b"", status=0):
+        result = subprocess.run([self.link, "--print-paths", *args], env=self.env, cwd=self.cwd,
+                                input=payload, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertFalse((self.cwd / "BAD").exists())
+        if status == 2:
+            self.assertEqual(result.stdout, b"")
+            return result.stderr
+        self.assertEqual(result.stderr, b"")
+        return result.stdout
+
+    def test_print_paths_round_trips_in_first_hit_order_without_starting_vim(self):
+        names = ["-一:3", self.source.name, " [a] ", "-", "omit"]
+        for name in names:
+            (self.cwd / name).touch()
+        events = [json.dumps({"type": "match", "data": {
+            "path": {"text": name}, "lines": {"text": "one\n"}, "line_number": 1, "submatches": []}})
+            for name in [names[0], "./" + names[1], names[4], str(self.cwd / names[0]), *names[2:4]]]
+        data = "\n".join(events).encode()
+        args = ("--rg-json", "-", "--exclude-path", "omit")
+        expected = [os.fsencode(name) for name in names[:4]]
+        self.assertEqual(self.printed(*args, payload=data), b"\n".join(expected) + b"\n")
+        paths = self.printed(*args, "--null", payload=data)
+        self.assertEqual(paths, b"\0".join(expected) + b"\0")
+        argv, _, _ = json.loads(self.tty("--files-from", "-", "-0", "--literal", payload=paths))
+        self.assertEqual(argv[5:], [str(self.cwd / name) for name in names[:4]])
+        self.assertIn(b"--rg-json line 7", self.printed(*args, payload=data + b"\n{", status=2))
+        self.assertEqual(self.printed(*args, "--path", "missing", payload=data, status=1), b"")
+
+    def test_print_paths_refuses_editor_actions_and_ambiguous_parent_traversal(self):
+        for args in [(), ("--files-from", "-"), ("--git-changes", "--tabs"), ("--grep", "x", "--tui"),
+                     ("--rg-json", "-", "--doctor"), ("--grep", "x", "--host", "forge")]:
+            with self.subTest(args=args):
+                self.assertIn(b"--print-paths", self.printed(*args, status=2))
+        (self.cwd / "sub").symlink_to(self.home)
+        (self.home.parent / self.source.name).touch()
+        event = json.dumps({"type": "match", "data": {
+            "path": {"text": "sub/../" + self.source.name}, "lines": {"text": "one\n"},
+            "line_number": 1, "submatches": []}})
+        self.assertIn(b"symlink", self.printed("--rg-json", "-", payload=event.encode(), status=2))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_print_paths_verifies_all_matches_past_the_vim_limit(self):
+        self.init_changed_search("TODO\nold\n")
+        self.assertEqual(self.printed("--git-changes", status=1), b"")
+        self.source.write_text("TODO\n" * 5003)
+        self.git("add", "--", self.source)
+        name = os.fsencode(self.source.name)
+        args = ("--grep", "TODO", "--changed-lines", "--staged", "--glob", "*.py")
+        self.assertEqual(self.printed(*args, "-0", "--paths-from", "-", payload=name + b"\0"), name + b"\0")
+        self.assertEqual(self.printed("--grep", "TODO", "--changed-lines", "--unstaged", status=1), b"")
+        self.assertEqual(self.printed("--grep", "missing", status=1), b"")
+        saved = subprocess.check_output(["rg", "--json", "TODO", self.source.name],
+                                        cwd=self.cwd, env=self.env)
+        self.assertEqual(self.printed("--rg-json", "-", "--changed-files", payload=saved), name + b"\n")
+        self.source.write_text("TODO\n" * 5002 + "gone\n")
+        for option in ("--changed-lines", "--changed-files"):
+            error = self.printed("--rg-json", "-", option, payload=saved, status=2)
+            self.assertIn(b"stale matches", error)
+
+    def test_print_paths_git_hunks_relative_to_subdirectory_with_untracked_files(self):
+        self.git("init", "-q")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "base")
+        self.source.write_text("changed\n中文 x\nnew\n")
+        self.cwd /= "nested"
+        self.cwd.mkdir()
+        (self.cwd / "new file").write_text("new\n")
+        name = os.fsencode("../" + self.source.name)
+        args = ("--git-changes", "--include-untracked")
+        self.assertEqual(self.printed(*args), name + b"\nnew file\n")
+        self.assertEqual(self.printed(*args, "-0", "--paths-from", "-", payload=name + b"\0"), name + b"\0")
+        self.assertEqual(self.printed(*args, "--exclude-glob", "*.py"), b"new file\n")
+
     def test_path_lists_reject_empty_oversized_and_ambiguous_inputs_before_search(self):
         include, exclude = self.home / "include", self.home / "exclude"
         include.write_text("src\n")
@@ -507,13 +581,30 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
     def test_scoped_grep_ignores_binary_matches_even_if_the_nul_follows_the_hit(self):
         (self.bin / "rg").symlink_to(shutil.which("rg"))
         for index, raw in enumerate([b"\0one\n", b"one\n\0binary\n", b"\xff\0one\n",
-                                     b"\0one" + b"x" * (1024 * 1024)]):
+                                     b"\0one" + b"x" * (1024 * 1024),
+                                     b"one\n" + b"x\n" * 32768 + b"\0\n"]):
             (self.cwd / f"binary-{index}.py").write_bytes(raw)
         plain = self.invoke("--grep", "one")
         self.assertEqual(plain[0][6:], [str(self.source)])
         for scope in [("--path", "."), ("--glob", "*.py"), ("--exclude-glob", "*.rs")]:
             self.assertEqual(self.invoke("--grep", "one", *scope), plain)
         self.assertIn("no matches", self.invoke("--grep", "one", "--glob", "binary-*", ok=False))
+        self.assertEqual(self.printed("--grep", "one"), os.fsencode(self.source.name) + b"\n")
+        self.assertEqual(self.printed("--grep", "one", "--path", "binary-4.py", status=1), b"")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux treats // as /")
+    def test_print_paths_normalizes_double_root_before_git_and_list_filters(self):
+        self.git("init", "-q")
+        self.git("add", "--", self.source)
+        event = json.dumps({"type": "match", "data": {
+            "path": {"text": "/" + str(self.source)}, "lines": {"text": "one\n"},
+            "line_number": 1, "submatches": []}}).encode()
+        names = self.printed("--rg-json", "-", payload=event)
+        self.assertEqual(names, os.fsencode(self.source.name) + b"\n")
+        saved = self.home / "matches"
+        saved.write_bytes(event)
+        self.assertEqual(self.printed("--rg-json", saved, "--changed-lines", "--staged",
+                                      "--paths-from", "-", payload=names), names)
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_scoped_grep_skips_oversized_records_before_reading_any_content(self):
@@ -1389,6 +1480,7 @@ os.execv({shutil.which('rg')!r}, sys.argv)
         self.assertIn("5000", self.invoke("--git-changes", ok=False))
         self.git("add", "--", many.name)
         self.assertIn("5000", self.invoke("--git-changes", "--staged", ok=False))
+        self.assertEqual(self.printed("--git-changes", "--staged"), b"a\n")
         many.write_text(many.read_text().removesuffix(" changed\n") + "\n")
         (self.cwd / "new").write_text("one more\n")
         self.assertIn("5000", self.invoke("--git-changes", "--include-untracked", ok=False))

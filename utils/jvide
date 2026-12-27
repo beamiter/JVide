@@ -18,6 +18,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --changed-lines --staged
     jvide --grep 'def ' --changed-lines --change-context 5
     jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
+    jvide --grep FIXME --changed-lines --print-paths
+    jvide --git-changes --print-paths -0 | jvide --grep TODO --paths-from - -0
     git ls-files -z -- src | jvide --grep TODO --paths-from - -0
     jvide --git-changes --paths-from review.txt --exclude-paths-from skip.txt
     jvide --grep FIXME --changed-lines --include-untracked --path src
@@ -74,6 +76,12 @@ Use --paths-from FILE or --exclude-paths-from FILE to supply literal
 Use - for stdin once. Add -0 for NUL separators in all path lists.
 Keep each list nonempty. Up to 50000 entries and 8 MiB combined,
 with at most 4096 bytes per path.
+Use --print-paths with --grep, --rg-json or --git-changes to write
+one literal path per selected file in first-hit order without opening Vim.
+Names are relative to the current directory. -0 applies to both input
+and output path lists. Exit 1 for no results, 2 for invalid input.
+The same path list limits apply to output. Instead of Vim's 5000-location
+limit, allow up to 50000 Git hunks or distinct match ranges to verify.
 Use --changed-files with --grep or --rg-json to search entire changed
 files, including unchanged lines and renamed files. --staged chooses
 file names from the index, but the text always comes from the worktree.
@@ -308,10 +316,19 @@ def rg_positions(data):
         previous, previous_end = start, end
 
 
+def search_absolute(path):
+    # Linux treats //a as /a. abspath preserves the double slash, while
+    # relpath (used for path lists) drops it. Keep both spellings in sync.
+    name = os.path.abspath(os.fsdecode(path))
+    if sys.platform.startswith("linux") and name.startswith("//"):
+        return name[1:]
+    return name
+
+
 def rg_path_key(path):
     # Match path components (src/ never covers src2/). Keep aliases distinct
     # and avoid consulting the filesystem even when a parent has disappeared.
-    return os.path.join(os.path.abspath(path), "")
+    return os.path.join(search_absolute(path), "")
 
 
 class RgInput:
@@ -321,7 +338,7 @@ class RgInput:
         self.remaining = 64 * 1024 * 1024
         self.number = 0
 
-    def matches(self, stream, replay=None, *, explicit_files=False):
+    def matches(self, stream, replay=None, *, check_binary=False):
         limit = 1024 * 1024
         too_large = f"{self.source} input exceeds 1 MiB per event or 64 MiB total"
         pending = []
@@ -331,7 +348,7 @@ class RgInput:
             if self.remaining < 0:
                 raise ValueError(too_large)
             if len(record) > limit:
-                if not explicit_files:
+                if not check_binary:
                     raise ValueError(too_large)
                 # A binary blob can be a single huge "line". Drain the
                 # record without decoding it. Only a confirmed binary file
@@ -356,9 +373,9 @@ class RgInput:
                 raise ValueError(f"{self.source} line {self.number}: invalid ripgrep event") from error
             except ValueError as error:
                 raise ValueError(f"{self.source} line {self.number}: {error}") from error
-            if explicit_files:
-                # Explicit operands make rg report hits even in binary
-                # files. Only the end event tells us if it saw a NUL,
+            if check_binary:
+                # Even recursive searches may report a hit before rg
+                # detects binary data. The end event tells us if it saw a NUL,
                 # possibly *after* the last match. Buffer one file's raw
                 # records under the same input cap, not decoded match trees.
                 if kind == "match":
@@ -371,22 +388,59 @@ class RgInput:
                             yield number, json.loads(raw)["data"]
                     pending.clear()
                 elif pending and kind in ("begin", "summary"):
-                    raise ValueError("--grep returned incomplete file results")
+                    raise ValueError("--grep failed: incomplete file results")
             elif kind == "match":
                 yield self.number, data
         if pending:
-            raise ValueError("--grep returned incomplete file results")
+            raise ValueError("--grep failed: incomplete file results")
 
 
 def input_stream(source):
     return nullcontext(sys.stdin.buffer) if source == "-" else open(source, "rb")
 
 
+PATH_LIST_BYTES = 8 * 1024 * 1024
+PATH_LIST_COUNT = 50000
+PATH_BYTES = 4096
+
+
+class PathOutput:
+    """Collect a reusable path list without emitting partially verified results."""
+
+    def __init__(self, null):
+        self.separator = b"\0" if null else b"\n"
+        self.names = {}
+        self.remaining = PATH_LIST_BYTES
+        self.previous = None
+
+    def add(self, path):
+        if path == self.previous:
+            return
+        self.previous = path
+        relative = os.path.relpath(path)
+        if ".." in path.parts and not path.samefile(relative):
+            raise ValueError("Cannot normalize a path that crosses a symlink")
+        name = os.fsencode(relative)
+        if name in self.names:
+            return
+        if len(name) > PATH_BYTES:
+            raise ValueError("--print-paths path exceeds 4096 bytes")
+        self.remaining -= len(name) + 1
+        if self.remaining < 0 or len(self.names) >= PATH_LIST_COUNT:
+            raise ValueError("--print-paths exceeds 50000 files or 8 MiB")
+        self.names[name] = None
+
+    def write(self):
+        if not self.names:
+            raise SystemExit(1)
+        sys.stdout.buffer.write(self.separator.join(self.names) + self.separator)
+
+
 def load_path_lists(args):
     # These are filters, not Vim arguments. Share one budget across all
     # inputs, independent of ARG_MAX, and never let an empty inclusion list
     # turn a restricted search into a full-tree walk.
-    remaining = 8 * 1024 * 1024
+    remaining = PATH_LIST_BYTES
     count = 0
     for option, sources, paths in (("--paths-from", args.paths_from, args.include_path),
                                    ("--exclude-paths-from", args.exclude_paths_from, args.exclude_path)):
@@ -399,9 +453,9 @@ def load_path_lists(args):
             before = count
             for value in path_records(data, args.null):
                 count += 1
-                if count > 50000:
+                if count > PATH_LIST_COUNT:
                     raise ValueError("Path lists exceed 50000 entries in total")
-                if len(os.fsencode(value)) > 4096:
+                if len(os.fsencode(value)) > PATH_BYTES:
                     raise ValueError(f"{option} path {count - before} exceeds 4096 bytes")
                 paths.append(value)
             if count == before:
@@ -417,7 +471,8 @@ def saved_matches(source):
     with input_stream(source) as stream:
         for number, data in RgInput("--rg-json").matches(stream, replay):
             try:
-                names.add(os.path.abspath(rg_bytes(data.get("path"))))
+                path = rg_bytes(data.get("path"))
+                names.add(os.fsencode(search_absolute(path)))
             except ValueError as error:
                 raise ValueError(f"--rg-json line {number}: {error}") from error
     replay.seek(0)
@@ -441,10 +496,11 @@ def changed_windows(spans, context):
     return windows
 
 
-def read_rg(records, scope, source, changes=None):
+def read_rg(records, scope, source, changes=None, output=None):
     files, ranges, lengths = [], [], []
     previous = path = windows = None
     checks = {}
+    match_checks = 0
     used_windows = set()
     for number, data in records:
         try:
@@ -457,7 +513,7 @@ def read_rg(records, scope, source, changes=None):
                 if not scope.accepts(path):
                     path = None
                 if changes is not None and path is not None:
-                    absolute = Path(os.path.abspath(path))
+                    absolute = Path(search_absolute(path))
                     if absolute not in changes:
                         path = None
                     elif changes[absolute] is None and (absolute.is_symlink() or not absolute.is_file()):
@@ -493,7 +549,15 @@ def read_rg(records, scope, source, changes=None):
                         used_windows.add((path, i))
                         for run in windows[i][2]:
                             required.setdefault(run, True)
-                    required[start, end, token[6:]] = False
+                    span = start, end, token[6:]
+                    if required.get(span) is not False:
+                        match_checks += 1
+                        if match_checks > 50000:
+                            raise ValueError("More than 50000 match ranges to verify, narrow the search")
+                        required[span] = False
+                if output is not None:
+                    output.add(path)
+                    continue
                 if len(files) >= 5000:
                     raise ValueError("More than 5000 locations, narrow the search or use --path")
                 files.append((path, point))
@@ -613,7 +677,7 @@ def grep_records(command, operands, deadline):
     for batch in grep_batches(operands):
         with command_output([*command, "--", *batch], deadline) as proc:
             saw_match = False
-            for record in reader.matches(proc.stdout, explicit_files=batch != [b"."]):
+            for record in reader.matches(proc.stdout, check_binary=True):
                 saw_match = True
                 yield record
             status = proc.wait()
@@ -709,13 +773,15 @@ class GrepSearch:
         else:
             yield b"."
 
-    def search(self, changes):
-        command = [*self.command, "--json", "--line-number"]
+    def search(self, changes, output=None):
+        # mmap may inspect only the start of a file for binary data
+        # when the same file is passed as a single explicit operand.
+        command = [*self.command, "--no-mmap", "--json", "--line-number"]
         command.extend("--regexp=" + pattern for pattern in self.args.grep)
         deadline = monotonic() + 20
         with closing(self.operands(changes, deadline)) as operands:
             with closing(grep_records(command, operands, deadline)) as records:
-                return read_rg(records, self.scope, "--grep", changes)
+                return read_rg(records, self.scope, "--grep", changes, output)
 
 
 def validate_git_paths(root, values, option, deadline):
@@ -728,7 +794,7 @@ def validate_git_paths(root, values, option, deadline):
         try:
             # Check symlink targets too, but match the literal worktree name.
             path.resolve().relative_to(root)
-            Path(os.path.abspath(path)).relative_to(root)
+            Path(search_absolute(path)).relative_to(root)
         except (ValueError, RuntimeError) as error:
             raise ValueError(f"{option} must stay inside the Git working tree") from error
 
@@ -1131,6 +1197,9 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
                     continue
                 if len(hunks) >= 50000:
                     raise ValueError("--changed-lines exceeds 50000 Git hunks; narrow the paths")
+            elif args.print_paths:
+                if len(hunks) >= 50000:
+                    raise ValueError("--print-paths exceeds 50000 Git hunks, narrow the paths")
             elif len(hunks) >= 5000:
                 raise ValueError("--git-changes found more than 5000 locations")
             hunks.append(hunk)
@@ -1179,7 +1248,7 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
         for path, spans in changes.items():
             changes[path] = changed_windows(spans, args.change_context or 0)
         return changes
-    if not hunks:
+    if not hunks and not args.print_paths:
         kind = "text" if args.include_untracked else "tracked text"
         raise ValueError(f"--git-changes found no {kind} changes to open")
     return hunks
@@ -1408,12 +1477,19 @@ def main():
                         help="read literal --exclude-path filters from a file or - for stdin (repeatable)")
     parser.add_argument("-0", "--null", action="store_true",
                         help="separate entries in file and path lists with NUL instead of newlines")
+    parser.add_argument("--print-paths", action="store_true",
+                        help="print unique paths from --grep, --rg-json or --git-changes and exit")
     utilities = parser.add_mutually_exclusive_group()
     utilities.add_argument("--doctor", action="store_true", help="show launch mode, host and runtime paths")
     utilities.add_argument("--setup-debug", action="store_true", help="install debugpy in JVide's target directory")
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
     search = args.rg_json is not None or args.grep is not None
+    if args.print_paths:
+        if not (search or args.git_changes):
+            parser.error("--print-paths requires --grep, --rg-json or --git-changes")
+        if args.layout or args.mode or args.host or args.doctor or args.setup_debug or args.at is not None:
+            parser.error("--print-paths cannot be combined with editor or utility options")
     if args.change_mode and not search:
         parser.error(f"{args.change_mode} requires --grep or --rg-json")
     if args.change_context is not None:
@@ -1465,8 +1541,8 @@ def main():
     stdin_count = (input_source == "-") + path_lists.count("-")
     if stdin_count > 1:
         parser.error("Only one input may read stdin (-)")
-    if args.null and args.files_from is None and not path_lists:
-        parser.error("--null needs --files-from, --paths-from or --exclude-paths-from")
+    if args.null and args.files_from is None and not path_lists and not args.print_paths:
+        parser.error("--null needs --files-from, --paths-from, --exclude-paths-from or --print-paths")
     if args.files_from is not None or args.git_changes or search:
         if (args.mode not in (None, "tui") or args.host or args.paths
                 or args.at is not None or args.doctor or args.setup_debug):
@@ -1474,6 +1550,7 @@ def main():
         args.mode = "tui"
         try:
             changes = matches = replay = None
+            output = PathOutput(args.null) if args.print_paths else None
             load_path_lists(args)
             scope = FileScope(args)
             scan = GrepSearch(args, options, scope) if args.grep is not None else None
@@ -1484,20 +1561,27 @@ def main():
                 changes = git_changes(args, revision, scope, scan=scan, matches=matches)
             if args.git_changes:
                 hunks = git_changes(args, revision, scope)
+                if output is not None:
+                    for hunk in hunks:
+                        output.add(hunk[0])
+                    return output.write()
                 # Like SimpleGit, anchor pure deletions on the preceding line.
                 files = [(path, (max(1, row), 1)) for path, row, _, _ in hunks]
                 counts = [h[2] for h in hunks]
                 env["JVIDE_HUNK_DIGESTS"] = "".join(h[3] for h in hunks)
             elif args.grep is not None:
-                files, metadata = scan.search(changes)
+                files, metadata = scan.search(changes, output)
             else:
                 with replay if replay is not None else input_stream(input_source) as stream:
                     if args.rg_json is not None:
                         # Keep structured positions separate from colon-suffixed path arguments.
-                        files, metadata = read_rg(RgInput("--rg-json").matches(stream), scope, "--rg-json", changes)
+                        records = RgInput("--rg-json").matches(stream)
+                        files, metadata = read_rg(records, scope, "--rg-json", changes, output)
                     else:
                         args.paths = read_paths(stream, args.null)
             if search:
+                if output is not None:
+                    return output.write()
                 if not files:
                     option = "--grep" if args.grep is not None else "--rg-json"
                     parser.error(f"{option} found no matches")
