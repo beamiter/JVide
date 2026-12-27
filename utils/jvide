@@ -10,6 +10,8 @@
     jvide --tabs README.org src/app.py
     jvide --tabs --files-from locations.txt
     git diff --name-only --diff-filter=ACMR -z | jvide -0 --files-from -
+    jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
+    jvide --grep 'foo.bar(' --fixed-strings --ignore-case
     rg --json 'TODO|FIXME' src | jvide --rg-json -
     jvide --rg-json matches.jsonl --path src --exclude-path src/generated
     jvide --git-changes
@@ -35,6 +37,10 @@ File lists use the same locations relative to the current directory.
 Empty records are skipped. Spaces and duplicate paths are preserved.
 Use :JVideArgs to filter the list and CTRL-L to preview a location.
 Even with --null each path must fit on one line.
+Use --grep for a case-sensitive ripgrep regex in the current directory.
+This search follows ripgrep's default ignore rules, skips user config
+and runs for up to 20 seconds. Use --grep=-name for a leading dash.
+Path filters select results without changing which files are searched.
 Ripgrep JSON opens one argument per match, including repeats on a line.
 Run in the search directory. Use UTF-8 text, with line numbers enabled.
 Filter names with --path and --exclude-path. Relative and absolute paths
@@ -222,7 +228,7 @@ def rg_path_key(path):
     return os.path.join(os.path.abspath(path), "")
 
 
-def read_rg(stream, paths, exclude_paths):
+def read_rg(stream, paths, exclude_paths, source):
     included = tuple(rg_path_key(location(value, literal=True)[0]) for value in paths)
     excluded = tuple(rg_path_key(location(value, literal=True)[0]) for value in exclude_paths)
     # Bound verbose context separately from the arguments retained for Vim.
@@ -233,7 +239,7 @@ def read_rg(stream, paths, exclude_paths):
     for number, record in enumerate(iter(lambda: stream.readline(record_limit + 1), b""), 1):
         remaining -= len(record)
         if len(record) > record_limit or remaining < 0:
-            raise ValueError("--rg-json input exceeds 1 MiB per event or 64 MiB total")
+            raise ValueError(f"{source} input exceeds 1 MiB per event or 64 MiB total")
         if not record.strip():
             continue
         try:
@@ -264,14 +270,47 @@ def read_rg(stream, paths, exclude_paths):
                 files.append((path, point))
                 ranges.append(token)
         except (KeyError, TypeError, RecursionError) as error:
-            raise ValueError(f"--rg-json line {number}: invalid ripgrep event") from error
+            raise ValueError(f"{source} line {number}: invalid ripgrep event") from error
         except OSError as error:
-            raise ValueError(f"--rg-json line {number}: {error.strerror}") from error
+            raise ValueError(f"{source} line {number}: {error.strerror}") from error
         except ValueError as error:
-            raise ValueError(f"--rg-json line {number}: {error}") from error
-    if not files:
-        raise ValueError("--rg-json found no matches")
+            raise ValueError(f"{source} line {number}: {error}") from error
     return files, "".join(ranges)
+
+
+@contextmanager
+def command_output(command, deadline, env=None):
+    # Bound both a stalled read and the wait after EOF. A parser may reject
+    # the stream early while the child is still writing to its pipe.
+    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
+        timer = Timer(deadline - monotonic(), proc.kill)
+        timer.start()
+        try:
+            yield proc
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+
+
+def grep(pattern, fixed, ignore_case, paths, exclude_paths):
+    rg = shutil.which("rg")
+    if not rg:
+        raise ValueError("--grep needs ripgrep (rg) on PATH")
+    command = [rg, "--no-config", "--json", "--line-number"]
+    if fixed:
+        command.append("--fixed-strings")
+    if ignore_case:
+        command.append("--ignore-case")
+    # Explicitly search the directory even when stdin is a pipe. Do not
+    # pass filtered names as operands, which would bypass ignore rules.
+    command.extend(["--regexp=" + pattern, "--", "."])
+    with command_output(command, monotonic() + 20) as proc:
+        files, ranges = read_rg(proc.stdout, paths, exclude_paths, "--grep")
+        status = proc.wait()
+        if status and (status != 1 or files):
+            raise ValueError("--grep failed or timed out")
+    return files, ranges
 
 
 def git_paths(root, values, option):
@@ -549,17 +588,10 @@ def git_output(command, budget=None):
     env.pop("GIT_DIFF_OPTS", None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     budget = budget or GitBudget()
-    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
-        timer = Timer(budget.deadline - monotonic(), proc.kill)
-        timer.start()
-        try:
-            yield budget.lines(proc.stdout, command[1])
-            if proc.wait():
-                raise ValueError(f"--git-changes {command[1]} failed or timed out")
-        finally:
-            timer.cancel()
-            if proc.poll() is None:
-                proc.kill()
+    with command_output(command, budget.deadline, env) as proc:
+        yield budget.lines(proc.stdout, command[1])
+        if proc.wait():
+            raise ValueError(f"--git-changes {command[1]} failed or timed out")
 
 
 def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include_untracked):
@@ -626,7 +658,8 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include
 
 
 def restore_terminal_input():
-    # Vim must receive keystrokes instead of EOF from the drained pipe.
+    # A file list consumes its input, while --grep ignores it. In both
+    # cases Vim must get its keystrokes from the terminal.
     if not sys.stdin.isatty():
         try:
             terminal = os.ttyname(sys.stdout.fileno()) if sys.stdout.isatty() else "/dev/tty"
@@ -799,8 +832,12 @@ def main():
                          help="read one path or location per line, or use - for stdin (implies --tui)")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
+    sources.add_argument("--grep", metavar="PATTERN",
+                         help="search this directory with ripgrep and open matches (implies --tui)")
     sources.add_argument("--git-changes", action="store_true",
                          help="open tracked worktree changes relative to HEAD by default (implies --tui)")
+    parser.add_argument("--fixed-strings", action="store_true", help="treat the --grep pattern as literal text")
+    parser.add_argument("--ignore-case", action="store_true", help="ignore case in --grep")
     index = parser.add_mutually_exclusive_group()
     index.add_argument("--unstaged", action="store_true", help="compare --git-changes against the index")
     index.add_argument("--staged", action="store_true", help="review only changes staged in the index")
@@ -811,9 +848,9 @@ def main():
     parser.add_argument("--merge-base", action="store_true",
                         help="compare --git-changes against the common ancestor of HEAD and --base REV")
     parser.add_argument("--path", dest="include_path", action="append", default=[], metavar="PATH",
-                        help="limit --git-changes or --rg-json to a literal file or directory (repeatable)")
+                        help="limit Git or ripgrep results to a literal file or directory (repeatable)")
     parser.add_argument("--exclude-path", action="append", default=[], metavar="PATH",
-                        help="omit a file or directory from --git-changes or --rg-json (repeatable, overrides --path)")
+                        help="omit a file or directory from Git or ripgrep results (repeatable, overrides --path)")
     parser.add_argument("-0", "--null", action="store_true",
                         help="separate --files-from entries with NUL instead of newlines")
     utilities = parser.add_mutually_exclusive_group()
@@ -823,8 +860,15 @@ def main():
     args = parser.parse_args()
     if (args.unstaged or args.staged or args.include_untracked or args.base or args.merge_base) and not args.git_changes:
         parser.error("--staged, --unstaged, --include-untracked, --base and --merge-base require --git-changes")
-    if (args.include_path or args.exclude_path) and not args.git_changes and args.rg_json is None:
-        parser.error("--path and --exclude-path require --git-changes or --rg-json")
+    search = args.rg_json is not None or args.grep is not None
+    if (args.include_path or args.exclude_path) and not (args.git_changes or search):
+        parser.error("--path and --exclude-path require --git-changes, --rg-json or --grep")
+    if (args.fixed_strings or args.ignore_case) and args.grep is None:
+        parser.error("--fixed-strings and --ignore-case require --grep")
+    if args.grep == "":
+        parser.error("--grep expects a non-empty pattern")
+    if args.grep is not None and args.literal:
+        parser.error("Use --fixed-strings for a literal --grep pattern")
     if args.unstaged and (args.base or args.merge_base):
         parser.error("--unstaged cannot be combined with --base or --merge-base")
     if args.staged and args.include_untracked:
@@ -843,23 +887,30 @@ def main():
     env.pop("JVIDE_MATCH_RANGES", None)
     if args.null and args.files_from is None:
         parser.error("--null needs --files-from")
-    if input_source is not None or args.git_changes:
+    if args.files_from is not None or args.git_changes or search:
         if (args.mode not in (None, "tui") or args.host or args.paths
                 or args.at is not None or args.doctor or args.setup_debug):
-            parser.error("--files-from, --rg-json and --git-changes replace paths and open in this terminal")
+            parser.error("--files-from, --rg-json, --grep and --git-changes replace paths and open in this terminal")
         args.mode = "tui"
         try:
             if args.git_changes:
                 files, counts, env["JVIDE_HUNK_DIGESTS"] = git_changes(
                     revision, args.merge_base, args.include_path, args.exclude_path,
                     args.unstaged, args.staged, args.include_untracked)
+            elif args.grep is not None:
+                files, env["JVIDE_MATCH_RANGES"] = grep(
+                    args.grep, args.fixed_strings, args.ignore_case, args.include_path, args.exclude_path)
             else:
                 with nullcontext(sys.stdin.buffer) if input_source == "-" else open(input_source, "rb") as stream:
                     if args.rg_json is not None:
                         # Keep structured positions separate from colon-suffixed path arguments.
-                        files, env["JVIDE_MATCH_RANGES"] = read_rg(stream, args.include_path, args.exclude_path)
+                        files, env["JVIDE_MATCH_RANGES"] = read_rg(
+                            stream, args.include_path, args.exclude_path, "--rg-json")
                     else:
                         args.paths = read_paths(stream, args.null)
+            if search and not files:
+                option = "--grep" if args.grep is not None else "--rg-json"
+                parser.error(f"{option} found no matches")
         except (OSError, ValueError) as error:
             parser.error(str(error))
     elif not args.paths:
@@ -921,9 +972,9 @@ def main():
         if mode in ("tui", "terminal"):
             terminal_environment(env)
         if mode in ("here", "tui"):
-            if input_source == "-":
+            if input_source == "-" or (args.grep is not None and sys.stdout.isatty()):
                 restore_terminal_input()
-            in_place(files, args.layout, env, search=args.rg_json is not None, counts=counts)
+            in_place(files, args.layout, env, search=search, counts=counts)
         # Never lend a new window the parent's screen or title ownership.
         for key in ("JTERM_JVIDE_TUI", "JTERM_JVIDE_BACKGROUND", "VIM_TERMINAL", "VIM_SERVERNAME", "NVIM",
                     "TMUX", "TMUX_PANE", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME"):

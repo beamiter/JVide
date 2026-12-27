@@ -274,6 +274,64 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         paths.write_text("a\nb\0")
         self.invoke("--files-from", paths, "-0", ok=False)
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_grep_handles_literal_patterns_ignores_and_filtering(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        self.git("init", "-q")
+        config = self.home / "rg.conf"
+        config.write_text("--no-ignore\n--hidden\n--no-line-number\n")
+        self.env.update(RIPGREP_CONFIG_PATH=str(config), JVIDE_HUNK_DIGESTS="old")
+        (self.cwd / ".gitignore").write_text("ignored\n")
+        pattern = "--hidden.$(touch BAD) ["
+        flags = ("--grep=" + pattern, "--fixed-strings")
+        line = "中文 " + pattern.upper() + " " + pattern
+        literal = self.cwd / "src/新 [1]*:3"
+        generated = self.cwd / "src/generated/out"
+        sibling = self.cwd / "src2/other"
+        for file in (literal, generated, sibling, self.cwd / ".hidden", self.cwd / "ignored"):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(line + "\n")
+        argv, _, _ = self.invoke(*flags)
+        self.assertCountEqual(argv[6:], [str(literal), str(generated), str(sibling)])
+        self.assertIn("no matches", self.invoke(*flags, "--path", "ignored", ok=False))
+        self.assertIn("no matches", self.invoke(*flags, "--path", "src/*", ok=False))
+        argv, _, env = self.invoke(*flags, "--ignore-case", "--tabs", "--path", "src",
+                                   "--path", literal, "--exclude-path", "src/generated")
+        last = len(line[:line.rindex(pattern)].encode()) + 1
+        self.assertEqual(argv[4:], ["-p", f"+call JVideOpenMatches([[1,8],[1,{last}]], 1)",
+                                    "--", str(literal), str(literal)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record(line) * 2)
+        self.assertNotIn("JVIDE_HUNK_DIGESTS", env)
+        self.assertIn("no matches", self.invoke("--grep", "nonexistent", ok=False))
+        self.assertIn("--grep failed", self.invoke("--grep", "[", ok=False))
+        self.source.write_text("x" * 5001)
+        self.assertIn("5000", self.invoke("--grep", "x", ok=False))
+
+    def test_grep_rejects_partial_searches_and_stops_invalid_producers(self):
+        rg = self.bin / "rg"
+        record = json.dumps({"type": "match", "data": {
+            "path": {"text": self.source.name}, "line_number": 1,
+            "lines": {"text": "one\n"}, "submatches": []}})
+        rg.write_text(f"#!/usr/bin/env python3\nprint({record!r})\nraise SystemExit(2)\n")
+        rg.chmod(0o700)
+        self.assertIn("--grep failed", self.invoke("--grep", "one", ok=False))
+        # Parsing must stop the producer before waiting for it to exit.
+        rg.write_text("#!/usr/bin/env python3\nimport time\nprint('{', flush=True)\ntime.sleep(30)\n")
+        self.assertIn("--grep line 1", self.invoke("--grep", "one", ok=False))
+
+    def test_grep_requires_ripgrep_and_compatible_options(self):
+        for flags in (("--git-changes",), ("--rg-json", "-"), ("--files-from", "-"), ("--here",),
+                      ("--at", "1:2"), ("--literal",), ("--doctor",), ("--host", "frost"), ("--null",),
+                      ("--staged",), (self.source.name,)):
+            with self.subTest(flags=flags):
+                self.invoke("--grep", "one", *flags, ok=False)
+        for flag in ("--fixed-strings", "--ignore-case"):
+            self.assertIn("require --grep", self.invoke("--rg-json", "-", flag, ok=False))
+        self.assertIn("non-empty", self.invoke("--grep", "", ok=False))
+        (self.bin / "python3").symlink_to(sys.executable)
+        self.env["PATH"] = str(self.bin)
+        self.assertIn("needs ripgrep", self.invoke("--grep", "one", ok=False))
+
     def test_rg_json_preserves_order_literal_names_and_inverted_lines(self):
         self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale")
         paths = self.home / "matches.jsonl"
@@ -1035,6 +1093,28 @@ autocmd VimEnter * ++nested call Record()
                   + match_record("文 x汉 x汉", "last") + match_record("end"))
         self.assertEqual(json.loads(result.read_text()), [1, 4, [
             [str(other), 2, 5], [str(other), 3, 5], [str(other), 3, 10], [str(other), 5, 1]], [ranges, 0]])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_grep_opens_each_regex_hit_in_real_vim(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        result, other = self.real_vim()
+        other.write_text("文\n")
+        (self.home / ".vimrc.local").write_text(r"""
+set noswapfile viminfo=
+function! Record() abort
+  let states = [[line('.'), col('.')]]
+  next
+  call add(states, [line('.'), col('.')])
+  call writefile([json_encode([has('ttyin'), argc(), states, g:jvide_match_ranges])], $RESULT)
+  qall!
+endfunction
+autocmd VimEnter * ++nested call Record()
+""")
+        for payload in (None, b"ignored"):
+            self.tty("--grep", "文|x", "--exclude-path", other.name, payload=payload)
+            self.assertEqual(json.loads(result.read_text()),
+                             [1, 2, [[2, 4], [2, 8]], match_record("中文 x") * 2])
+            result.unlink()
 
     def real_vim(self):
         target = shutil.which(os.getenv("VIM9_TEST_VIM") or "vim")
