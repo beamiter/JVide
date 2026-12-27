@@ -135,6 +135,46 @@ try
   call assert_match('src/a.md', getline(4))
   call feedkeys("\<Esc>", 'xt')
 
+  " While a panel is open, no marks or rows from a previous workspace
+  " can ever be resolved against the newly selected project root.
+  SimpleFinderFiles
+  call s:Wait('4 results')
+  call s:Glob('*.rs', '3 results')
+  call feedkeys("\<Tab>", 'xt')
+  call assert_match('1 marked', getline(1))
+  let s:panel = win_getid()
+  let s:list = getqflist({'id': 0, 'changedtick': 0})
+  let g:simpleremote_workspace = {'id': 7, 'kind': 'fixture', 'target': 'local', 'root': '/sample'}
+  doautocmd <nomodeline> User SimpleRemoteConnected
+  call s:Wait('error')
+  call assert_match('Local globs active', getline(4))
+  call assert_notmatch('marked\|a\.rs', join(getline(1, '$')))
+  call feedkeys("\<C-q>", 'xt')
+  call assert_equal(s:list, getqflist({'id': 0, 'changedtick': 0}))
+  call assert_equal(s:panel, win_getid())
+  call feedkeys("\<Esc>", 'xt')
+
+  " A formerly virtual workspace becomes a local projection while another
+  " window is focused. Only the panel should gain a buffer-local mapping.
+  SimpleFinderIGrep
+  let s:panel = win_getid()
+  call assert_false(get(maparg('<F6>', 'n', 0, 1), 'buffer', 0))
+  wincmd p
+  let s:owner = win_getid()
+  let g:simpleremote_workspace.local_root = g:simplefinder_root
+  let g:simpleremote_workspace.mode = 'local'
+  doautocmd <nomodeline> User SimpleRemoteWorkspaceChanged
+  call assert_equal(s:owner, win_getid())
+  call assert_false(get(maparg('<F6>', 'n', 0, 1), 'buffer', 0))
+  call win_gotoid(s:panel)
+  call assert_true(get(maparg('<F6>', 'n', 0, 1), 'buffer', 0))
+  call s:Glob('*.md', '0 results')
+  call feedkeys("cart", 'xt')
+  call s:Wait('1 result')
+  call assert_match('src/a.md', getline(4))
+  call feedkeys("\<Esc>", 'xt')
+  unlet g:simpleremote_workspace
+
   " A late final batch for the cancelled search cannot repaint the filtered
   " panel. The fixture also records the exact options sent on the wire.
   SimpleFinderStop

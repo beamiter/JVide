@@ -7756,6 +7756,24 @@ export def OnTreeMutation(event: string)
   endif
 enddef
 
+# Search rows and marks contain relative paths. Retire both before changing
+# the root, even when a filter or disconnect blocks the replacement request.
+def RetireWorkspaceSearch()
+  CancelActiveSearch()
+  if !PanelSearchesRemote()
+    return
+  endif
+  if s_debounce_timer > 0
+    timer_stop(s_debounce_timer)
+    s_debounce_timer = 0
+  endif
+  s_deferred = false
+  s_notice = ''
+  s_source_missing = false
+  s_local_search_root = ''
+  ClearSearchRows()
+enddef
+
 # Every SimpleRemote event the finder follows lands here; the event name in
 # g:simpleremote_event says which.  Without it (an older SimpleRemote, or a
 # test firing the autocommand by hand) the event is read as the plain
@@ -7819,7 +7837,7 @@ export def OnRemoteWorkspace()
     endif
     s_remote_switching = true
     ClearRemoteCaches()
-    CancelActiveSearch()
+    RetireWorkspaceSearch()
     if PanelSearchesRemote()
       s_loading = true
       s_error = ''
@@ -7827,6 +7845,7 @@ export def OnRemoteWorkspace()
     endif
     return
   endif
+  var resuming = s_remote_switching
   s_remote_switching = false
   if empty(previous) && empty(current)
     # Nothing was followed and nothing is: an event about a workspace the
@@ -7841,9 +7860,10 @@ export def OnRemoteWorkspace()
   # listing again would throw away the work in flight, so take the new
   # snapshot and let it finish; its paths are relative and resolve against
   # the new snapshot exactly as they would have against the old one.
-  if SameRemoteConnection(previous, current)
+  if !resuming && SameRemoteConnection(previous, current)
       && RemoteSearchRoot(previous) ==# RemoteSearchRoot(current)
       && RemoteTransportFor(previous) == RemoteTransportFor(current)
+      && (RemoteTransportFor(current) || ProjectedSearchRoot(previous) ==# ProjectedSearchRoot(current))
     s_remote_workspace = current
     if PanelSearchesRemote()
       s_project_root = FindProjectRoot()
@@ -7855,10 +7875,16 @@ export def OnRemoteWorkspace()
   if !SameRemoteConnection(previous, current)
     ClearRemoteCaches()
   endif
-  CancelActiveSearch()
+  RetireWorkspaceSearch()
   s_remote_workspace = current
   if !PanelSearchesRemote()
     return
+  endif
+  s_project_root = FindProjectRoot()
+  # A projection can change the search engine while the user is in a
+  # different split or tab. Never install a panel mapping on that buffer.
+  if getwininfo(s_panel_winid)[0].bufnr == s_panel_bufnr && PathGlobSource(s_mode)
+    win_execute(s_panel_winid, 'call ' .. expand('<SID>') .. 'SetupGlobKey()')
   endif
   if empty(current) && !empty(previous)
     s_loading = false
@@ -7866,7 +7892,6 @@ export def OnRemoteWorkspace()
     PanelRender()
     return
   endif
-  s_project_root = FindProjectRoot()
   if s_mode ==# 'gitfiles'
     GitFiles(s_query)
   else

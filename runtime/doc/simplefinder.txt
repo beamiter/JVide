@@ -644,12 +644,15 @@ the number of temporary filters and the newest ones first.
 Changing filters keeps your query and insertion point and clears Tab marks
 so an export cannot include newly excluded files. Switching away from Files
 and back restores its filters. |:SimpleFinderResume| also keeps them. A new
-search uses your configured defaults. A malformed glob can cause a panel
+search uses your configured defaults. A bare location such as :42 still
+targets the current buffer directly. A malformed glob can cause a panel
 error. Enter - with <F6> to return to the original scope.
 
-This feature requires a local daemon search. A remote transport cannot
-apply these temporary filters. If <F6> is already mapped, the mapping is
-preserved. A custom mapping can call simplefinder#PathGlob().
+This feature requires a local daemon search. Changing workspaces clears
+the previous results and marks. A remote transport cannot apply temporary
+filters. Clear them with <F6> and - to search there. If <F6> is already
+mapped, the mapping is preserved. A custom mapping can call
+simplefinder#PathGlob().
 
 Search options (grep modes)~
   <C-]>           toggle whole words              flag: [word]
