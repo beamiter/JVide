@@ -24,6 +24,16 @@ if !empty($JTERM_VIM9_VIMRC) && resolve($JTERM_VIM9_VIMRC) ==# resolve(expand('<
   unlet $JTERM_VIM9_VIMRC
 endif
 
+# Vim may shorten an absolute argument or buffer name to a relative one.
+# A leading ~ left in argv() is literal. Shell and :args home expansion
+# already took place before Vim stored the argument.
+def g:JVideArgumentPath(file: string): string
+  if file ==# '' || file =~# '^\a[[:alnum:]+.-]*://'
+    return file
+  endif
+  return fnamemodify(file[0] ==# '~' ? './' .. file : file, ':p')
+enddef
+
 # The launcher's +command runs after Vim has opened its -O/-o/-p windows.
 # A single buffer can appear at several different argument positions. Match
 # the window's argument index, never a filename pattern or just the buffer.
@@ -35,7 +45,7 @@ def g:JVideOpenLayout(positions: list<list<number>>)
     endif
     var index = str2nr(trim(win_execute(win.winid, 'echo argidx()')))
     if index < 0 || index >= len(positions) || index >= argc()
-        || fnamemodify(bufname(win.bufnr), ':p') !=# fnamemodify(argv(index), ':p')
+        || g:JVideArgumentPath(bufname(win.bufnr)) !=# g:JVideArgumentPath(argv(index))
       continue
     endif
     visible[string(index)] = true
@@ -67,14 +77,19 @@ def g:JVideFinishArgument()
   endif
 enddef
 
-# The launcher supplies absolute paths after -- and only numeric positions
-# in the +command. Use the original argv, so :args and :argdelete cannot
-# redirect a pending position to another file. Splits may have local lists.
+# The launcher passes absolute paths except for ./~ names kept literal
+# for netrw. Remember their base across :cd and :VimrcReload.
+if !exists('g:jvide_argument_cwd')
+  g:jvide_argument_cwd = getcwd()
+endif
+
+# Check original argv so :args and :argdelete cannot redirect positions.
 def g:JVideOriginalArgument(i: number, path: string, start: number): bool
   if start <= 0 || argc() != len(v:argv) - start || i < 0 || i >= argc()
     return false
   endif
-  var original = fnamemodify(v:argv[start + i], ':p')
+  var raw = v:argv[start + i]
+  var original = fnamemodify(stridx(raw, './~') == 0 ? g:jvide_argument_cwd .. '/' .. raw : raw, ':p')
   if path ==# original
     return true
   endif
@@ -93,11 +108,11 @@ def LocateArgument()
   endif
   var i = argidx()
   var start = index(v:argv, '--') + 1
-  var path = fnamemodify(argv(i), ':p')
+  var path = g:JVideArgumentPath(argv(i))
   if !g:JVideOriginalArgument(i, path, start)
     g:jvide_argument_points = {}
     unlet! g:jvide_search_hits g:jvide_git_hunks g:jvide_match_ranges g:jvide_match_lengths
-  elseif expand('%:p') ==# path && has_key(g:jvide_argument_points, string(i))
+  elseif g:JVideArgumentPath(bufname()) ==# path && has_key(g:jvide_argument_points, string(i))
     var [row, column] = remove(g:jvide_argument_points, string(i))
     cursor(row, column)
     normal! zvzz
@@ -167,7 +182,7 @@ if !empty($JVIDE_OPEN_AT)
       if type(point) == v:t_list && len(point) == 3 && type(point[0]) == v:t_string
           && type(point[1]) == v:t_number && type(point[2]) == v:t_number
           && point[1] >= 1 && point[1] <= line('$') && point[2] >= 1 && point[2] <= 2147483647
-          && empty(&buftype) && !empty(bufname()) && resolve(expand('%:p')) ==# point[0]
+          && empty(&buftype) && !empty(bufname()) && resolve(g:JVideArgumentPath(bufname())) ==# point[0]
         cursor(point[1], point[2])
         normal! zvzz
       endif

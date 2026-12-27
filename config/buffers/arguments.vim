@@ -58,16 +58,12 @@ def LivePositions(): dict<dict<any>>
       continue
     endif
     var key = trim(win_execute(win.winid, 'echo argidx()'))
-    var name = fnamemodify(bufname(win.bufnr), ':p')
-    if (win.winid == win_getid() || !has_key(positions, key)) && name ==# fnamemodify(argv(str2nr(key)), ':p')
+    var name = g:JVideArgumentPath(bufname(win.bufnr))
+    if (win.winid == win_getid() || !has_key(positions, key)) && name ==# g:JVideArgumentPath(argv(str2nr(key)))
       positions[key] = {point: getcurpos(win.winid)[1 : 2], buf: win.bufnr, tick: getbufvar(win.bufnr, 'changedtick')}
     endif
   endfor
   return positions
-enddef
-
-def Path(file: string): string
-  return file =~# '^\a[[:alnum:]+.-]*://' ? file : fnamemodify(file, ':p')
 enddef
 
 # Only original global arguments may reuse positions from the launcher.
@@ -94,7 +90,7 @@ export def Rows(files: list<string>): list<dict<any>>
   var start = empty(pending) && empty(hits) ? 0 : index(v:argv, '--') + 1
   for i in range(len(files))
     var file = files[i]
-    var name = Path(file)
+    var name = g:JVideArgumentPath(file)
     var pos = get(live, string(i), get(saved, name, {}))
     var label = printf('%s%d', i == argidx() ? '>' : ' ', i + 1)
     if (i < len(hits) || has_key(pending, string(i))) && g:JVideOriginalArgument(i, name, start)
@@ -120,7 +116,7 @@ export def Rows(files: list<string>): list<dict<any>>
       endif
     endif
     var point = get(pos, 'point', [])
-    add(rows, {name: name, path: Card.Display(fnamemodify(file, ':~:.')), index: i, pos: pos,
+    add(rows, {name: name, path: Card.Display(fnamemodify(name, ':~:.')), index: i, pos: pos,
       marked: false, batch: false, digest: '', exact: '', anchor: 0, anchor_column: 0, note: label, at: join(point, ':'),
       lnum: get(point, 0, 1), column: get(point, 1, 1)})
   endfor
@@ -204,8 +200,9 @@ def Groups(rows: list<dict<any>>): dict<list<number>>
   return groups
 enddef
 
-def CheckPosition(lines: list<string>, pos: dict<any>): string
-  return Hunk.Check(lines, pos.hunk[0], pos.hunk[1], pos.hunk_digest, has_key(pos, 'match_column'))
+def CheckPosition(source: dict<any>, pos: dict<any>): string
+  return Hunk.Check(source.lines, pos.hunk[0], pos.hunk[1], pos.hunk_digest,
+    has_key(pos, 'match_column'), get(source, 'mac_eol', false))
 enddef
 
 # The snippet flattens lines and drops outer whitespace. Resolve the first
@@ -290,7 +287,7 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
       # but still reject inconsistent records from a different snapshot.
       var key = printf('%d:%d:%s', first, count, row.pos.hunk_digest)
       if !has_key(checked, key)
-        var error = CheckPosition(source.lines, row.pos)
+        var error = CheckPosition(source, row.pos)
         if !empty(error)
           return {error: printf('参数 %d %s', row.index + 1, error)}
         endif
@@ -482,7 +479,7 @@ export def MultiSelect(menu: dict<any>, selected: dict<any>, code: bool = false)
   endif
   # Stay on the same argument for repeated occurrences in this buffer.
   # A switch may run BufRead/BufEnter hooks, so check the snapshot again.
-  if expand('%:p') !=# focus.name
+  if g:JVideArgumentPath(bufname()) !=# focus.name
     if filewritable(focus.name) != 1 || indexof(getbufinfo({bufloaded: 1}),
         (_, info) => info.name ==# focus.name
           && (getbufvar(info.bufnr, '&readonly') || !getbufvar(info.bufnr, '&modifiable'))) >= 0
@@ -500,7 +497,7 @@ export def MultiSelect(menu: dict<any>, selected: dict<any>, code: bool = false)
       return '打开时文件或参数已变化，请重新搜索'
     endif
   endif
-  if !g:VimrcLocalProjectSource() || !g:VimrcEditablePreview() || expand('%:p') !=# focus.name
+  if !g:VimrcLocalProjectSource() || !g:VimrcEditablePreview() || g:JVideArgumentPath(bufname()) !=# focus.name
     return '需要可编辑的本地 UTF-8 源文件'
   endif
   if !call('simplemulti#SelectRanges', [ranges, preferred])
@@ -584,7 +581,7 @@ export def Visit(row: dict<any>, split: string, from_preview: bool): bool
     g:VimrcWarn('文件已不存在或不可读，请刷新结果')
     return false
   endif
-  if empty(split) && argidx() == row.index && expand('%:p') ==# row.name
+  if empty(split) && argidx() == row.index && g:JVideArgumentPath(bufname()) ==# row.name
     if !from_preview && exact
       normal! m'
       cursor(row.lnum, row.column)
@@ -597,7 +594,7 @@ export def Visit(row: dict<any>, split: string, from_preview: bool): bool
   execute command .. ' ' .. (row.index + 1)
   # With 'confirm', cancelling a save may simply return from :argument.
   # Do not apply a preview selection to a different occurrence of the file.
-  if argidx() != row.index || expand('%:p') !=# row.name
+  if argidx() != row.index || g:JVideArgumentPath(bufname()) !=# row.name
     return false
   endif
   g:JVideFinishArgument()
@@ -643,7 +640,7 @@ export def Move(step: number, count: number, group: bool)
     g:VimrcInfo(step > 0 ? '已超出参数列表末尾' : '已超出参数列表开头')
     return
   endif
-  var name = Path(argv(i))
+  var name = g:JVideArgumentPath(argv(i))
   var hits = Matches()
   var hit = i < len(hits) && g:JVideOriginalArgument(i, name, index(v:argv, '--') + 1)
   var point = hit ? hits[i] : [1, 1]
@@ -722,7 +719,7 @@ export def CopyMarked(menu: dict<any>): string
     for i in indexes
       var row = rows[i]
       if !empty(row.pos)
-        var error = CheckPosition(snapshot.lines, row.pos)
+        var error = CheckPosition(snapshot, row.pos)
         if !empty(error)
           return printf('参数 %d %s', row.index + 1, error)
         endif

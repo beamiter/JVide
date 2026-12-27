@@ -20,8 +20,17 @@ export def Read(path: string, search: bool = false): dict<any>
   endif
   if current.buf > 0
     try
-      if g:VimrcDiffFile(resolve(path)).text !=# current.lines
-        return {error: '预览已变化', lines: []}
+      var disk = g:VimrcDiffFile(resolve(path)).text
+      if disk !=# current.lines
+        # Vim can detect a single final CR as a Mac line ending. rg
+        # included that byte in its checksum. Only accept this specific
+        # difference, never a different split into multiple physical rows.
+        if len(current.lines) == 1 && getbufvar(current.buf, '&fileformat') ==# 'mac'
+            && getbufvar(current.buf, '&endofline') && disk ==# [current.lines[0] .. "\r"]
+          return {error: '', lines: current.lines, mac_eol: true}
+        else
+          return {error: '预览已变化', lines: []}
+        endif
       endif
     catch
       return {error: unavailable, lines: []}
@@ -32,7 +41,8 @@ enddef
 
 # The launcher normalizes each worktree line with one trailing LF.
 # A pure deletion points at a neighbor for navigation only.
-export def Check(lines: list<string>, first: number, count: number, digest: string, search: bool): string
+export def Check(lines: list<string>, first: number, count: number, digest: string, search: bool,
+    mac_eol: bool = false): string
   var label = search ? '匹配行' : '改动块'
   if count == 0
     return '纯删除，无可选行'
@@ -41,6 +51,9 @@ export def Check(lines: list<string>, first: number, count: number, digest: stri
   endif
   var text = join(lines[first - 1 : first + count - 2], "\n") .. "\n"
   if digest ==# strpart(sha256(text), 0, 16)
+    return ''
+  endif
+  if mac_eol && digest ==# strpart(sha256(lines[0] .. "\r\n"), 0, 16)
     return ''
   endif
   # Vim keeps CRs in mixed LF/CRLF files. Compare using the launcher's

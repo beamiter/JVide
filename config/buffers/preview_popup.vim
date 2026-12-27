@@ -198,6 +198,7 @@ enddef
 
 def HunkError(menu: dict<any>, first: number, count: number): string
   var search = get(menu.browse, 'match_column', 0) > 0
+  var mac_eol = false
   if count > 0
     var current = Hunk.Read(menu.path, search)
     if !empty(current.error)
@@ -205,8 +206,9 @@ def HunkError(menu: dict<any>, first: number, count: number): string
     elseif current.lines !=# menu.lines
       return '预览已变化'
     endif
+    mac_eol = get(current, 'mac_eol', false)
   endif
-  return Hunk.Check(menu.lines, first, count, get(menu.browse, 'hunk_digest', ''), search)
+  return Hunk.Check(menu.lines, first, count, get(menu.browse, 'hunk_digest', ''), search, mac_eol)
 enddef
 
 def DismissHunkError(menu: dict<any>)

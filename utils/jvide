@@ -1709,7 +1709,13 @@ def in_place(files, layout, env, *, search=False, counts=None):
     if path.is_dir():
         os.chdir(path)
     else:
-        args.extend(["--", *(str(item.absolute()) for item, _ in files)])
+        # Vim shortens absolute names below cwd. Keep a literal ./ before
+        # ~ there, or netrw can mistake e.g. ~root for a home directory.
+        prefix = os.path.join(os.getcwd(), "")
+        args.append("--")
+        for item, _ in files:
+            name = str(item.absolute())
+            args.append("./" + name[len(prefix):] if name.startswith(prefix + "~") else name)
     try:
         os.execve(vim, args, env)
     except OSError as error:

@@ -2287,6 +2287,25 @@ autocmd VimEnter * ++nested call Record()
             [2, str(other), 100, 1], [3, str(other), 1, 1], [4, str(other), 150, 4],
             [4, str(other), 66, 4], [0, str(other), 66, 1], [4, str(other), 66, 1]], 0])
 
+    def test_tilde_arguments_stay_literal_after_changing_directory(self):
+        result, _ = self.real_vim()
+        target = self.cwd / "~root"
+        target.write_text("abc\n" * 5)
+        (self.home / "~root").write_text("def\n" * 5)
+        (self.home / ".vimrc.local").write_text(r"""
+set noswapfile viminfo= shortmess+=F
+function! Record() abort
+  let first = [expand('%:p'), line('.'), col('.')]
+  cd $HOME
+  next
+  call writefile([json_encode([first, [expand('%:p'), line('.'), col('.')]])], $RESULT)
+  qall!
+endfunction
+autocmd VimEnter * ++nested call Record()
+""")
+        self.tty("--tui", "~root:2:2", "~root:4:3")
+        self.assertEqual(json.loads(result.read_text()), [[str(target), 2, 2], [str(target), 4, 3]])
+
     def test_replaced_argument_list_cannot_reuse_positions(self):
         result, other = self.real_vim()
         (self.home / ".vimrc.local").write_text(r"""
