@@ -20,14 +20,15 @@ var s_paste_id = 0
 # time, and keying on bufnr() means switching buffers cannot serve a stale list.
 var s_cache: dict<any> = {}
 
-# Selection changes have no text undo entries. Keep a bounded stack per
-# buffer, and never carry byte positions across a change of the text.
-var s_history: dict<list<dict<any>>> = {}
+# Selection changes have no text undo entries. Each transition owns one
+# slot: before the current position it holds an undo snapshot, after it
+# a redo snapshot. Both directions share the same per-buffer limit.
+var s_history: dict<dict<any>> = {}
 const HISTORY_LIMIT = 32
 
 # One post-edit set per buffer. Keep only byte ranges, never the original
 # or replacement strings. A new edit invalidates these independently of
-# the selection-only undo stack.
+# the selection history.
 var s_results: dict<dict<any>> = {}
 
 # `keys` is the Key() set of `items`, carried alongside so that AddItem() can
@@ -316,38 +317,64 @@ export def Reselect(): bool
   return ActivateRanges(deepcopy(result.items), result.items[result.primary])
 enddef
 
-def Remember()
-  var buf = bufnr()
-  var history = get(s_history, buf, [])
-  if empty(history) || history[-1].changedtick != b:changedtick
-    history = []
-    s_history[buf] = history
-  endif
-  var state = LiveState(buf)
+def SelectionEntry(): dict<any>
+  var state = LiveState(bufnr())
   # Item dictionaries and provider ranges are immutable. Only the list
   # of active items changes in place. Rebuild the key set on restore.
   var entry = empty(state) ? EmptyState() : copy(state)
   entry.items = copy(entry.items)
   entry.keys = {}
-  entry.cursor = getpos('.')
-  add(history, entry)
-  if len(history) > HISTORY_LIMIT
-    remove(history, 0)
+  entry.cursor = getcurpos()
+  return entry
+enddef
+
+def Remember()
+  var buf = bufnr()
+  var history = get(s_history, buf, {})
+  if empty(history) || history.tick != b:changedtick
+    history = {tick: b:changedtick, steps: [], position: 0}
+    s_history[buf] = history
+  elseif history.position < len(history.steps)
+    # Only a new selection change starts a branch. Moving the primary
+    # selection or restoring a saved step never comes through here.
+    remove(history.steps, history.position, -1)
   endif
+  add(history.steps, SelectionEntry())
+  if len(history.steps) > HISTORY_LIMIT
+    remove(history.steps, 0)
+  endif
+  history.position = len(history.steps)
+enddef
+
+def CanReplay(buf: number, redo: bool): bool
+  var source = buf == 0 ? bufnr() : buf
+  var history = get(s_history, source, {})
+  if empty(history) || history.tick != getbufvar(source, 'changedtick', -1)
+    return false
+  endif
+  var at = history.position - (redo ? 0 : 1)
+  return at >= 0 && at < len(history.steps) && len(history.steps[at].items) <= MaximumSelections()
 enddef
 
 export def CanUndoSelection(buf: number = 0): bool
-  var source = buf == 0 ? bufnr() : buf
-  var history = get(s_history, source, [])
-  return !empty(history) && history[-1].changedtick == getbufvar(source, 'changedtick', -1)
-    && len(history[-1].items) <= MaximumSelections()
+  return CanReplay(buf, false)
 enddef
 
-export def UndoSelection(): bool
-  if !CanUndoSelection()
+export def CanRedoSelection(buf: number = 0): bool
+  return CanReplay(buf, true)
+enddef
+
+def ReplaySelection(redo: bool): bool
+  if !CanReplay(0, redo)
     return false
   endif
-  var entry = remove(s_history[bufnr()], -1)
+  # Swap in the state we are leaving, including any intervening focus
+  # changes. Publish the new position before Refresh() notifies observers.
+  var history = s_history[bufnr()]
+  var at = history.position - (redo ? 0 : 1)
+  var entry = history.steps[at]
+  history.steps[at] = SelectionEntry()
+  history.position += redo ? 1 : -1
   setpos('.', remove(entry, 'cursor'))
   # Sweep the current paint, including items that we are about to drop.
   var state = State()
@@ -359,6 +386,14 @@ export def UndoSelection(): bool
   b:simplemulti_state = entry
   Refresh()
   return true
+enddef
+
+export def UndoSelection(): bool
+  return ReplaySelection(false)
+enddef
+
+export def RedoSelection(): bool
+  return ReplaySelection(true)
 enddef
 
 # This used to walk the line run by run from column 1 -- match(text, '\k\+',
@@ -1307,7 +1342,14 @@ def ActivateRanges(selected: list<dict<any>>, preferred: dict<any>): bool
       primary = i
     endif
   endfor
-  Remember()
+  # An identical search may change focus but must not fork history.
+  # Still publish the revision to cancel outstanding prompts and pastes.
+  # A reduced provider is a change even if the active fields are the same.
+  var previous = LiveState(bufnr())
+  if get(previous, 'kind', '') !=# 'ranges' || selected !=# previous.items
+      || selected !=# get(previous, 'ranges', [])
+    Remember()
+  endif
   var state = EmptyState()
   state.kind = 'ranges'
   state.ranges = selected

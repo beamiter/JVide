@@ -28,18 +28,44 @@
 *:SimpleMultiRemove*           Remove the primary selection.
 *:SimpleMultiClear*            Clear selections.
 |:SimpleMultiReselect|         Select the results of the last batch edit.
-*:SimpleMultiUndo*             Undo the last change to the selection set.
+|:SimpleMultiUndo|             Undo the last change to the selection set.
+|:SimpleMultiRedo|             Restore the selection change just undone.
 
 The Normal-mode next/above/below mappings accept a count. For example,
 3 CTRL-N adds three matches after the current word or primary selection.
 :4SimpleMultiBelow adds up to four cursors. Reversing direction skips
 existing cursors. A counted action refreshes the set once.
 
-Use :SimpleMultiUndo or <Plug>(simplemulti-undo) to restore the previous
-set and cursor after an addition, skip, removal, clear or refinement.
-Cycling focus alone does not use an undo step. The last 32 steps belong
-to the current buffer. Editing text or unloading the buffer discards them.
-Use |u| for edits. Native undo cannot bring old selection history back.
+                                                       *:SimpleMultiUndo*
+:SimpleMultiUndo
+    Restore the selections and cursor from before the last addition,
+    skip, removal, clear, refinement or |:SimpleMultiReselect|. A counted
+    command such as 3 CTRL-N uses one step. The Normal-mode mapping
+    target is <Plug>(simplemulti-undo).
+
+                                                       *:SimpleMultiRedo*
+:SimpleMultiRedo
+    Reapply a selection change undone with |:SimpleMultiUndo|. The
+    Normal-mode mapping target is <Plug>(simplemulti-redo). For example,
+    to compare a full set of matches with just the first on each line >
+        :SimpleMultiSearch TODO
+        :SimpleMultiSlice line 1
+        :SimpleMultiUndo
+        :SimpleMultiRedo
+<
+    Both directions restore the primary selection, the cursor and the
+    candidates for |:SimpleMultiAll|. An empty set is a valid step. For
+    example, undo the first selection to clear it and redo to recover it.
+
+    Moving the cursor or cycling focus does not consume a step. Redo
+    remains available after a failed selection or an unchanged filter.
+    Making a new selection change after undo discards the steps ahead.
+    Each buffer keeps up to 32 steps across both directions. Lowering
+    g:simplemulti_max_selections can temporarily block an oversized step.
+
+    Changes to |b:changedtick|, including saving a modified buffer, and
+    unloading the buffer invalidate both directions. Use |u| and |CTRL-R|
+    for text edits. Neither restores selection history.
 
                                                    *:SimpleMultiReselect*
 :SimpleMultiReselect
@@ -706,10 +732,15 @@ simplemulti#Reselect()
     Apply |:SimpleMultiReselect|. Return true on success. On failure
     existing selections and selection history stay intact.
 simplemulti#CanUndoSelection([buf])
-    Return whether selection undo is available for this buffer.
+simplemulti#CanRedoSelection([buf])
+    Return whether selection undo or redo is available for the given
+    buffer. Omit [buf] or use 0 for the current buffer. These queries
+    do not create a session, copy selections or read buffer lines.
 simplemulti#UndoSelection()
-    Restore one selection step and return true, or return false if none
-    is available. Does not modify text, registers or the text undo tree.
+simplemulti#RedoSelection()
+    Apply |:SimpleMultiUndo| or |:SimpleMultiRedo|. Return true after
+    restoring one step or false if unavailable. Neither changes text,
+    registers or the text undo tree.
 simplemulti#EditLines({ShiftRows})
     Call a synchronous function with the selected line numbers in ascending
     order, with duplicates removed. Return their new positions in the same

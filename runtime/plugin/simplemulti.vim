@@ -64,6 +64,7 @@ command! SimpleMultiRemove simplemulti#RemoveCurrent()
 command! SimpleMultiClear simplemulti#Clear()
 command! SimpleMultiReselect simplemulti#Reselect()
 command! SimpleMultiUndo simplemulti#UndoSelection()
+command! SimpleMultiRedo simplemulti#RedoSelection()
 command! -bang -nargs=* SimpleMultiReplace simplemulti#Edit('replace<bang>', <q-args>)
 command! -nargs=+ SimpleMultiSubstitute simplemulti#Substitute(<q-args>)
 command! -nargs=* SimpleMultiInsert simplemulti#Edit('insert', <q-args>)
@@ -114,6 +115,7 @@ nnoremap <silent> <Plug>(simplemulti-below) <ScriptCmd>simplemulti#Vertical(1, v
 nnoremap <silent> <Plug>(simplemulti-clear) <ScriptCmd>simplemulti#Clear()<CR>
 nnoremap <silent> <Plug>(simplemulti-reselect) <Cmd>SimpleMultiReselect<CR>
 nnoremap <silent> <Plug>(simplemulti-undo) <Cmd>SimpleMultiUndo<CR>
+nnoremap <silent> <Plug>(simplemulti-redo) <Cmd>SimpleMultiRedo<CR>
 
 # A default key is installed only into a slot that is still free, and only when
 # the user has not already routed this <Plug> target somewhere of their own.
