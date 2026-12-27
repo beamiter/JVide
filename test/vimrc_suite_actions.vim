@@ -28,6 +28,8 @@ command! SimpleEditAlign g:aligned = true
 command! SimpleMultiNumber echo 'number'
 command! SimpleMultiTemplate g:template_prompted = true
 command! SimpleMultiReselect g:reselected = true
+command! -bang SimpleMultiAlign g:aligned_edge = <bang>0 ? 'end' : 'start'
+assert_false(Has('multi_align'))
 assert_false(Has('multi_reselect'))
 command! -bang -nargs=* SimpleMultiSort g:reorder = ['sort' .. '<bang>', <q-args>]
 command! -nargs=* SimpleMultiReverse g:reorder = ['reverse', <q-args>]
@@ -127,6 +129,8 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   "  return get(b:, 'orderable', 0) >= (per_line ? 2 : 1)", 'enddef',
   'export def CanReselect(): bool',
   "  return get(b:, 'reselectable', false)", 'enddef',
+  'export def CanAlign(): bool',
+  "  return get(b:, 'alignable', false)", 'enddef',
   'export def CompleteTransform(lead: string, cmd: string, pos: number): list<string>',
   "  return get(g:, 'transforms', [])", 'enddef',
   'export def Filter(query: string): bool', '  g:filter_pattern = query',
@@ -139,6 +143,9 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   '  return true', 'enddef'], TMP .. '/autoload/simplemulti.vim')
 writefile(['vim9script', 'export def MarkedCount(): number',
   "  return get(g:, 'tree_marks', 1)", 'enddef',
+  'export def GetRoot(): string', "  return get(g:, 'tree_root', '/project')", 'enddef',
+  'export def MarkPattern(pattern: string, unmark: bool = false): bool',
+  '  g:mark_pattern = [pattern, unmark]', '  return true', 'enddef',
   'export def CanUndoMarks(): bool', "  return get(g:, 'undo_marks', false)", 'enddef',
   'export def CanRedoMarks(): bool', "  return get(g:, 'redo_marks', false)", 'enddef',
   'export def FilterSource(): string',
@@ -198,6 +205,16 @@ for name in ['multi_filter', 'multi_extract', 'multi_split', 'multi_unique', 'mu
   assert_false(Has(name), name)
 endfor
 b:selections = {count: 3}
+assert_false(Has('multi_align'))
+b:alignable = true
+VimrcAction simple_multi_align
+assert_equal('start', g:aligned_edge)
+VimrcAction simple_multi_align_end
+assert_equal('end', g:aligned_edge)
+setlocal readonly
+assert_false(Has('multi_align'))
+setlocal noreadonly
+unlet b:alignable
 VimrcAction simple_multi_template
 assert_true(g:template_prompted)
 VimrcAction simple_multi_increment
@@ -321,6 +338,8 @@ command! -bang SimpleTreeFilterQuickfix g:filter_source = <bang>0 ? 'location' :
 command! SimpleTreeClearFilter g:filter_source = ''
 command! -bang SimpleTreeFilterGit g:filter_source = <bang>0 ? 'staged' : 'git'
 command! -bang SimpleTreeMarkVisible g:mark_action = <bang>0 ? 'invert' : 'mark'
+command! -bang -nargs=1 SimpleTreeMarkPattern echo 'pattern'
+assert_false(Has('tree_mark_pattern'))
 command! SimpleTreeFilterMarked g:filter_source = 'marked'
 command! SimpleTreeFilterBookmarks g:filter_source = 'bookmarks'
 command! SimpleTreeMarkUndo g:mark_action = 'undo'
@@ -353,6 +372,25 @@ assert_equal('undo', g:mark_action)
 g:redo_marks = true
 g:tree_marks = 0
 assert_false(Has('tree_filter_marked'))
+assert_true(Has('tree_mark_pattern'))
+assert_false(Has('tree_unmark_pattern'))
+feedkeys(":VimrcAction simple_tree_mark_pattern\<CR>src/.*|let g:injected=1\<CR>", 'xt')
+assert_equal(['src/.*|let g:injected=1', false], g:mark_pattern)
+assert_false(exists('g:injected'))
+def ChangeTreeRoot(): string
+  g:tree_root = '/another'
+  return 'stale'
+enddef
+cnoremap <expr> <F6> <SID>ChangeTreeRoot()
+feedkeys("\<F6>\<CR>", 't')
+try
+  g:VimrcWorkbenchAction('simple_tree_mark_pattern')
+  assert_report('a tree root change during input must cancel marking')
+catch /输入期间文件树已变化/
+endtry
+cunmap <F6>
+unlet g:tree_root
+assert_equal(['src/.*|let g:injected=1', false], g:mark_pattern)
 assert_false(Has('tree_yank_marked'))
 assert_false(Has('tree_yank_absolute'))
 VimrcAction simple_tree_mark_register
@@ -364,6 +402,8 @@ assert_false(Has('tree_subtract_register'))
 VimrcAction simple_tree_filter_bookmarks
 assert_equal('bookmarks', g:filter_source)
 unlet g:tree_marks
+feedkeys(":VimrcAction simple_tree_unmark_pattern\<CR>test_\<CR>", 'xt')
+assert_equal(['test_', true], g:mark_pattern)
 VimrcAction simple_tree_mark_visible
 assert_equal('mark', g:mark_action)
 # Both a local source and the tree itself can request a Git filter.
@@ -371,6 +411,19 @@ assert_true(Has('tree_filter_git'))
 VimrcAction simple_tree_filter_git
 assert_equal('git', g:filter_source)
 win_gotoid(edit_window)
+# A background refresh can change the visible files under the same root
+# without modifying the source buffer or moving focus.
+g:tree_buffer = winbufnr(tree_window)
+autocmd CmdlineLeave * ++once call setbufline(g:tree_buffer, 1, 'new row')
+feedkeys("changed\<CR>", 't')
+try
+  g:VimrcWorkbenchAction('simple_tree_unmark_pattern')
+  assert_report('a changed tree view during input must cancel unmarking')
+catch /输入期间文件树已变化/
+endtry
+assert_equal(['new row'], getbufline(g:tree_buffer, 1))
+unlet g:tree_buffer
+assert_equal(['test_', true], g:mark_pattern)
 VimrcAction simple_tree_yank_marked
 assert_equal('relative', g:mark_action)
 VimrcAction simple_tree_yank_absolute

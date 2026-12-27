@@ -63,13 +63,28 @@ def PluginState(): dict<any>
   }
 enddef
 
-def TreeVisible(): bool
+def TreeBuffer(): number
   for buf in tabpagebuflist()
     if getbufvar(buf, '&filetype') ==# 'simpletree'
-      return true
+      return buf
     endif
   endfor
-  return false
+  return -1
+enddef
+
+def TreeVisible(): bool
+  return TreeBuffer() > 0
+enddef
+
+# While the editor owns input(), the tree can finish a scan or switch
+# filters independently. Only mark the view the user started from.
+def TreePromptTarget(): list<any>
+  var buf = TreeBuffer()
+  var root = Cached('simpletree#GetRoot')
+  if buf <= 0 || type(root) != v:t_string || empty(root)
+    return []
+  endif
+  return [buf, root, getbufvar(buf, 'changedtick')]
 enddef
 
 def CachedHunks(): bool
@@ -427,6 +442,11 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return writable && RestorableSelections()
   elseif scope ==# 'selection-reselect'
     return writable && Boolean(Cached('simplemulti#CanReselect'))
+  elseif scope ==# 'selection-align'
+    if !has_key(cache, 'alignable')
+      cache.alignable = writable && Boolean(Cached('simplemulti#CanAlign'))
+    endif
+    return cache.alignable
   elseif scope ==# 'project-diagnostics'
     return g:VimrcLocalProjectSource()
   elseif scope ==# 'git-hunk-list'
@@ -814,6 +834,8 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
         # the revision even if the user restores the same spans before Enter.
         var selection_prompt = entry.scope ==# 'selection-edit-text'
         var revision = get(b:, 'simplemulti_revision', 0)
+        var tree_prompt = entry.handler ==# 'simpletree#MarkPattern'
+        var tree_target = tree_prompt ? TreePromptTarget() : []
         var value = input(entry.prompt .. ' ')
         if empty(value)
           return false
@@ -823,7 +845,10 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
             || empty(AvailableActions([entry]))
           throw '[JVide] 输入期间源文件或选区已变化，请重新执行'
         endif
-        if selection_prompt
+        if tree_prompt && (empty(tree_target) || tree_target !=# TreePromptTarget())
+          throw '[JVide] 输入期间文件树已变化，请重新执行'
+        endif
+        if selection_prompt || tree_prompt
           var args: list<any> = [value]
           if get(entry, 'bang', '') ==# '!'
             add(args, true)
