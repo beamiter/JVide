@@ -2728,7 +2728,14 @@ def PreviewClose(keep_returned: bool = false)
   endif
   if s_preview_winid > 0
     try
-      popup_close(s_preview_winid)
+      # :wincmd T moves the panel but leaves its tab-local preview behind.
+      # Vim 9.2 can silently ignore popup_close() from a different tab.
+      var tab = get(popup_getoptions(s_preview_winid), 'tabpage', 0)
+      if tab > 0 && tab != tabpagenr()
+        win_execute(win_getid(1, tab), 'call popup_close(' .. s_preview_winid .. ')')
+      else
+        popup_close(s_preview_winid)
+      endif
     catch
     endtry
     s_preview_winid = 0

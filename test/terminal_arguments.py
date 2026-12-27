@@ -1109,6 +1109,32 @@ call writefile(['one hit', 'two hit', 'three hit'], 'result.txt')
             result = self.pty.wait(lambda s: len(s["exported"]) == 3)
             self.assertEqual([point[1:] for point in result["exported"]], [[3, 7], [2, 5], [1, 5]])
 
+    def test_finder_review_sort_in_new_tab_closes_preview_in_original_tab(self):
+        setup = self.setup + """
+nnoremap <F12> <Cmd>wincmd T<CR>
+let g:watch_finder = 1
+let g:simplefinder_preview = 1
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+call writefile(['one hit', 'two hit', 'three hit'], 'result.txt')
+"""
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS="") as original:
+            self.pty.resize(168, 36)
+            self.pty.send(":SimpleFinderIGrep hit\r")
+            self.pty.wait(lambda s: "3 results" in s["finder_status"] and "result.txt" in s["finder_title"])
+            self.pty.send("\x1b[21~\x1bOS")
+            self.pty.wait(lambda s: "标记复核" in s["finder_status"] and s["finder_rows"])
+            self.pty.send("\x1b[24~")
+            self.pty.wait(lambda s: s["tabs"] == 2 and s["windows"] == 1)
+            self.pty.send("\x1b[1;2S")
+            self.pty.wait(lambda s: s["line"] == 6 and "one hit" in s["text"])
+            self.pty.send("\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual([point[1:] for point in result["exported"]], [[3, 7], [2, 5], [1, 5]])
+            self.pty.send("gt")
+            returned = self.pty.wait(lambda s: s["origin"] == original["origin"])
+            self.assertEqual(returned["popups"], 0)
+
     def test_finder_mark_history_restores_empty_review_and_handoff(self):
         setup = self.setup + self.multi + """
 let g:watch_finder = 1
