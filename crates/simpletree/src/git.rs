@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::process::Child;
+use tokio_util::sync::CancellationToken;
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 /// Upper bound on one `git status` run.  Without it a repository on a stalled
@@ -140,7 +142,26 @@ pub async fn git_available() -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    matches!(tokio::time::timeout(GIT_TIMEOUT, command.status()).await, Ok(Ok(status)) if status.success())
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    match tokio::time::timeout(GIT_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        _ => {
+            stop_child(&mut child).await;
+            false
+        }
+    }
+}
+
+// kill_on_drop signals the child but leaves reaping to the runtime, which
+// may exit immediately on EOF. Wait within the request that owns the child.
+// Keep shutdown bounded even if a process is stuck in uninterruptible I/O.
+async fn stop_child(child: &mut Child) {
+    if child.id().is_some() {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+    }
 }
 
 /// Is this directory the root of a real repository?
@@ -279,7 +300,12 @@ fn status_command(scope: &RepoScope) -> tokio::process::Command {
     command
 }
 
-pub async fn repo_status(cache: &GitCache, scope: &RepoScope, force: bool) -> Result<RepoStatus> {
+pub async fn repo_status(
+    cache: &GitCache,
+    scope: &RepoScope,
+    force: bool,
+    cancel: &CancellationToken,
+) -> Result<RepoStatus> {
     let repo_root = scope.repo_root.clone();
     let key: CacheKey = (repo_root.clone(), scope.prefix.clone());
 
@@ -292,15 +318,7 @@ pub async fn repo_status(cache: &GitCache, scope: &RepoScope, force: bool) -> Re
         });
     }
 
-    let (mut statuses, truncated) = tokio::time::timeout(GIT_TIMEOUT, run_status(scope))
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "git status timed out after {} seconds in {}",
-                GIT_TIMEOUT.as_secs(),
-                repo_root.display()
-            )
-        })??;
+    let (mut statuses, truncated) = run_status(scope, cancel).await?;
     aggregate_directories(&mut statuses, &repo_root);
     let statuses = Arc::new(statuses);
     cache.store(key, statuses.clone(), truncated, epoch);
@@ -311,18 +329,41 @@ pub async fn repo_status(cache: &GitCache, scope: &RepoScope, force: bool) -> Re
     })
 }
 
-async fn run_status(scope: &RepoScope) -> Result<(StatusMap, bool)> {
+async fn run_status(scope: &RepoScope, cancel: &CancellationToken) -> Result<(StatusMap, bool)> {
     let mut child = status_command(scope)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context("failed to run git status")?;
+    wait_status(&mut child, &scope.repo_root, cancel).await
+}
+
+async fn wait_status(
+    child: &mut Child,
+    root: &Path,
+    cancel: &CancellationToken,
+) -> Result<(StatusMap, bool)> {
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("git status cancelled")),
+        _ = tokio::time::sleep(GIT_TIMEOUT) => Err(anyhow::anyhow!(
+            "git status timed out after {} seconds in {}", GIT_TIMEOUT.as_secs(), root.display()
+        )),
+        status = read_status(child, root) => status,
+    };
+    if result.is_err() {
+        stop_child(child).await;
+    }
+    result
+}
+
+async fn read_status(child: &mut Child, root: &Path) -> Result<(StatusMap, bool)> {
     let stdout = child.stdout.take().context("missing git stdout")?;
     let stderr = child.stderr.take().context("missing git stderr")?;
     // Drain both pipes concurrently, even once we have enough entries. Git
     // must still be able to exit and report a late error.
     let (result, diagnostic, exit) = tokio::try_join!(
-        parse_porcelain_v2(BufReader::new(stdout), &scope.repo_root),
+        parse_porcelain_v2(BufReader::new(stdout), root),
         read_diagnostic(stderr),
         child.wait(),
     )?;
@@ -483,6 +524,25 @@ fn aggregate_directories(statuses: &mut StatusMap, repo_root: &Path) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_status_reaps_the_child_before_the_request_finishes() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("300")
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = wait_status(&mut child, Path::new("."), &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(child.id().is_none(), "the child has not been reaped");
+    }
+
     #[tokio::test]
     async fn streaming_status_handles_split_renames_and_multibyte_names() {
         let bytes =
@@ -597,7 +657,7 @@ mod tests {
         std::fs::write(root.join("wanted"), "x").unwrap();
         std::fs::write(repo.join("outside"), "x").unwrap();
         let scope = discover_repos(&root).remove(0);
-        let (statuses, truncated) = run_status(&scope).await.unwrap();
+        let (statuses, truncated) = run_status(&scope, &CancellationToken::new()).await.unwrap();
         assert!(!truncated);
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[root.join("wanted").to_str().unwrap()], "U");

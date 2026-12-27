@@ -640,12 +640,12 @@ async fn handle_git_status(
     let mut held: Option<git::RepoStatus> = None;
     let mut first_error: Option<anyhow::Error> = None;
     for scope in &scopes {
-        let status = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            status = git::repo_status(&cache, scope, force) => status,
-        };
-        let status = match status {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        // Let the request reap its git child before the task can finish.
+        let status = match git::repo_status(&cache, scope, force, &cancel).await {
+            _ if cancel.is_cancelled() => return Ok(()),
             Ok(status) => status,
             Err(error) => {
                 debug_log!("git status failed for {:?}: {error}", scope.repo_root);
