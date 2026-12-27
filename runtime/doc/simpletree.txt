@@ -255,7 +255,8 @@ and rebuild all services together.
         and merges duplicate paths. Only readable regular files below
         the root qualify. Missing files, directories, symlinks, remote
         workspaces and empty lists cancel the batch. The path and undo
-        limits of |:SimpleTreeMarkRegister| apply.
+        limits of |:SimpleTreeMarkRegister| apply. To review the list
+        without changing marks, use |:SimpleTreeFilterArgs|.
 
         After |:bwipeout| a relative argument can outlive its buffer.
         Without a matching buffer the command rejects the list. If you
@@ -338,6 +339,34 @@ simpletree#MarkPatternView()
         the same tree share this view. Refreshing the tree retains the
         paths. Repeat the command to read newer results.
 
+                                             *:SimpleTreeFilterArgs*
+:SimpleTreeFilterArgs[!]
+        Show the files in the invoking window's |arglist| and temporarily
+        expand their parent directories. Use ! to show only argument
+        files that are also marked. A marked directory does not match
+        its children. Both forms leave marks and their history intact.
+
+        Use the command in an editor to read its local list, or in the
+        tree to use the tree window's own list. The same checks and path
+        limits as |:SimpleTreeMarkArgs| apply to the entire list, even
+        with !. One invalid argument leaves the previous view in place.
+        Duplicate paths count once. The tree skips hidden dotfiles,
+        then checks |g:simpletree_filter_max_results| against the selected
+        files. An empty or excessive selection keeps the current view.
+        Ignore rules can further reduce the visible rows.
+
+        The view is a snapshot shared by tabs displaying the tree. Repeat
+        the command after changing the argument list or marks. Refreshing
+        retains the selected paths. Use gF to restore manual expansion.
+        The command keeps the active window, argument position and editor
+        view. It does not load the listed buffers. The terminal sidebar
+        shows 参数:N or 已标参数:N for the snapshot count.
+
+                                             *simpletree#FilterArgs()*
+simpletree#FilterArgs([{marked_only}])
+        Pass true for the ! form. Return true when the snapshot is
+        applied or already current, false if rejected or superseded.
+
                                              *:SimpleTreeFilterMarked*
                                              *:SimpleTreeFilterBookmarks*
 :SimpleTreeFilterMarked
@@ -381,9 +410,9 @@ simpletree#MarkPatternView()
                                              *:SimpleTreeClearFilter*
 :SimpleTreeClearFilter
         Cancel any pending Git filter and restore manual expansion.
-        simpletree#FilterSource() returns 'quickfix', 'location', 'git',
-        'staged', 'marked', 'bookmarks', 'daemon' or 'loaded' while
-        filtering, otherwise ''.
+        simpletree#FilterSource() returns 'quickfix', 'location', 'args',
+        'args-marked', 'git', 'staged', 'marked', 'bookmarks', 'daemon'
+        or 'loaded' while filtering, otherwise ''.
         The SimpleTreeFilterChanged event includes source, query and
         count. For a snapshot, count is the number of eligible paths
         and the query is empty. For a name filter, count is zero.

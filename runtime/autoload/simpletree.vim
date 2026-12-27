@@ -228,7 +228,7 @@ var s_git_last_ok: number = 0
 # 按名称或结果列表过滤树，目录展开状态单独维护。
 var s_filter_query: string = ''
 var s_filter_memo: dict<bool> = {}       # dir -> 已加载后代中是否有匹配（'loaded' 模式）
-var s_filter_source = ''                # loaded / daemon / quickfix / location / git / staged / marked / bookmarks
+var s_filter_source = ''                # See :SimpleTreeClearFilter for source names.
 var s_git_filter: dict<any> = {}
 var s_filter_hits: dict<bool> = {}       # 匹配到的路径
 var s_filter_ancestors: dict<bool> = {}  # 匹配路径到根之间的每一级目录
@@ -1793,15 +1793,7 @@ def BCancel(id: number): void
   endif
 enddef
 
-# 取消所有只属于当前前端会话的异步工作。完整缓存与展开状态保留，便于下次打开复用。
-def CancelFrontendWork()
-  if s_render_timer != 0
-    try
-      call timer_stop(s_render_timer)
-    catch
-    endtry
-    s_render_timer = 0
-  endif
+def CancelReveal()
   if s_reveal_timer != 0
     try
       call timer_stop(s_reveal_timer)
@@ -1812,6 +1804,18 @@ def CancelFrontendWork()
   s_reveal_target = ''
   s_reveal_generation += 1
   s_reveal_waiting = {}
+enddef
+
+# 取消所有只属于当前前端会话的异步工作。完整缓存与展开状态保留，便于下次打开复用。
+def CancelFrontendWork()
+  if s_render_timer != 0
+    try
+      call timer_stop(s_render_timer)
+    catch
+    endtry
+    s_render_timer = 0
+  endif
+  CancelReveal()
   if s_fs_refresh_timer != 0
     try
       call timer_stop(s_fs_refresh_timer)
@@ -3283,6 +3287,14 @@ def FilterActive(): bool
   return s_filter_source !=# ''
 enddef
 
+def ArgumentFilter(): bool
+  return s_filter_source ==# 'args' || s_filter_source ==# 'args-marked'
+enddef
+
+def ReviewingPaths(): bool
+  return s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks' || ArgumentFilter()
+enddef
+
 def NameMatchesFilter(name: string): bool
   return stridx(tolower(name), tolower(s_filter_query)) >= 0
 enddef
@@ -3469,7 +3481,7 @@ def ApplyFilter(query: string, source: string = '', files: dict<bool> = {})
   endif
   BumpRenderEpoch()
   Emit('FilterChanged', {query: query, source: s_filter_source, count: len(files)})
-  Render()
+  Render(false)
 enddef
 
 export def ClearFilter()
@@ -3718,8 +3730,10 @@ def ScheduleRender()
   if !s_open
     return
   endif
+  # A directory scan can outlive the filter that started it. Background
+  # redraws must not reapply a saved width after the user clears the view.
   if !exists('*timer_start')
-    Render()
+    Render(false)
     return
   endif
   if s_render_timer != 0
@@ -3734,10 +3748,10 @@ def ScheduleRender()
       if !s_open || session_generation != s_session_generation
         return
       endif
-      Render()
+      Render(false)
     })
   catch
-    Render()
+    Render(false)
   endtry
 enddef
 
@@ -5063,9 +5077,9 @@ def Render(refit: bool = true)
     return
   endif
   var render_started = reltime()
-  # Mark-only changes must respect the current layout. Reapplying the
-  # preferred width here would shrink the editor or a Finder panel.
-  if refit
+  # Mark changes and async scans of a temporary path snapshot must respect
+  # the current layout. Refitting could shrink the editor or a Finder panel.
+  if refit && !ReviewingPaths()
     EnsureWindowAndBuffer()
   endif
 
@@ -6799,7 +6813,9 @@ def FocusRenderedFile(path: string): bool
     return false
   endif
   # As in Render(), apply current sizing preferences before comparing widths.
-  EnsureWindowAndBuffer()
+  if !ReviewingPaths()
+    EnsureWindowAndBuffer()
+  endif
   if !RenderedBufferCurrent() || s_render_width != winwidth(s_winid)
       || RenderConfigSig() !=# s_render_cfg_sig
       || !SubtreeValidPath(s_root, get(g:, 'simpletree_show_root', 1) ? 1 : 0)
@@ -6821,18 +6837,13 @@ def RevealPath(path: string, restoring: bool = false)
     Log('RevealPath: target outside root; skipped: ' .. ap, 'WarningMsg')
     return
   endif
-  s_reveal_generation += 1
+  CancelReveal()
   var reveal_generation = s_reveal_generation
   s_reveal_target = ap
-  s_reveal_waiting = {}
-  if s_reveal_timer != 0
-    try | call timer_stop(s_reveal_timer) | catch | endtry
-    s_reveal_timer = 0
-  endif
 
   # Even a target hidden by the snapshot supersedes the preceding reveal.
   # Retire its callbacks above, then leave the temporary expansion alone.
-  var reviewing = s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks'
+  var reviewing = ReviewingPaths()
   if reviewing && !has_key(s_filter_hits, ap) && !FilterForcesExpand(ap)
     s_reveal_target = ''
     UpdateActiveHighlight()
@@ -8409,29 +8420,37 @@ def FilterSavedPaths(bookmarks: bool)
     echo printf('[SimpleTree] no eligible %s paths in this tree', label)
     return
   endif
+  ApplyPathSnapshot(source, paths)
+enddef
+
+def ApplyPathSnapshot(source: string, paths: dict<bool>): bool
   if s_filter_source ==# source && s_filter_hits ==# paths
     # A Git job can be pending while the previous snapshot is still visible.
     CancelGitFilter()
   else
+    # A pending reveal from the old view must not move this selection.
+    CancelReveal()
     ApplyFilter('', source, paths)
     # A FilterChanged listener may already have replaced this snapshot.
     if s_filter_hits isnot paths
-      return
+      return false
     endif
   endif
   # A new file or a restored bookmark can be newer than a cached listing.
   # Retry missing rows even for an unchanged snapshot, without a new event.
   if s_render_deferred
-    return
+    return true
   endif
   for path in keys(s_filter_ancestors) + keys(paths)
     if path !=# s_root && PathLine(path) == 0
       var parent = fnamemodify(path, ':h')
-      if has_key(s_cache, parent) && !has_key(s_loading, parent)
+      if !has_key(s_loading, parent)
+          && (has_key(s_cache, parent) || has_key(s_scan_errors, parent))
         ScanDirAsync(parent, true)
       endif
     endif
   endfor
+  return true
 enddef
 
 export def FilterMarked()
@@ -8645,14 +8664,14 @@ export def MarkPaths(paths: list<string>, mode: string = 'add'): bool
   return ImportMarkRows(paths, mode, true)
 enddef
 
-export def MarkArgs(mode: string = 'add'): bool
+def ArgumentRows(): list<string>
   if s_root ==# '' || !WinValid()
     echo '[SimpleTree] open the tree in this tab first'
-    return false
+    return []
   endif
   if argc() < 1 || argc() > MARK_LIST_ROWS
     echo '[SimpleTree] expected 1 to 50000 arguments in this window'
-    return false
+    return []
   endif
   # Each live argument uses the buffer's displayed name, even for an
   # unloaded file. Look up that exact name and take its absolute identity.
@@ -8671,7 +8690,7 @@ export def MarkArgs(mode: string = 'add'): bool
     endif
     if info.name ==# '' || getbufvar(info.bufnr, '&buftype') !=# '' || !LocalTreeBuffer(info.bufnr)
       echo '[SimpleTree] expected ordinary local files in this argument list'
-      return false
+      return []
     endif
     names[name] = info.name
     pending -= 1
@@ -8681,11 +8700,47 @@ export def MarkArgs(mode: string = 'add'): bool
   endfor
   if pending > 0
     echo '[SimpleTree] an argument no longer has a matching buffer'
+    return []
+  endif
+  # Preserve argument order for validation errors. CheckedMarkPaths
+  # coalesces duplicate paths before applying either operation.
+  return mapnew(args, (_, name) => names[name])
+enddef
+
+export def MarkArgs(mode: string = 'add'): bool
+  var rows = ArgumentRows()
+  return !empty(rows) && ImportMarkRows(rows, mode, true, true)
+enddef
+
+export def FilterArgs(marked_only: bool = false): bool
+  var rows = ArgumentRows()
+  if empty(rows)
     return false
   endif
-  # Preserve argument order for validation errors. The shared importer
-  # coalesces duplicate paths before computing the undo cost.
-  return ImportMarkRows(mapnew(args, (_, name) => names[name]), mode, true, true)
+  # Validate every argument before narrowing, including unmarked files.
+  var prefix = TreePathPrefix()
+  var files = CheckedMarkPaths(rows, prefix, true, true)
+  if empty(files)
+    return false
+  endif
+  var paths: dict<bool> = {}
+  var limit = FilterMaxResults()
+  for path in files
+    if (marked_only && !IsMarked(path))
+        || (s_hide_dotfiles && strpart(path, strlen(prefix)) =~# '\m\%(^\|/\)\.')
+      continue
+    endif
+    paths[path] = true
+    if len(paths) > limit
+      echo printf('[SimpleTree] more than %d files. Narrow the argument list', limit)
+      return false
+    endif
+  endfor
+  if empty(paths)
+    echo '[SimpleTree] no eligible ' .. (marked_only ? 'marked ' : '') .. 'files in this argument list'
+    return false
+  endif
+  return ApplyPathSnapshot(marked_only ? 'args-marked' : 'args', paths)
 enddef
 
 export def MarkRegister(register: string = '', mode: string = 'add'): bool
@@ -9216,6 +9271,11 @@ def TerminalStatus(width: number, flags: list<string>): string
   if room < 4
     return jvide#display#Elide(path, width)
   endif
+  # Keep the distinction between the argument snapshot and its marked
+  # subset even when the other flags would crowd out the filter name.
+  if ArgumentFilter() && strdisplaywidth(suffix) > room - 5
+    suffix = ' ' .. flags[0]
+  endif
   if strdisplaywidth(suffix) > room - 5
     suffix = jvide#display#Elide(suffix, room - 5)
   endif
@@ -9246,7 +9306,9 @@ export def StatusLine(): string
   if GitFilterPending()
     flags->add('git…')
   endif
-  if FilterActive()
+  if terminal && ArgumentFilter()
+    flags->insert(printf('%s:%d', s_filter_source ==# 'args' ? '参数' : '已标参数', len(s_filter_hits)))
+  elseif FilterActive()
     # 后端过滤是流式到达的，"没有更多结果了"和"结果还在路上"看起来一模一样；
     # 截断同理，否则用户会以为剩下的文件不存在。
     var filter_flag = 'filter:' .. (s_filter_query ==# ''
