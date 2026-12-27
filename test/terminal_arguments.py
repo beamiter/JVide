@@ -1015,6 +1015,129 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    @staticmethod
+    def direct_hits(home):
+        (home / "start.py").write_text("TODO outside\n")
+        (home / "源码 [1].py").write_bytes("中文 TODO + FIXME\r\n\tTODO next\r\n".encode())
+        payload = subprocess.check_output(
+            ["rg", "--no-config", "--json", "--sort=path", "TODO|FIXME", "start.py", "源码 [1].py"],
+            cwd=home, timeout=10)
+        (home / "hits.json").write_bytes(payload)
+        return [terminal_drag.ROOT / "utils/jvide", "--rg-json", "hits.json"]
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_direct_multi_opens_focused_file_without_overwriting_result_lists(self):
+        lists = """
+call setqflist([{'filename':'other', 'lnum':3, 'col':1, 'text':'retain'}])
+call setloclist(0, [{'filename':'text', 'lnum':2, 'col':4, 'text':'keep'}])
+"""
+        with self.pty.editor("forge", self.setup + self.multi + lists, launch=self.direct_hits,
+                             VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual(start["name"], "start.py")
+            self.pty.send(" ba\t\t")
+            menu = self.pty.wait(lambda s: s.get("selected") == 3 and "F4 直接多选" in s["title"])
+            self.click_title(menu, "直接多选")
+            selected = self.pty.wait(lambda s: s["multi"] == ["TODO", "FIXME", "TODO"])
+            self.assertEqual((selected["index"], selected["name"], selected["col"]), (2, "源码 [1].py", 15))
+            self.assertFalse(selected["modified"])
+            self.assertEqual(selected["exported"], [["other", 3, 1]])
+            self.assertEqual(selected["local"], [["text", 2, 4]])
+            self.pty.send(":SimpleMultiReplace 新\r")
+            self.pty.wait(lambda s: s["text"] == "中文 新 + 新")
+            self.pty.send("u")
+            self.pty.wait(lambda s: s["text"] == "中文 TODO + FIXME" and not s["modified"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_direct_multi_intersects_marks_and_code_filter_without_replacing_hidden_hits(self):
+        def launch(home):
+            (home / "file.py").write_text("TODO off\nTODO on FIXME\nTODO only\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "TODO", "--grep", "FIXME", "--type", "py"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" ba\x04\t\t\x04\x0aon\x1bOS")
+            result = self.pty.wait(lambda s: s["multi"] == ["FIXME"])
+            self.assertEqual((result["line"], result["col"]), (2, 9))
+            self.assertEqual(result["pending"], start["pending"])
+            self.assertEqual((result["exported"], result["local"]), ([], []))
+            self.pty.send(":SimpleMultiReplace done\r")
+            self.pty.wait(lambda s: s["text"] == "TODO on done")
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_direct_multi_rejects_stale_other_file_and_absent_marks_before_opening_it(self):
+        with self.pty.editor("ember", self.setup + self.multi, launch=self.direct_hits, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" ba\x04\t\x1bOS")
+            blocked = self.pty.wait(lambda s: "没有标记" in s.get("title", ""))
+            self.assertTrue(blocked["args"][0].startswith("*"))
+            (self.pty.state.parent / "源码 [1].py").write_text("中文 TODO + FIXED\n")
+            self.pty.send("\x04\x1bOS\x11")
+            stale = self.pty.wait(lambda s: "匹配行已变化" in s.get("title", ""))
+            for key in ("name", "index", "pending", "exported", "multi", "modified"):
+                self.assertEqual(stale[key], start[key], key)
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_direct_multi_keeps_picker_on_readonly_target(self):
+        with self.pty.editor("anvil", self.setup + self.multi, launch=self.direct_hits, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(":call bufload(bufnr(argv(1)))\r:call setbufvar(bufnr(argv(1)), '&readonly', 1)\r")
+            self.pty.send(" ba\t\x1bOS")
+            blocked = self.pty.wait(lambda s: "只读" in s.get("title", ""))
+            self.assertEqual((blocked["index"], blocked["name"], blocked["pending"]),
+                             (0, "start.py", start["pending"]))
+            self.pty.send("\x1b\x1b")
+            self.pty.wait(lambda s: not s["popups"] and not s["multi"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_direct_multi_rejects_overlapping_json_events_before_consuming_argument(self):
+        def launch(home):
+            (home / "a.py").write_text("First TODO\n")
+            (home / "b.py").write_text("中文 TODO plus TODO\n")
+            events = [subprocess.check_output(["rg", "--no-config", "--json", pattern, path],
+                                              cwd=home, timeout=10)
+                      for pattern, path in [("TODO", "a.py"), ("ODO", "b.py"), ("TODO", "b.py")]]
+            (home / "combined.jsonl").write_bytes(b"".join(events))
+            return [terminal_drag.ROOT / "utils/jvide", "--rg-json", "combined.jsonl"]
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(":SimpleMultiSearch First\r")
+            self.pty.wait(lambda s: s["multi"] == ["First"])
+            self.pty.send(" ba\t\x1bOS")
+            blocked = self.pty.wait(lambda s: "重叠" in s.get("title", ""))
+            self.assertEqual((blocked["index"], blocked["name"], blocked["pending"], blocked["multi"]),
+                             (0, "a.py", start["pending"], ["First"]))
+            self.pty.send("\x04\t\t\t\x04\x1bOS")
+            chosen = self.pty.wait(lambda s: s["multi"] == ["ODO", "TODO"])
+            self.assertEqual((chosen["index"], chosen["name"], chosen["col"]), (4, "b.py", 18))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_direct_multi_preserves_prior_selections_on_unsupported_and_oversized_ranges(self):
+        with self.pty.editor("aether", self.setup + self.multi, launch=self.multiline, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleMultiSearch head\r")
+            self.pty.wait(lambda s: s["multi"] == ["head"])
+            self.pty.send(" ba\x1bOS")
+            invalid = self.pty.wait(lambda s: "非空单行" in s.get("title", ""))
+            self.assertEqual(invalid["multi"], ["head"])
+        with self.pty.editor("frost", self.setup + self.multi + "\nlet g:simplemulti_max_selections=1\n",
+                             launch=self.direct_hits, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":argument 2\r:SimpleMultiSearch FIXME\r")
+            self.pty.wait(lambda s: s["multi"] == ["FIXME"])
+            self.pty.send(" ba\x1bOS")
+            capped = self.pty.wait(lambda s: "多选上限 1" in s.get("title", ""))
+            self.assertEqual(capped["multi"], ["FIXME"])
+            self.pty.send("\x04\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["TODO"] and not s["popups"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_direct_multi_checks_limit_before_switch_and_loads_plugin_on_demand(self):
+        with self.pty.editor("forge", self.setup + "\nlet g:simplemulti_max_selections=1\n",
+                             launch=self.direct_hits, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" ba\t\x1bOS")
+            capped = self.pty.wait(lambda s: "多选上限 1" in s.get("title", ""))
+            self.assertEqual((capped["index"], capped["name"], capped["pending"]),
+                             (0, "start.py", start["pending"]))
+            self.pty.send("\t\x04\x1bOS")
+            self.pty.wait(lambda s: s["name"] == "源码 [1].py" and not s["popups"])
+            self.pty.send(":SimpleMultiReplace done\r")
+            self.pty.wait(lambda s: s["text"] == "中文 TODO + done")
+
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_exact_hits_export_into_multi_selection_and_undo(self):
         text = "\t中文 testID testID_ TestId 🌐"

@@ -21,6 +21,10 @@ export const REVIEW_MARKED = ['Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Y 复制 Ctrl
   'Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Y 复制 F1', 'Ctrl-S 选块 Ctrl-Y 复制 F1']
 export const MATCH_HINTS = ['F3 标原匹配 Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Q 导出 F1',
   'F3 标原匹配 Ctrl-J 搜代码 Ctrl-Q 导出 F1', 'F3 标原匹配 Ctrl-J 搜代码 F1']
+export const MULTI_HINTS = ['F4 直接多选 F3 标原匹配 Ctrl-J 搜代码 Ctrl-Q 导出 F1',
+  'F4 直接多选 F3 标原匹配 Ctrl-J 搜代码 F1', 'F4 直接多选 F3 标原匹配 F1']
+export const MULTI_GUIDE = ['F4     直接多选焦点文件的原匹配',
+  '仅取筛选结果，有标记时只取标记项', '不更改 quickfix 和位置列表']
 export const MATCH_GUIDE = ['F3     标记单行原匹配的精确范围', 'Ctrl-Q 导出后按 Space xg 多选',
   'Ctrl-K 导出后按 Space xG 多选', '只导入当前文件，跨行用 Ctrl-S']
 const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-D 标记或取消当前项',
@@ -356,6 +360,76 @@ export def SelectHunks(menu: dict<any>, action: string): string
     menu.marked += Mark(row, false)
   endfor
   menu.skipped = len(plan.deletions)
+  return ''
+enddef
+
+# Work on the highlighted file within the current filter. Never silently
+# turn manual points or whole-line marks back into narrow edit ranges.
+export def MultiSelect(menu: dict<any>, selected: dict<any>): string
+  var marked = menu.marked > 0
+  var rows = filter(copy(menu.rows), (_, row) => row.name ==# selected.name && (!marked || row.marked))
+  if empty(rows)
+    return '当前筛选中此文件没有标记，请用 Ctrl-D 标记'
+  endif
+  var limit = call('simplemulti#MaximumSelections', [])
+  if len(rows) > limit
+    return printf('超出多选上限 %d 处，请筛选或用 Ctrl-D 标记', limit)
+  endif
+  var focus = !marked || selected.marked ? selected : rows[0]
+  for row in rows
+    if !has_key(row.pos, 'match_length') || (!empty(row.digest) && empty(row.exact))
+      return '只支持原匹配，请先用 Ctrl-D 取消其他标记'
+    endif
+  endfor
+  var plan = PrepareHunks(rows, 'matches')
+  if !empty(plan.error)
+    return plan.error
+  endif
+  var ranges: list<dict<any>> = []
+  var preferred: dict<any> = {}
+  for pick in plan.picks
+    if !empty(pick.row.digest) && pick.digest !=# pick.row.digest
+      return '标记后文件已变化，请重新打开列表'
+    endif
+    var span = {lnum: pick.first, col: pick.start, length: pick.row.pos.match_length}
+    add(ranges, span)
+    if pick.row is focus
+      preferred = span
+    endif
+  endfor
+  # Stay on the same argument for repeated occurrences in this buffer.
+  # A switch may run BufRead/BufEnter hooks, so check the snapshot again.
+  if expand('%:p') !=# focus.name
+    if filewritable(focus.name) != 1 || indexof(getbufinfo({bufloaded: 1}),
+        (_, info) => info.name ==# focus.name
+          && (getbufvar(info.bufnr, '&readonly') || !getbufvar(info.bufnr, '&modifiable'))) >= 0
+      return '目标文件只读或不可编辑'
+    endif
+    # A saved JSON stream may combine multiple searches in any order.
+    # Reject overlaps before :argument consumes a pending location.
+    sort(ranges, (a, b) => a.lnum == b.lnum ? a.col - b.col : a.lnum - b.lnum)
+    for i in range(1, len(ranges) - 1)
+      var prior = ranges[i - 1]
+      if ranges[i].lnum == prior.lnum && ranges[i].col < prior.col + prior.length
+        return '匹配范围重叠，请用 Ctrl-D 选择独立匹配'
+      endif
+    endfor
+    if !Visit(focus, '', false)
+      return '未能打开匹配文件'
+    endif
+    var source = Hunk.Read(focus.name, true)
+    if !Available(menu) || !empty(source.error) || sha256(join(source.lines, "\n")) !=# plan.picks[0].digest
+      return '打开时文件或参数已变化，请重新搜索'
+    endif
+  endif
+  if !g:VimrcLocalProjectSource() || !g:VimrcEditablePreview() || expand('%:p') !=# focus.name
+    return '需要可编辑的本地 UTF-8 源文件'
+  endif
+  if !call('simplemulti#SelectRanges', [ranges, preferred])
+    return '选区重叠、字符边界无效或超出 SimpleMulti 选择上限'
+  endif
+  cursor(preferred.lnum, preferred.col)
+  normal! zvzz
   return ''
 enddef
 

@@ -49,6 +49,8 @@ git diff --name-only --diff-filter=ACMR -z | jvide --files-from - -0
 jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
 jvide --grep 'client.send(' --fixed-strings --ignore-case
 jvide --grep TODO --grep FIXME --word-regexp
+jvide --grep TODO --type py --type rust --max-depth 3
+jvide --grep port --hidden --type-not log
 jvide --grep 'begin\r?\nfinish' --multiline
 rg --json 'TODO|FIXME' src | jvide --rg-json -
 jvide --rg-json matches.jsonl
@@ -87,14 +89,18 @@ jvide --here README.org
 例如搜索 =TODO= 时跳过 =TODO_LIST= 。加 =--multiline= 允许跨行匹配，
 用 =\r?\n= 兼容 LF 和 CRLF。要让点号也匹配换行，在模式开头加 =(?s)= 。
 这些选项对本次所有模式生效。同一位置匹配多个模式时，沿用 ripgrep 的选择和顺序。
-搜索遵循 ripgrep 默认的隐藏文件和忽略规则，跳过个人配置，最长运行 20 秒。
+搜索默认跳过隐藏文件，遵循 ripgrep 的忽略规则，跳过个人配置，最长运行 20 秒。
+=--type= 限定文件类型，可重复指定，=--type-not= 排除指定类型。可用
+=rg --type-list= 查看类型名。=--max-depth 1= 只搜当前目录，每加一层多查一级子目录。
+=--hidden= 包含隐藏文件，仍跳过 =.git=、=.hg= 和 =.svn=，也遵守忽略规则。
+以上选项直接控制 =--grep= 的扫描范围。
 =--path= 和 =--exclude-path= 只筛选返回的结果，扫描范围和忽略规则保持不变。
 
 也可用 =--rg-json= 导入已有的 ripgrep 搜索结果。两种方式都为每处匹配保留
 一个位置，同一行出现多次也能分别跳转。跨行匹配定位到起点，列号按 UTF-8
 字节计算。用 =Space ba= 可以反复查看原始命中位置，或只选几项导出。
-在本地直连终端中，=F3= 标记原始匹配的精确范围，=Ctrl-S= 批量选中匹配覆盖的
-完整行，=Ctrl-O= 同时带上前后文。可配合分屏和标签页使用。
+在本地直连终端中，=F4= 直接多选焦点文件的原匹配，=F3= 标记精确范围供导出，
+=Ctrl-S= 批量选中匹配覆盖的完整行，=Ctrl-O= 同时带上前后文。可配合分屏和标签页使用。
 
 请在搜索时的工作目录中打开结果。可以重复使用 =--path= 和 =--exclude-path=
 选择文件或目录，排除项优先。例如上面的命令只打开 =src= 下的匹配，跳过
@@ -783,17 +789,28 @@ let g:vimrc_focus_cursorline = 0
 *** 从 ripgrep 命中创建多选
 
 例如执行 =jvide --grep oldName --word-regexp= 后，按 =Space ba= 查看结果。
-按 =F3= 或点击「标原匹配」，再按 =Ctrl-Q= 导出。回到源文件按 =Space xg=
-即可选中该文件的匹配，运行 =:SimpleMultiReplace newName= 统一替换，按 =u= 撤销。
-若要使用当前窗口的位置列表，改用 =Ctrl-K= 导出并按 =Space xG= 导入。
+将焦点移到目标文件的任意一条匹配，按 =F4= 或点击「直接多选」。
+JVide 打开该文件，把当前筛选结果中属于该文件的原匹配交给 SimpleMulti，
+保留原有 quickfix 和位置列表。运行 =:SimpleMultiReplace newName= 统一替换，
+按 =u= 撤销。仅多选不会改动文件。
+
+先按 =Ctrl-D= 标记几处再按 =F4=，可只选筛选结果中属于该文件的标记项。
+如果标记都在其他文件或被筛选隐藏，列表会提示你重新选择。
+若混有手选位置或整行标记，请先取消这些标记。重复或重叠的匹配可先用
+=Ctrl-D= 选出互不重叠的部分。多选上限默认 1000 处，
+可用 =g:simplemulti_max_selections= 调整。
+
+若希望保留多个文件的匹配供稍后处理，按 =F3= 或点击「标原匹配」，
+再按 =Ctrl-Q= 导出。回到源文件按 =Space xg= 即可选中该文件的匹配。
+要使用当前窗口的位置列表，改用 =Ctrl-K= 导出并按 =Space xG= 导入。
 
 =F3= 使用 =--grep= 或 =--rg-json= 记录的原始匹配范围，同一行的每一处都能独立选择。
 只想改其中几处时，先用 =Ctrl-D= 标记位置，按 =Ctrl-R= 只看标记项，再按 =F3= 。
 在 =Ctrl-J= 的结果中，=F3= 仍按原匹配取范围，=F2= 则定位到二次筛选的首词。
 导出包含原始行文本，支持 =:QFFilter= 和 =:LLFilter= 继续筛选。导出本身不会修改文件。
 
-原匹配必须是非空的单行范围。若包含跨行、零长度或切开组合字符的匹配，会保留
-原标记并提示，可按 =Ctrl-S= 改选整行。每次最多核对 32 个文件，所有精确标记
+原匹配必须是非空的单行范围。若包含跨行、零长度或切开组合重音、国旗表情等的匹配，
+会保留原标记并提示，可按 =Ctrl-S= 改选整行。每次最多核对 32 个文件，所有精确标记
 对应的行文本合计最多 4 MiB，重复行按导出次数计算。多选导入时会再次核对原文，
 同一文件中混有普通位置、整行标记或重叠范围时，请先筛选出独立的精确匹配。
 
@@ -850,6 +867,7 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 | 缩小范围 | 输入用空格隔开的路径片段，顺序不限，忽略大小写。=Ctrl-U= 清除全部筛选并保留选中项 |
 | 搜代码 | 本地直连终端中，按 =Ctrl-J= 在当前 Git 改动块或搜索命中里查找正文，再按一次返回 |
 | 精确定位 | 搜代码时按 =F2= 标记每块中第一个搜索词首次出现的位置，可用于预览、复制、导出 |
+| 直接多选 | 在 ripgrep 结果中按 =F4= 多选焦点文件的原匹配，有标记时仅选当前筛选内的标记项 |
 | 原匹配多选 | 在 ripgrep 结果中按 =F3= 标记原始单行匹配范围，按 =Ctrl-Q= 导出，回到源文件按 =Space xg= 导入 |
 | 只看一个文件 | =Ctrl-F= 只看当前项所属文件的所有位置，再按一次返回 |
 | 复核标记 | =Ctrl-R= 只看已标记的项，再按一次返回。可与文件和路径筛选叠加，取消最后一个标记后退出此模式 |
@@ -2687,6 +2705,16 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 回到想修改的源文件，按 =Space xg= 把 quickfix 中属于当前文件的命中转为多选。
 按 =Space xG= 从当前窗口的位置列表导入。可用 =:SimpleMultiReplace= 统一替换，
 或用 =:SimpleMultiTransform upper= 转大写。=Space xU= 撤回选区变化，=u= 撤回正文编辑。
+
+也可在导入时限制行号和匹配原文。例如 =:10,32SimpleMultiFromQuickfix ^TODO$=
+只选第 10 到 32 行内原文匹配 =^TODO$= 的命中，即使同一行还有 =FIXME=。
+加 =!= 从位置列表读取，例如 =:SimpleMultiFromQuickfix! ^FIXME$=。
+筛选使用 Vim 正则，保留原列表。只有筛选留下的匹配占用多选名额。
+
+使用 =:SimpleFinderIGrep= 搜索本地磁盘时，=Ctrl-B= 多选和结果导出还支持
+前 256 条长度为 513 到 4096 字节的命中行，面板外的匹配也会一并核对。
+超出这两项限制或单行超过 64 处匹配时，只能跳转。旧后端和远程 ripgrep 的
+命中行仍限 512 字节。更新后可运行 =:JVideBuild= 并重启 Vim。
 
 例如执行 =:VimrcGo +getHTTPServer2ID=，再用 =:VimrcGo &anchor= 缩小范围。
 按 =Tab= 标记要改的一行，=Ctrl-L= 导出，回到源文件后按 =Space xG=，
