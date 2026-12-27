@@ -44,6 +44,10 @@ changing remote searches. Other changes still follow the
 30-second TTL. Set |g:simplefinder_grep_cache| to 0 to walk for every grep.
 An older daemon keeps its existing behavior without Tree invalidation.
 
+Local file and grep walks skip relative paths that cannot be represented
+as UTF-8. This prevents a cached search from opening a different file whose
+name contains a literal Unicode replacement character.
+
 The first search of a session is the one that starts the daemon, so it is
 raised before that negotiation has finished. It waits for the handshake (up to
 two seconds) and then goes out knowing what the daemon can do, instead of

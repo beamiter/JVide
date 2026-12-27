@@ -1,6 +1,6 @@
 use grep_matcher::Matcher;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
-use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use jvide_io::{EventWriter, read_request_line};
 use nucleo_matcher::{
     Config, Matcher as NucleoMatcher, Utf32Str,
@@ -13,7 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -310,14 +310,35 @@ fn prune_cache(cache: &mut HashMap<String, CacheEntry>) {
 }
 
 /// Everything that decides which files a walk yields, and how many threads
-/// yield them.  Grouped because every one of them belongs in the cache key:
-/// two walks that disagree on any of the first four are not the same list.
+/// yield them. Only the first four affect the list and belong in the cache key.
 struct WalkOptions<'a> {
     hidden: bool,
     no_ignore: bool,
     include_globs: &'a [String],
     exclude_globs: &'a [String],
     threads: usize,
+}
+
+impl WalkOptions<'_> {
+    fn builder(&self, root: &Path) -> Result<WalkBuilder, String> {
+        let mut builder = WalkBuilder::new(root);
+        builder
+            .hidden(!self.hidden)
+            .threads(worker_threads(self.threads))
+            .overrides(build_path_overrides(
+                root,
+                self.include_globs,
+                self.exclude_globs,
+            )?);
+        if self.no_ignore {
+            builder
+                .ignore(false)
+                .git_ignore(false)
+                .git_global(false)
+                .git_exclude(false);
+        }
+        Ok(builder)
+    }
 }
 
 /// The cache key for one set of walk options.
@@ -385,13 +406,6 @@ async fn get_or_walk_files(
     options: &WalkOptions<'_>,
     token: &CancellationToken,
 ) -> Result<Option<Arc<Vec<String>>>, String> {
-    let WalkOptions {
-        hidden,
-        no_ignore,
-        include_globs,
-        exclude_globs,
-        threads,
-    } = *options;
     let root_path = root.path.clone();
     let cache_key = walk_cache_key(&root_path, options)?;
     // The key includes the complete validated glob snapshot. Compile it
@@ -403,55 +417,11 @@ async fn get_or_walk_files(
         return Ok(None);
     }
 
-    let overrides = build_path_overrides(&root_path, include_globs, exclude_globs)?;
-    // Walk in blocking thread to avoid stalling the async runtime
+    let builder = options.builder(&root_path)?;
     let token_clone = token.clone();
     let epoch = root.epoch.clone();
     let files = tokio::task::spawn_blocking(move || {
-        let mut builder = WalkBuilder::new(&root_path);
-        builder
-            .hidden(!hidden)
-            .threads(worker_threads(threads))
-            .overrides(overrides);
-        if no_ignore {
-            builder
-                .ignore(false)
-                .git_ignore(false)
-                .git_global(false)
-                .git_exclude(false);
-        }
-
-        let (file_tx, file_rx) = std::sync::mpsc::channel::<String>();
-        builder.build_parallel().run(|| {
-            let file_tx = file_tx.clone();
-            let root_path = root_path.clone();
-            let token = token_clone.clone();
-            let epoch = epoch.clone();
-            Box::new(move |entry| {
-                if token.is_cancelled() || !epoch.is_current() {
-                    return ignore::WalkState::Quit;
-                }
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => return ignore::WalkState::Continue,
-                };
-                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                    return ignore::WalkState::Continue;
-                }
-                if let Ok(rel) = entry.path().strip_prefix(&root_path) {
-                    let _ = file_tx.send(rel.to_string_lossy().into_owned());
-                }
-                ignore::WalkState::Continue
-            })
-        });
-        drop(file_tx);
-
-        if token_clone.is_cancelled() || !epoch.is_current() {
-            return None;
-        }
-        let mut files: Vec<String> = file_rx.into_iter().collect();
-        files.sort();
-        Some(files)
+        walk_files(&builder, &root_path, &token_clone, Some(&epoch), None, true)
     })
     .await
     .map_err(|e| format!("file scan failed: {e}"))?;
@@ -466,6 +436,92 @@ async fn get_or_walk_files(
             .await
             .then_some(files),
     )
+}
+
+// Keep one small batch per visitor instead of sending every path through an
+// unbounded channel and draining the entire queue into a second allocation.
+const PATH_BATCH_SIZE: usize = 256;
+
+struct PathBatch<'a> {
+    paths: &'a Mutex<Vec<String>>,
+    pending: Vec<String>,
+}
+
+impl PathBatch<'_> {
+    fn push(&mut self, path: &str) {
+        self.pending.push(path.to_owned());
+        if self.pending.len() == PATH_BATCH_SIZE {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            self.paths.lock().unwrap().append(&mut self.pending);
+        }
+    }
+}
+
+impl Drop for PathBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// File finding, live grep, and deterministic replay must all see exactly
+/// the same project-relative names. With collection disabled, grep borrows
+/// each path directly from the directory entry and allocates no list.
+fn walk_files(
+    builder: &WalkBuilder,
+    root: &Path,
+    token: &CancellationToken,
+    epoch: Option<&RootEpoch>,
+    scan: Option<&GrepScan>,
+    collect: bool,
+) -> Option<Vec<String>> {
+    let paths = collect.then(|| Mutex::new(Vec::new()));
+    let cancelled = || token.is_cancelled() || epoch.is_some_and(|e| !e.is_current());
+    builder.build_parallel().run(|| {
+        let mut batch = paths.as_ref().map(|paths| PathBatch {
+            paths,
+            pending: Vec::new(),
+        });
+        let mut grep = scan.map(|s| (s, new_searcher(), s.matcher_for_worker()));
+        Box::new(move |entry| {
+            // After the ceiling, only a cache-producing walk needs to keep
+            // collecting paths for replay. No worker should open more files.
+            if cancelled() || (!collect && scan.is_some_and(GrepScan::hit_ceiling)) {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            // JSON paths must round-trip. Lossy replacement could alias a
+            // different file both in Vim and when reopening a cached hit.
+            let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+                return WalkState::Continue;
+            };
+            if let Some((scan, searcher, matcher)) = &mut grep
+                && !scan.hit_ceiling()
+            {
+                scan.visit(searcher, matcher, path, rel, token);
+            }
+            if let Some(batch) = &mut batch {
+                batch.push(rel);
+            }
+            WalkState::Continue
+        })
+    });
+    if cancelled() {
+        return None;
+    }
+    let mut files = paths?.into_inner().unwrap();
+    files.sort_unstable();
+    Some(files)
 }
 
 fn validate_root(root: &str) -> Result<PathBuf, String> {
@@ -804,10 +860,10 @@ struct GrepScan {
     /// max-heap keeps exactly the `max` smallest items under `GrepItem`'s
     /// (path, lnum, col) ordering — the same set a full sort-then-truncate
     /// would have produced — without ever holding more than `max` items.
-    best: std::sync::Mutex<BinaryHeap<GrepItem>>,
+    best: Mutex<BinaryHeap<GrepItem>>,
     total: AtomicUsize,
     ceiling_hit: AtomicBool,
-    last_flush: std::sync::Mutex<Instant>,
+    last_flush: Mutex<Instant>,
     stream: Option<GrepSink>,
     max_results: usize,
     ceiling: usize,
@@ -841,14 +897,14 @@ impl GrepScan {
     ) -> Self {
         GrepScan {
             matcher,
-            best: std::sync::Mutex::new(BinaryHeap::new()),
+            best: Mutex::new(BinaryHeap::new()),
             total: AtomicUsize::new(0),
             ceiling_hit: AtomicBool::new(false),
             // Backdated so the very first file with matches paints
             // immediately; the point of streaming is that a cold scan over a
             // monorepo shows something in milliseconds rather than after the
             // last file is read.
-            last_flush: std::sync::Mutex::new(
+            last_flush: Mutex::new(
                 Instant::now()
                     .checked_sub(STREAM_INTERVAL)
                     .unwrap_or_else(Instant::now),
@@ -874,7 +930,7 @@ impl GrepScan {
 
     // Once full, the worst retained path can only improve. If it already
     // sorts before this file, no row in this file can survive. Equal names
-    // must still compete on line and column (e.g. lossy path conversion).
+    // must still compete on line and column.
     fn may_place(&self, rel: &str) -> bool {
         if self.total.load(Ordering::Relaxed) < self.max_results {
             return true;
@@ -1033,160 +1089,6 @@ impl GrepScan {
     }
 }
 
-/// Grep by walking the tree, returning every file the walk saw.
-///
-/// The returned list is `None` unless the caller asked for it and the walk ran
-/// to completion.  Once grep reaches its ceiling, a cache-producing walk keeps
-/// collecting paths without scanning them: the complete, sorted list gives the
-/// deterministic fallback below its canonical order.  The caller still does
-/// not publish that list after a truncated grep, preserving the rule that only
-/// an exact request warms the shared cache.
-fn grep_by_walk(
-    scan: &Arc<GrepScan>,
-    root_path: &std::path::Path,
-    options: &GrepOptions,
-    token: &CancellationToken,
-) -> Result<Option<Vec<String>>, String> {
-    let overrides =
-        build_path_overrides(root_path, &options.include_globs, &options.exclude_globs)?;
-    let mut builder = WalkBuilder::new(root_path);
-    builder
-        .hidden(!options.hidden)
-        .threads(worker_threads(options.threads))
-        .overrides(overrides);
-    if options.no_ignore {
-        builder
-            .ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false);
-    }
-
-    // A channel rather than a shared Vec behind a mutex: this fires for every
-    // file in the tree, including the great majority with no match at all,
-    // which used to touch no lock whatsoever.
-    //
-    // And no channel at all when the caller did not ask for the list: with
-    // `file_cache` off nobody reads it, so sending, buffering and sorting one
-    // String per file in the tree would make the documented escape hatch
-    // strictly more expensive than the behaviour it restores.
-    let (file_tx, file_rx) = if options.file_cache {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-    builder.build_parallel().run(|| {
-        let matcher = scan.matcher_for_worker();
-        let scan = Arc::clone(scan);
-        let root_path = root_path.to_path_buf();
-        let file_tx = file_tx.clone();
-        let token = token.clone();
-        let mut searcher = new_searcher();
-
-        Box::new(move |entry| {
-            let should_scan = scan.running(&token);
-            // Without a receiver there is no reason to finish the walk after
-            // grep reached its ceiling.  With one, keep collecting the whole
-            // candidate set but stop opening files for this discarded first
-            // pass; the deterministic replay needs the stable path order.
-            if !should_scan && (token.is_cancelled() || file_tx.is_none()) {
-                return ignore::WalkState::Quit;
-            }
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => return ignore::WalkState::Continue,
-            };
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-            let path = entry.path().to_path_buf();
-            let rel = path
-                .strip_prefix(&root_path)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            if should_scan {
-                scan.visit(&mut searcher, &matcher, &path, &rel, &token);
-            }
-            if let Some(file_tx) = &file_tx {
-                let _ = file_tx.send(rel);
-            }
-            ignore::WalkState::Continue
-        })
-    });
-    drop(file_tx);
-
-    let Some(file_rx) = file_rx else {
-        return Ok(None);
-    };
-    let mut walked: Vec<String> = file_rx.into_iter().collect();
-    if token.is_cancelled() {
-        return Ok(None);
-    }
-    // Sorted, because this is handed to the same cache the file finder reads
-    // and that list is ordered.
-    walked.sort();
-    Ok(Some(walked))
-}
-
-/// Collect the canonical candidate list for a ceiling-tripped grep that opted
-/// out of the shared cache.  This second walk is deliberately rare: ordinary
-/// queries keep the original fused walk-and-scan fast path, while a broad
-/// query pays for determinism only after the bounded first pass proves it is
-/// needed.
-fn collect_grep_files(
-    root_path: &std::path::Path,
-    options: &GrepOptions,
-    token: &CancellationToken,
-) -> Result<Option<Vec<String>>, String> {
-    let overrides =
-        build_path_overrides(root_path, &options.include_globs, &options.exclude_globs)?;
-    let mut builder = WalkBuilder::new(root_path);
-    builder
-        .hidden(!options.hidden)
-        .threads(worker_threads(options.threads))
-        .overrides(overrides);
-    if options.no_ignore {
-        builder
-            .ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false);
-    }
-
-    let (file_tx, file_rx) = std::sync::mpsc::channel::<String>();
-    builder.build_parallel().run(|| {
-        let file_tx = file_tx.clone();
-        let root_path = root_path.to_path_buf();
-        let token = token.clone();
-        Box::new(move |entry| {
-            if token.is_cancelled() {
-                return ignore::WalkState::Quit;
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => return ignore::WalkState::Continue,
-            };
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-            if let Ok(relative) = entry.path().strip_prefix(&root_path) {
-                let _ = file_tx.send(relative.to_string_lossy().into_owned());
-            }
-            ignore::WalkState::Continue
-        })
-    });
-    drop(file_tx);
-
-    if token.is_cancelled() {
-        return Ok(None);
-    }
-    let mut files: Vec<String> = file_rx.into_iter().collect();
-    files.sort();
-    Ok(Some(files))
-}
-
 /// Grep the files a recent walk already found.
 ///
 /// Interactive grep sends one request per keystroke, and each of those used to
@@ -1290,14 +1192,35 @@ fn handle_grep_at(
     let ceiling = max_results
         .saturating_mul(GREP_SCAN_CEILING_FACTOR)
         .max(GREP_SCAN_CEILING_MIN);
-    let scan = Arc::new(GrepScan::new(matcher, max_results, ceiling, stream));
+    let scan = GrepScan::new(matcher, max_results, ceiling, stream);
 
-    let mut walked = match cached.as_ref() {
-        Some(files) => {
-            grep_by_list(&scan, root_path, files, options.threads, token);
-            None
+    let mut walked = if let Some(files) = &cached {
+        grep_by_list(&scan, root_path, files, options.threads, token);
+        None
+    } else {
+        let builder = WalkOptions {
+            hidden: options.hidden,
+            no_ignore: options.no_ignore,
+            include_globs: &options.include_globs,
+            exclude_globs: &options.exclude_globs,
+            threads: options.threads,
         }
-        None => grep_by_walk(&scan, root_path, &options, token)?,
+        .builder(root_path)?;
+        let files = walk_files(
+            &builder,
+            root_path,
+            token,
+            None,
+            Some(&scan),
+            options.file_cache,
+        );
+        if !options.file_cache && scan.hit_ceiling() && !token.is_cancelled() {
+            // A cache opt-out only needs the candidate list for a broad
+            // query. Reuse the compiled path filters on this second walk.
+            walk_files(&builder, root_path, token, None, None, true)
+        } else {
+            files
+        }
     };
 
     // Completion-order accounting is ideal for the common exact case, but
@@ -1316,9 +1239,6 @@ fn handle_grep_at(
         }
         // All three walk paths already sort before sharing their lists.
         // Borrow the canonical slice even for a warm, very large project.
-        if cached.is_none() && walked.is_none() {
-            walked = collect_grep_files(root_path, &options, token)?;
-        }
         if let Some(files) = cached.as_deref().or(walked.as_ref()) {
             debug_assert!(files.is_sorted());
             return Ok(grep_by_list_in_order(
@@ -2474,8 +2394,7 @@ mod tests {
             fs::write(root.join(format!("file{file:02}.txt")), body).unwrap();
         }
 
-        let batches: Arc<std::sync::Mutex<Vec<Vec<GrepItem>>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let batches: Arc<Mutex<Vec<Vec<GrepItem>>>> = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&batches);
         let sink: GrepSink = Arc::new(move |items, _total, _exact| {
             collector.lock().unwrap().push(items);
@@ -2786,6 +2705,95 @@ mod tests {
             file_cache: true,
             threads: 0,
         }
+    }
+
+    #[test]
+    fn parallel_walk_keeps_final_partial_batches_and_sorts_the_whole_list() {
+        let root = temp_project();
+        let mut expected = Vec::new();
+        for dir in 0..4 {
+            fs::create_dir(root.join(dir.to_string())).unwrap();
+            for i in (0..PATH_BATCH_SIZE + 1).rev() {
+                let rel = format!("{dir}/{i:04}.txt");
+                fs::write(root.join(&rel), "").unwrap();
+                expected.push(rel);
+            }
+        }
+        expected.sort();
+        let token = CancellationToken::new();
+        for threads in [1, 4] {
+            let options = WalkOptions {
+                hidden: false,
+                no_ignore: false,
+                include_globs: &[],
+                exclude_globs: &[],
+                threads,
+            };
+            let builder = options.builder(&root).unwrap();
+            let paths = walk_files(&builder, &root, &token, None, None, true).unwrap();
+            assert_eq!(paths, expected);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_paths_never_alias_real_replacement_characters() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let root = temp_project();
+        let valid = "a-\u{fffd}.txt";
+        fs::write(root.join(valid), "needle valid\n").unwrap();
+        fs::write(
+            root.join(OsStr::from_bytes(b"a-\xff.txt")),
+            "needle invalid\n",
+        )
+        .unwrap();
+        let cache: FileCache = Arc::new(RwLock::new(CacheState::default()));
+        let tracked = begin_file_search(&cache, root.to_str().unwrap())
+            .await
+            .unwrap();
+        let token = CancellationToken::new();
+        let options = WalkOptions {
+            hidden: false,
+            no_ignore: false,
+            include_globs: &[],
+            exclude_globs: &[],
+            threads: 2,
+        };
+        let files = get_or_walk_files(&cache, &tracked, &options, &token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(files.as_slice(), [valid]);
+
+        for cached in [None, Some(files.clone())] {
+            let result = handle_grep_at(
+                &tracked.path,
+                "needle",
+                grep_options(2),
+                cached,
+                None,
+                &token,
+            )
+            .unwrap();
+            assert_eq!(result.total, 1);
+            assert_eq!(result.items[0].text, "needle valid");
+            if let Some(walked) = result.walked {
+                assert_eq!(walked, *files);
+            }
+        }
+
+        // A broad query with caching disabled takes a second walk for the
+        // deterministic replay. It must not reopen the valid path twice.
+        fs::write(root.join("z"), "needle\n".repeat(GREP_SCAN_CEILING_MIN)).unwrap();
+        let mut grep = grep_options(2);
+        grep.file_cache = false;
+        let result = handle_grep_at(&tracked.path, "needle", grep, None, None, &token).unwrap();
+        assert!(!result.total_exact);
+        assert_eq!(result.items[0].path, valid);
+        assert_eq!(result.items[1].path, "z");
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Interactive grep sends a request per keystroke, and each one used to
