@@ -218,17 +218,24 @@ def FinishNegotiation()
   DispatchSearch()
 enddef
 
-# :SimpleFinderStop is an instruction, not a pause: drop anything held for a
-# handshake that is never going to arrive, rather than leave the panel on
-# `searching…` until the budget runs out.
-def CancelNegotiation()
+# A queued query can start the daemon even before its first handshake.
+# Leave the independent picker and remote transport timers alone.
+def CancelQueuedSearch()
   RetireHandshake()
-  if !s_deferred
+  if s_debounce_timer > 0 && PathGlobSource(s_mode) && !RemoteTransportActive()
+    timer_stop(s_debounce_timer)
+    s_debounce_timer = 0
+    # The visible rows may still belong to the previous prompt.
+    s_current_id = 0
+    ClearSearchRows()
+    s_error = 'Search stopped. Edit the query to retry.'
+  elseif s_deferred
+    s_loading = false
+    s_error = 'backend stopped before the handshake completed'
+  else
     return
   endif
   s_deferred = false
-  s_loading = false
-  s_error = 'backend stopped before the handshake completed'
   PanelRender()
 enddef
 
@@ -308,7 +315,7 @@ export def Stop()
   s_pending_key = ''
   CancelTreeRefresh()
   SetupCore()
-  CancelNegotiation()
+  CancelQueuedSearch()
   simplefinder#core#Stop()
 enddef
 
@@ -4189,6 +4196,9 @@ def DebouncedSearch()
   # which the health report says out loud — true by construction.
   var ms = max([0, ConfigNumber('debounce_ms', 50)])
   s_debounce_timer = timer_start(ms, (id) => {
+    if id != s_debounce_timer
+      return
+    endif
     s_debounce_timer = 0
     DispatchSearch()
   })
