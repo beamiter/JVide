@@ -1102,6 +1102,29 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    def test_finder_fast_query_keeps_leader_sequences_and_custom_shortcuts_literal(self):
+        setup = self.setup + """
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+nnoremap <silent> zq <Cmd>call cursor(23, 1)<CR>
+call writefile(['hit end', 'hit x2', 'two  spaces', 'azq'], 'fast.txt')
+"""
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(":SimpleFinderIGrep hit\r")
+            self.pty.wait(lambda s: "2 results" in s["finder_status"] and "searching" not in s["finder_status"])
+            for line, query in enumerate(("hit end", "hit x2", "two  spaces", "azq"), 1):
+                # One terminal write can include a complete global mapping.
+                self.pty.send("\x15" + query)
+                hit = self.pty.wait(lambda s: query in s["finder_query"] and "1 result" in s["finder_status"]
+                                    and "searching" not in s["finder_status"] and query in s["results"][0])
+                self.assertIn(f"fast.txt:{line}:", hit["results"][0])
+            self.pty.send("\x1b")
+            self.pty.wait(lambda s: s["origin"] == start["origin"] and not s["results"])
+            self.pty.send("zq")
+            self.pty.wait(lambda s: s["line"] == 23)
+
     def test_finder_review_moves_follow_focus_and_replay_in_quickfix_order(self):
         setup = self.setup + """
 let g:watch_finder = 1

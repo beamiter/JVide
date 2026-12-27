@@ -3151,10 +3151,6 @@ def PreviewUpdate()
   endif
 enddef
 
-def PanelHandleChar(code: number)
-  PanelHandleKey(0, nr2char(code))
-enddef
-
 def RemoveSourceKeys()
   if s_panel_winid > 0 && winbufnr(s_panel_winid) == s_panel_bufnr
       && getbufvar(s_panel_bufnr, 'simplefinder_source_keys', false)
@@ -3675,6 +3671,51 @@ def MoveExpanded(frame: dict<any>, previous: number, delta: number)
   g:VimrcWarn('相邻文件无法预览')
 enddef
 
+# A complete typeahead sequence can beat a shorter <nowait> mapping.
+# Read printable global Normal mappings (e.g. <Space>e) as query text.
+# Keep explicit panel bindings and allow time for their prefixes.
+def SetupPrintableKeys()
+  var owner = expand('<SID>')
+  var wanted: dict<bool> = {}
+  var local: dict<dict<any>> = {}
+  var prefixes: dict<bool> = {}
+  for code in range(32, 126)
+    wanted[nr2char(code)] = true
+  endfor
+  for mapping in maplist()
+    if mapping.mode !=# ' ' && stridx(mapping.mode, 'n') < 0
+      continue
+    endif
+    var raw = get(mapping, 'lhsraw', '')
+    if raw ==# '' || raw =~# '\m[^ -~]'
+      continue
+    endif
+    if mapping.buffer
+      local[raw] = mapping
+      if strlen(raw) > 1 && owner !=# '<SNR>' .. mapping.sid .. '_'
+        prefixes[raw[0]] = true
+      endif
+    else
+      wanted[raw] = true
+    endif
+  endfor
+  for raw in keys(wanted)
+    var fast = !has_key(prefixes, raw[0])
+    if has_key(local, raw)
+      var old = local[raw]
+      if owner !=# '<SNR>' .. old.sid .. '_' || !!old.nowait == fast
+        continue
+      endif
+    endif
+    # Use numbers on both sides so bars, quotes and literal <Esc> are
+    # never interpreted as Ex syntax or special key names.
+    var codes = str2list(raw)
+    var lhs = join(mapnew(codes, (_, code) => '<Char-' .. code .. '>'), '')
+    execute 'nnoremap <silent><buffer>' .. (fast ? '<nowait> ' : ' ') .. lhs
+      .. ' <ScriptCmd>PanelHandleKey(0, list2str(' .. string(codes) .. '), true)<CR>'
+  endfor
+enddef
+
 def SetupMappings()
   SetupMouse()
   nnoremap <silent><buffer> <CR> <ScriptCmd>PanelHandleKey(0, '<lt>CR>')<CR>
@@ -3730,10 +3771,7 @@ def SetupMappings()
     RemoveSourceKeys()
   endif
 
-  # Map the complete printable ASCII range, including regex punctuation.
-  for code in range(32, 126)
-    execute 'nnoremap <silent><buffer> <Char-' .. code .. '> <ScriptCmd>PanelHandleChar(' .. code .. ')<CR>'
-  endfor
+  SetupPrintableKeys()
 enddef
 
 # ─────────────────── Panel key handling ───────────────────
@@ -3778,7 +3816,7 @@ def BeginPanelAction(winid: number)
   endif
 enddef
 
-def PanelHandleKey(winid: number, key: string): bool
+def PanelHandleKey(winid: number, key: string, literal: bool = false): bool
   var lost_target = s_source_missing
   var had_notice = s_notice !=# ''
   BeginPanelAction(winid)
@@ -3826,7 +3864,7 @@ def PanelHandleKey(winid: number, key: string): bool
     '<PageUp>': "\<PageUp>",
     '<PageDown>': "\<PageDown>",
   }
-  if has_key(special_keys, key)
+  if !literal && has_key(special_keys, key)
     k = special_keys[key]
   endif
 
@@ -4090,8 +4128,7 @@ def PanelHandleKey(winid: number, key: string): bool
     return true
   endif
 
-  # Printable text: one keystroke from the <Char-NN> mappings above, or a whole
-  # string handed back by the command-line editor.
+  # Printable text may be a complete sequence such as <Space>e.
   if k !=# '' && char2nr(k) >= 32
     ReplaceQueryRange(s_query_cursor, s_query_cursor, k)
     return true
@@ -4323,8 +4360,7 @@ enddef
 
 # Hand the query to Vim's command line for one edit.
 #
-# The panel reads keystrokes by mapping <Char-32> through <Char-126>, one
-# mapping per character: that is the whole of printable ASCII and nothing else.
+# The panel maps printable ASCII characters and sequences only.
 # A non-ASCII keystroke matches no mapping, lands in a nomodifiable nofile
 # buffer in Normal mode and is dropped without a word -- so in a plugin whose
 # own README is written in Chinese there was no way to grep a Chinese

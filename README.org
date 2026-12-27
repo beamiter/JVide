@@ -3279,6 +3279,10 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 加 =!= 从位置列表读取，例如 =:SimpleMultiFromQuickfix! ^FIXME$=。
 筛选使用 Vim 正则，保留原列表。只有筛选留下的匹配占用多选名额。
 
+在 Finder 面板可以直接连续输入 =hit end=、=hit x2= 等带空格的 ASCII 查询。
+这些字符会作为查询内容输入，退出面板后仍可用 =Space e= 打开文件树。
+要输入中文，可按 =Ctrl-F= 编辑整条查询，或按 =Ctrl-Y= 再输入寄存器名粘贴。
+
 在 =:SimpleFinderIGrep= 或 =:SimpleFinderGrep= 中按 =Ctrl-]= 切换整词搜索。
 显示 =[word]= 时，搜索 =TODO= 会跳过 =TODO_LIST=，保留 =TODO:=。整词模式可以
 搭配 =Ctrl-R= 切换正则、=Ctrl-A= 切换大小写，=Ctrl-B= 和导出列表沿用精确匹配。

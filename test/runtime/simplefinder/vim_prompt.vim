@@ -126,6 +126,48 @@ call feedkeys("\<C-Up>", 'xt')
 call assert_equal("echo▁", s:Prompt(), 'and it appears only once in the list')
 call feedkeys("\<Esc>", 'xt')
 
+" A queued global Normal mapping can win over a single <nowait> key.
+" Test literal query text, including keys with meaning in Ex commands.
+let g:global_action = 0
+for s:lhs in ['<Space>e', '<Space>x', '<Space>x2', '<Space><Space>', 'gg',
+      \ 'g<Char-124>', '<Char-124>h', '<Char-92>q', '<Char-60>Esc>',
+      \ '<Char-34>r', '<Char-39>s', 'zq']
+  execute 'nnoremap ' .. s:lhs .. ' <Cmd>let g:global_action += 1<CR>'
+endfor
+map gT <Cmd>let g:global_action += 1<CR>
+SimpleFinderLines
+call assert_equal(1, maparg('<Space>', 'n', 0, 1).nowait)
+for s:text in ['hit end', 'item x2', 'two  spaces', 'gg gT', 'g| |h \q', '"r ''s', '<Esc>', 'azq']
+  call feedkeys("\<C-u>" .. s:text, 'xt')
+  call assert_equal(s:text .. '▁', s:Prompt(), s:text)
+endfor
+call assert_equal(0, g:global_action)
+
+" Refresh the reused panel. Keep explicit local shortcuts, leave time
+" for their prefix and pick up newly defined global text combinations.
+nnoremap <buffer> zq <Cmd>let g:local_action = 1<CR>
+nnoremap <buffer> <S-F2> <Cmd>let g:local_shift = 1<CR>
+call feedkeys("\<Esc>", 'xt')
+nnoremap zx <Cmd>let g:global_action += 1<CR>
+SimpleFinderLines
+call assert_equal(0, maparg('z', 'n', 0, 1).nowait)
+call assert_equal(1, maparg('g', 'n', 0, 1).nowait)
+call feedkeys("zq\<S-F2>zx hit end", 'xt')
+call assert_equal(1, get(g:, 'local_action', 0))
+call assert_equal(1, get(g:, 'local_shift', 0))
+call assert_equal('zx hit end▁', s:Prompt())
+call assert_equal(0, g:global_action)
+call feedkeys("\<Esc>zq", 'xt')
+call assert_equal(1, g:global_action, 'global mapping remains active outside the panel')
+
+" 'nomagic' must not turn function keys into printable query text.
+set nomagic
+SimpleFinderGrepBuffers! bravo
+set magic
+call feedkeys("\<F9>\<F4>", 'xt')
+call assert_match('Review marks.*1 marked', getline(1))
+call feedkeys("\<Esc>\<Esc>", 'xt')
+
 if len(v:errors)
   call writefile(v:errors, s:root .. '/tests/prompt-errors.log')
   for s:error in v:errors

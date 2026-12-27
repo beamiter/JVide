@@ -917,13 +917,17 @@ The block glyph in the prompt line is the query cursor: typing, <BS> and <C-w>
 all act there, so a typo in the middle of a long pattern no longer costs
 everything after it.
 
-The panel reads keystrokes with one mapping per printable ASCII character, so
-*typing* into it is limited to ASCII. Text that cannot be typed still reaches
-the query two ways. <C-y> followed by a register name splices that register in
-at the cursor -- a yanked identifier, path or error message, whatever its
-script -- joining a multi-line register with spaces. <C-f> hands the query to
-the real command line for a single edit, which brings every input method with
-it; leaving that command line with <Esc> keeps the query as it was.
+                                                *simplefinder-typing* *typing*
+The panel accepts printable ASCII directly. When the panel opens, it
+reads global Normal mappings made entirely of printable ASCII as text.
+For example, typing "hit end" inserts the space and the e even if
+<Space>e opens the tree elsewhere. Existing buffer-local shortcuts
+take precedence. The panel leaves global mappings unchanged.
+
+For other characters, press <C-y> followed by a register name to insert
+its text at the cursor. Multiple lines are joined with spaces. Press
+<C-f> to edit the query on the command line using your input method.
+Leaving that command line with <Esc> keeps the original query.
 
                                              *g:simplefinder_history_max*
 Each source keeps its own list of queries actually searched for, most recent
