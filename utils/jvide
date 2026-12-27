@@ -16,13 +16,16 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --type py --type rust --max-depth 3
     jvide --grep TODO --glob 'src/**/*.py' --exclude-glob 'test_*'
     jvide --grep TODO --changed-lines --staged
+    jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
     jvide --grep FIXME --changed-lines --include-untracked --path src
     jvide --grep port --hidden --type-not log
     jvide --grep 'begin\r?\nfinish' --multiline
     rg --json 'TODO|FIXME' src | jvide --rg-json -
     jvide --rg-json matches.jsonl --path src --exclude-path src/generated
+    jvide --rg-json matches.jsonl --changed-files --exclude-glob 'test_*'
     jvide --git-changes
     jvide --git-changes --staged --path src
+    jvide --git-changes --glob '*.rs' --exclude-glob 'generated/**'
     jvide --git-changes --include-untracked --path src
     jvide --git-changes --unstaged --path src --exclude-path src/generated
     jvide --git-changes --base HEAD~1
@@ -49,8 +52,9 @@ Repeat --grep to match any pattern in one search. All search options
 apply to every pattern. With --multiline use \n for a line break or
 (?s) to let a dot match line breaks.
 This search follows ripgrep's default ignore rules, skips user config
-and runs for up to 20 seconds. With --changed-lines, listing eligible
-files has a separate 20-second limit. Use --grep=-name for a leading dash.
+and runs for up to 20 seconds. With --changed-lines or --changed-files,
+listing eligible files has a separate 20-second limit. Use --grep=-name
+for a leading dash.
 Use --type and --type-not with names from rg --type-list. Repeated
 types are alternatives. --max-depth 1 searches only the current directory.
 --hidden includes dotfiles while skipping .git, .hg and .svn metadata.
@@ -61,6 +65,11 @@ globs in your shell. Match basenames at any depth or paths relative to
 this directory with /, e.g. './*.py' or 'src/**/*.rs'. Use *, ?, [abc]
 within a component and ** for zero or more directories. Up to 256 globs
 of 4096 bytes each. Globs cannot override ignore, type or depth rules.
+The same path and glob filters work with --git-changes and --rg-json.
+Use --changed-files with --grep or --rg-json to search entire changed
+files, including unchanged lines and renamed files. --staged chooses
+file names from the index, but the text always comes from the worktree.
+Up to 50000 changed paths. Selected hits are verified on disk (64 MiB).
 Add --changed-lines to --grep or --rg-json to keep matches entirely
 inside added or edited Git lines. The comparison options below also
 apply here. Direct search reads only changed files eligible for rg.
@@ -368,9 +377,7 @@ def saved_matches(source):
     return names, replay
 
 
-def read_rg(records, paths, exclude_paths, source, changes=None):
-    included = tuple(rg_path_key(location(value, literal=True)[0]) for value in paths)
-    excluded = tuple(rg_path_key(location(value, literal=True)[0]) for value in exclude_paths)
+def read_rg(records, scope, source, changes=None):
     files, ranges, lengths = [], [], []
     previous = path = hunks = None
     checks = {}
@@ -382,14 +389,15 @@ def read_rg(records, paths, exclude_paths, source, changes=None):
             if name != previous:
                 previous = name
                 path, _ = location(os.fsdecode(name), literal=True)
-                if included or excluded:
-                    key = rg_path_key(path)
-                    if key.startswith(excluded) or (included and not key.startswith(included)):
-                        path = None
+                if not scope.accepts(path):
+                    path = None
                 if changes is not None and path is not None:
                     absolute = Path(os.path.abspath(path))
-                    hunks = changes.get(absolute)
-                    if not hunks:
+                    if absolute not in changes:
+                        path = None
+                    elif changes[absolute] is None and (absolute.is_symlink() or not absolute.is_file()):
+                        # A staged file may already have been removed or
+                        # replaced on disk. Never follow a link from the index.
                         path = None
                     elif not path.is_file() or path.resolve() != absolute:
                         # A symlink followed by ".." can resolve to a
@@ -397,6 +405,7 @@ def read_rg(records, paths, exclude_paths, source, changes=None):
                         raise ValueError("Match must refer to the same file in the Git working tree")
                     else:
                         path = absolute
+                        hunks = changes[path]
                 elif path is not None and not path.is_file():
                     raise ValueError("Match requires an existing file relative to the working directory")
             # Filtering should not hide malformed events elsewhere in a saved search.
@@ -404,15 +413,17 @@ def read_rg(records, paths, exclude_paths, source, changes=None):
                 if path is None:
                     continue
                 if changes is not None:
-                    # A multiline hit must fit inside one added run. In
-                    # particular a deletion's navigation anchor is not a hit.
                     start = point[0]
                     end = start + int(token[:6], 16)
-                    i = bisect_right(hunks, start, key=lambda h: h[0]) - 1
-                    if i < 0 or end > hunks[i][1]:
-                        continue
+                    # None means the full worktree file. In line mode a
+                    # multiline hit must fit in a single added run.
+                    if hunks is not None:
+                        i = bisect_right(hunks, start, key=lambda h: h[0]) - 1
+                        if i < 0 or end > hunks[i][1]:
+                            continue
                     required = checks.setdefault(path, {})
-                    required.setdefault(hunks[i], True)
+                    if hunks is not None:
+                        required.setdefault(hunks[i], True)
                     required[start, end, token[6:]] = False
                 if len(files) >= 5000:
                     raise ValueError("More than 5000 locations, narrow the search or use --path")
@@ -426,7 +437,7 @@ def read_rg(records, paths, exclude_paths, source, changes=None):
         except ValueError as error:
             raise ValueError(f"{source} line {number}: {error}") from error
     if checks:
-        verify_changed_lines(checks)
+        verify_changed_lines(checks, scope.change_mode)
     # Separate environment strings stay below Linux's per-string limit
     # at 5,000 hits. Both are in the same filtered order as Vim's argv.
     return files, {"JVIDE_MATCH_RANGES": "".join(ranges), "JVIDE_MATCH_LENGTHS": "".join(lengths)}
@@ -456,13 +467,19 @@ def file_glob(pattern):
     if any(p in ("", ".", "..") for p in parts):
         raise ValueError("Globs require a relative file pattern without empty, . or .. components")
     if "/" not in pattern:
-        parts.insert(0, "**")
+        return pattern
     if parts[-1] == "**":
         parts.append("*")
     return parts
 
 
 def matches_glob(parts, pattern):
+    # A bare name can also match a sibling directory's results from Git
+    # or saved JSON. Slash patterns must stay below the launch directory.
+    if isinstance(pattern, str):
+        return fnmatchcase(parts[-1], pattern)
+    if parts[0] == "..":
+        return False
     # Match the basename first. For directories, backtrack only to the
     # most recent **. No recursion or exponential expansion of **/**/...
     if not fnmatchcase(parts[-1], pattern[-1]):
@@ -549,14 +566,16 @@ def grep_command(options):
     return command
 
 
-class GrepSearch:
-    def __init__(self, args, options):
-        self.args = args
+class FileScope:
+    """One lexical filter for the rg walk, saved results and Git destinations."""
+
+    def __init__(self, args):
+        self.change_mode = args.change_mode
         self.globs = [file_glob(p) for p in args.glob]
         self.omit = [file_glob(p) for p in args.exclude_glob]
         self.included = tuple(rg_path_key(location(p, literal=True)[0]) for p in args.include_path)
         self.excluded = tuple(rg_path_key(location(p, literal=True)[0]) for p in args.exclude_path)
-        self.command = grep_command(options)
+        self.filtered = bool(self.included or self.excluded or self.globs or self.omit)
 
     def accepts(self, name):
         if self.included or self.excluded:
@@ -564,12 +583,21 @@ class GrepSearch:
             if key.startswith(self.excluded) or (self.included and not key.startswith(self.included)):
                 return False
         if self.globs or self.omit:
-            parts = name.split("/")
+            # The direct walk already yields clean relative strings. Git
+            # and imported results use Paths, possibly absolute or with ..
+            parts = (name if isinstance(name, str) else os.path.relpath(name)).split("/")
             if self.globs and not any(matches_glob(parts, p) for p in self.globs):
                 return False
             if any(matches_glob(parts, p) for p in self.omit):
                 return False
         return True
+
+
+class GrepSearch:
+    def __init__(self, args, options, scope):
+        self.args = args
+        self.scope = scope
+        self.command = grep_command(options)
 
     def changed_files(self, paths):
         # Intersect before staged mapping or reading untracked contents.
@@ -577,17 +605,17 @@ class GrepSearch:
         if not wanted:
             return set()
         return {wanted[name] for name in rg_files(self.command, monotonic() + 20)
-                if name in wanted and self.accepts(os.fsdecode(name))}
+                if name in wanted}
 
     def operands(self, changes, deadline):
         # Prefix every file with ./ so a file named "-" cannot become stdin.
         if changes is not None:
             for path in changes:
                 yield b"./" + os.fsencode(os.path.relpath(path))
-        elif self.included or self.excluded or self.globs or self.omit:
+        elif self.scope.filtered:
             with closing(rg_files(self.command, deadline)) as names:
                 for name in names:
-                    if self.accepts(os.fsdecode(name)):
+                    if self.scope.accepts(os.fsdecode(name)):
                         yield b"./" + name
         else:
             yield b"."
@@ -598,20 +626,18 @@ class GrepSearch:
         deadline = monotonic() + 20
         with closing(self.operands(changes, deadline)) as operands:
             with closing(grep_records(command, operands, deadline)) as records:
-                return read_rg(records, self.args.include_path, self.args.exclude_path, "--grep", changes)
+                return read_rg(records, self.scope, "--grep", changes)
 
 
-def git_paths(root, values, option):
-    paths = set()
+def validate_git_paths(root, values, option):
     for value in values:
         path, _ = location(value, literal=True)
         try:
             # Check symlink targets too, but match the literal worktree name.
             path.resolve().relative_to(root)
-            paths.add(Path(os.path.abspath(path)).relative_to(root))
+            Path(os.path.abspath(path)).relative_to(root)
         except (ValueError, RuntimeError) as error:
             raise ValueError(f"{option} must stay inside the Git working tree") from error
-    return paths
 
 
 class GitBudget:
@@ -662,18 +688,17 @@ def staged_error(path):
                       "exclude this path or run --git-changes without --staged")
 
 
-def git_path(name, root, paths, excluded, staged=False, matches=None):
+def git_destination(name, root):
     relative = git_name(name)
     if relative.is_absolute() or ".." in relative.parts:
         raise ValueError("Unexpected path from Git")
-    if paths or excluded:
-        names = {relative, *relative.parents}
-        if (paths and paths.isdisjoint(names)) or not excluded.isdisjoint(names):
-            return None
-    path = root / relative
-    if matches is not None and os.fsencode(path) not in matches:
+    return root / relative
+
+
+def git_path(name, root, accept, staged=False):
+    path = git_destination(name, root)
+    if not accept(path):
         return None
-    path, _ = location(str(path), literal=True)
     if staged and (not path.is_file() or path.resolve() != path):
         raise staged_error(path)
     if path.is_symlink() or not path.is_file():
@@ -681,7 +706,7 @@ def git_path(name, root, paths, excluded, staged=False, matches=None):
     return path
 
 
-def git_ranges(lines, root, paths, excluded, *, staged=False, blobs=None, search=False, matches=None):
+def git_ranges(lines, root, accept, *, staged=False, blobs=None, search=False):
     # Filter destination names after rename detection. A pathspec for the
     # new name alone would make a moved file look like a full addition.
     path = None
@@ -705,7 +730,7 @@ def git_ranges(lines, root, paths, excluded, *, staged=False, blobs=None, search
             # Direct searches skip missing files and symlinks, just as
             # rg's directory walk does. Review still requires every file.
             path = None if name == b"/dev/null" else git_path(
-                name, root, paths, excluded, staged and not search, matches)
+                name, root, accept, staged and not search)
             if path and blobs is not None:
                 # Only an actual text patch can update a staged target.
                 # Its old side must be the index we just compared.
@@ -725,9 +750,8 @@ def git_ranges(lines, root, paths, excluded, *, staged=False, blobs=None, search
             yield path, old, removed, new, added
 
 
-def git_hunks(lines, root, paths, excluded, blobs, *, search=False, matches=None):
-    ranges = git_ranges(lines, root, paths, excluded, staged=blobs is not None,
-                        blobs=blobs, search=search, matches=matches)
+def git_hunks(lines, root, accept, blobs, *, search=False):
+    ranges = git_ranges(lines, root, accept, staged=blobs is not None, blobs=blobs, search=search)
     for path, _, _, start, count in ranges:
         row = start + bool(count)
         yield path, row, count, git_digest(lines, row, count)
@@ -741,8 +765,7 @@ def map_staged(hunks, changes, root, blobs):
     for i, (path, *_) in enumerate(hunks):
         pending.setdefault(path, deque()).append(i)
     shifts = {}
-    selected = {path.relative_to(root) for path in pending}
-    for path, old, removed, new, added in git_ranges(changes, root, selected, set(), blobs=blobs):
+    for path, old, removed, new, added in git_ranges(changes, root, pending.__contains__, blobs=blobs):
         indices = pending[path]
         while indices:
             _, row, count, digest = hunks[indices[0]]
@@ -807,13 +830,13 @@ def verify_staged(blobs):
                 raise staged_error(path)
 
 
-def verify_changed_lines(checks):
+def verify_changed_lines(checks, option):
     # Git and ripgrep are separate snapshots. A saved JSON result can even
     # predate this checkout. Verify both the containing hunk and each match
     # against the same worktree read before publishing any arguments.
     remaining = 64 * 1024 * 1024
     for path, spans in checks.items():
-        stale = ValueError(f"--changed-lines: {path} changed or has stale matches; rerun the search")
+        stale = ValueError(f"{option}: {path} changed or has stale matches; rerun the search")
         pending = sorted(spans, reverse=True)
         active = []
         with open(path, "rb", opener=open_regular) as stream:
@@ -824,7 +847,7 @@ def verify_changed_lines(checks):
                 raw = stream.readline(remaining + 1)
                 remaining -= len(raw)
                 if remaining < 0:
-                    raise ValueError("--changed-lines verification exceeds 64 MiB, narrow the paths")
+                    raise ValueError(f"{option} verification exceeds 64 MiB, narrow the paths")
                 if not raw:
                     raise stale
                 row += 1
@@ -933,8 +956,29 @@ def git_output(command, budget=None):
             raise ValueError(f"--git-changes {command[1]} failed or timed out")
 
 
-def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include_untracked, *,
-                changed_lines=False, scan=None, matches=None):
+def git_changed_files(commands, root, accept, scan):
+    # File membership needs neither a patch nor index-to-worktree line
+    # mapping. Even a pure rename or a deletion inside a file is relevant.
+    # Keep this pass lexical. rg --files limits a direct search to files
+    # it can walk. read_rg verifies the paths of actual hits in both modes.
+    paths = {}
+    for command in commands:
+        with git_output(command) as names:
+            for name in names:
+                path = git_destination(name.removesuffix(b"\n"), root)
+                if not accept(path):
+                    continue
+                paths[path] = None
+                if len(paths) > 50000:
+                    raise ValueError("--changed-files exceeds 50000 paths; narrow the search")
+    if scan is not None:
+        eligible = scan.changed_files(paths)
+        paths = {path: None for path in paths if path in eligible}
+    return paths
+
+
+def git_changes(args, revision, scope, *, scan=None, matches=None):
+    changed_lines = args.change_mode == "--changed-lines"
     git = shutil.which("git")
     if not git:
         raise ValueError("--git-changes needs Git on PATH")
@@ -942,15 +986,16 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include
     try:
         top = subprocess.check_output([git, "rev-parse", "--show-toplevel"], timeout=10)
         root, _ = location(os.fsdecode(top.removesuffix(b"\n")), literal=True)
-        selected = git_paths(root, paths, "--path")
-        excluded = git_paths(root, exclude_paths, "--exclude-path")
-        base = [] if unstaged else [git_base(git, revision, merge)]
+        validate_git_paths(root, args.include_path or (["."] if scan else []), "--path")
+        validate_git_paths(root, args.exclude_path, "--exclude-path")
+        base = [] if args.unstaged else [git_base(git, revision, args.merge_base)]
     except subprocess.TimeoutExpired as error:
         raise ValueError("--git-changes timed out resolving the comparison base") from error
     except subprocess.CalledProcessError as error:
         raise ValueError("--git-changes needs a Git working tree") from error
 
-    if unstaged:
+    conflicts = set()
+    if args.unstaged:
         # A modify/delete conflict can also produce an ordinary M patch
         # against stage 2. Skip all unmerged paths, even in that case.
         # Git resolves pathspecs from the worktree root when the caller is
@@ -958,7 +1003,30 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include
         with git_output([git, "ls-files", "--unmerged", "--full-name", "--", str(root)]) as index:
             for line in index:
                 _, name = line.removesuffix(b"\n").split(b"\t", 1)
-                excluded.add(git_name(name))
+                conflicts.add(root / git_name(name))
+
+    cwd = Path.cwd()
+
+    def accept(path):
+        if (path in conflicts or (scan is not None and not path.is_relative_to(cwd))
+                or (matches is not None and os.fsencode(path) not in matches) or not scope.accepts(path)):
+            return False
+        # Review opens every selected file. Searches check names when
+        # reading actual matches so unrelated names never block a search.
+        if args.git_changes:
+            location(str(path), literal=True)
+        return True
+
+    command = [git, "diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color",
+               "--ignore-submodules=all", "--diff-filter=ACMRT"]
+    listing = [git, "ls-files", "--others", "--exclude-standard", "--full-name", "--", str(root)]
+    if args.staged:
+        base.insert(0, "--cached")
+    if args.change_mode == "--changed-files":
+        commands = [[*command, "--name-only", "--no-renames", *base, "--"]]
+        if args.include_untracked:
+            commands.append(listing)
+        return git_changed_files(commands, root, accept, scan)
 
     hunks = []
 
@@ -976,22 +1044,17 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include
     # Request root-relative paths without changing how Git resolves GIT_DIR.
     # Keep added lines (including "++ path") distinct from +++ headers.
     # Text conversion or extra context would shift the worktree coordinates.
-    command = [git, "diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color", "--no-prefix",
-               "--output-indicator-new=>", "-U0", "--inter-hunk-context=0",
-               "--ignore-submodules=all", "--diff-filter=ACMRT"]
+    command.extend(["--no-prefix", "--output-indicator-new=>", "-U0", "--inter-hunk-context=0"])
     budget = GitBudget()
-    blobs = {} if staged else None
-    if staged:
+    blobs = {} if args.staged else None
+    if args.staged:
         command.append("--full-index")
-        base.insert(0, "--cached")
     with git_output([*command, "--find-renames", *base, "--"], budget) as diff:
-        collect(git_hunks(diff, root, selected, excluded, blobs, search=scan is not None, matches=matches))
+        collect(git_hunks(diff, root, accept, blobs, search=scan is not None))
     untracked = []
-    if include_untracked:
-        listing = [git, "ls-files", "--others", "--exclude-standard", "--full-name", "--", str(root)]
+    if args.include_untracked:
         with git_output(listing) as names:
-            candidates = (git_path(name.removesuffix(b"\n"), root, selected, excluded, matches=matches)
-                          for name in names)
+            candidates = (git_path(name.removesuffix(b"\n"), root, accept) for name in names)
             if scan is None:
                 collect(git_untracked(filter(None, candidates)))
             else:
@@ -1008,15 +1071,22 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include
         hunks = [h for h in hunks if h[0] in eligible]
         if untracked:
             collect(git_untracked(path for path in untracked if path in eligible))
-    if staged and hunks:
+    if args.staged and hunks:
         if changed_lines:
             # Omit filtered files and those with only deletion anchors.
             blobs = {path: blobs[path] for path, *_ in hunks}
         with git_output([*command, "--no-renames", "--"], budget) as changes:
             map_staged(hunks, changes, root, blobs)
         verify_staged(blobs)
-    if not hunks and not changed_lines:
-        kind = "text" if include_untracked else "tracked text"
+    if changed_lines:
+        changes = {}
+        for path, row, count, digest in hunks:
+            changes.setdefault(path, []).append((row, row + count, digest))
+        for spans in changes.values():
+            spans.sort()
+        return changes
+    if not hunks:
+        kind = "text" if args.include_untracked else "tracked text"
         raise ValueError(f"--git-changes found no {kind} changes to open")
     return hunks
 
@@ -1200,8 +1270,11 @@ def main():
                          help="search this directory with ripgrep (repeat for alternatives, implies --tui)")
     sources.add_argument("--git-changes", action="store_true",
                          help="open tracked worktree changes relative to HEAD by default (implies --tui)")
-    parser.add_argument("--changed-lines", action="store_true",
-                        help="keep only --grep or --rg-json hits entirely within added or edited Git lines")
+    changed = parser.add_mutually_exclusive_group()
+    changed.add_argument("--changed-lines", dest="change_mode", action="store_const", const="--changed-lines",
+                         help="keep only --grep or --rg-json hits entirely within added or edited Git lines")
+    changed.add_argument("--changed-files", dest="change_mode", action="store_const", const="--changed-files",
+                         help="search the full worktree text of files changed in Git with --grep or --rg-json")
     for flag, description in (
         ("--fixed-strings", "treat --grep patterns as literal text"),
         ("--ignore-case", "ignore case in --grep"),
@@ -1215,9 +1288,9 @@ def main():
     parser.add_argument("--type-not", dest="skip_types", action="append", default=[], metavar="NAME",
                         help="exclude this ripgrep file type from --grep (repeatable)")
     parser.add_argument("--glob", action="append", default=[], metavar="GLOB",
-                        help="search matching names or relative paths with --grep (repeatable)")
+                        help="limit Git or ripgrep results to matching names or relative paths (repeatable)")
     parser.add_argument("--exclude-glob", action="append", default=[], metavar="GLOB",
-                        help="omit matching files from --grep (repeatable, overrides --glob)")
+                        help="omit matching files from Git or ripgrep results (repeatable, overrides --glob)")
     parser.add_argument("--max-depth", type=int, metavar="N",
                         help="limit --grep traversal depth (1 for the current directory)")
     index = parser.add_mutually_exclusive_group()
@@ -1241,13 +1314,13 @@ def main():
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
     search = args.rg_json is not None or args.grep is not None
-    if args.changed_lines and not search:
-        parser.error("--changed-lines requires --grep or --rg-json")
+    if args.change_mode and not search:
+        parser.error(f"{args.change_mode} requires --grep or --rg-json")
     if (args.unstaged or args.staged or args.include_untracked or args.base or args.merge_base) and not (
-            args.git_changes or args.changed_lines):
-        parser.error("Git comparison options require --git-changes or --changed-lines")
-    if (args.include_path or args.exclude_path) and not (args.git_changes or search):
-        parser.error("--path and --exclude-path require --git-changes, --rg-json or --grep")
+            args.git_changes or args.change_mode):
+        parser.error("Git comparison options require --git-changes, --changed-files or --changed-lines")
+    if (args.include_path or args.exclude_path or args.glob or args.exclude_glob) and not (args.git_changes or search):
+        parser.error("Path and glob filters require --git-changes, --rg-json or --grep")
     options = args.grep_options or []
     if "" in args.types or "" in args.skip_types:
         parser.error("--type and --type-not require a non-empty file type")
@@ -1259,7 +1332,7 @@ def main():
         options.append(f"--max-depth={args.max_depth}")
     if len(args.glob) + len(args.exclude_glob) > 256:
         parser.error("Use at most 256 file globs")
-    if (options or args.glob or args.exclude_glob) and args.grep is None:
+    if options and args.grep is None:
         parser.error("Search options require --grep")
     if args.grep and "" in args.grep:
         parser.error("--grep expects a non-empty pattern")
@@ -1291,23 +1364,15 @@ def main():
         args.mode = "tui"
         try:
             changes = matches = replay = None
-            scan = GrepSearch(args, options) if args.grep is not None else None
-            if args.git_changes or args.changed_lines:
-                paths = args.include_path or (["."] if args.grep else [])
-                if args.rg_json is not None and (args.staged or args.include_untracked):
+            scope = FileScope(args)
+            scan = GrepSearch(args, options, scope) if args.grep is not None else None
+            if args.change_mode:
+                if (args.change_mode == "--changed-lines" and args.rg_json is not None
+                        and (args.staged or args.include_untracked)):
                     matches, replay = saved_matches(input_source)
-                hunks = git_changes(
-                    revision, args.merge_base, paths, args.exclude_path,
-                    args.unstaged, args.staged, args.include_untracked,
-                    changed_lines=args.changed_lines, scan=scan, matches=matches)
-                if args.changed_lines:
-                    changes = {}
-                    for path, row, count, digest in hunks:
-                        if count:
-                            changes.setdefault(path, []).append((row, row + count, digest))
-                    for spans in changes.values():
-                        spans.sort()
+                changes = git_changes(args, revision, scope, scan=scan, matches=matches)
             if args.git_changes:
+                hunks = git_changes(args, revision, scope)
                 # Like SimpleGit, anchor pure deletions on the preceding line.
                 files = [(path, (max(1, row), 1)) for path, row, _, _ in hunks]
                 counts = [h[2] for h in hunks]
@@ -1318,8 +1383,7 @@ def main():
                 with replay if replay is not None else input_stream(input_source) as stream:
                     if args.rg_json is not None:
                         # Keep structured positions separate from colon-suffixed path arguments.
-                        files, metadata = read_rg(
-                            RgInput("--rg-json").matches(stream), args.include_path, args.exclude_path, "--rg-json", changes)
+                        files, metadata = read_rg(RgInput("--rg-json").matches(stream), scope, "--rg-json", changes)
                     else:
                         args.paths = read_paths(stream, args.null)
             if search:

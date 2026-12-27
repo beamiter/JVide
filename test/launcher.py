@@ -355,8 +355,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertIn("--grep failed", self.invoke("--grep", "Needle", "--type=--no-ignore", ok=False))
 
     def test_scan_options_apply_only_to_direct_search(self):
-        for option in ("--hidden", "--type=py", "--type-not=rust", "--max-depth=1", "--glob=*.py",
-                       "--exclude-glob=tmp/**"):
+        for option in ("--hidden", "--type=py", "--type-not=rust", "--max-depth=1"):
             for source in (("--rg-json", "-"), ("--git-changes",), (self.source.name,)):
                 with self.subTest(option=option, source=source):
                     self.assertIn("require --grep", self.invoke(*source, option, ok=False))
@@ -364,6 +363,9 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertIn("non-empty", self.invoke("--grep", "x", option, ok=False))
         for depth in ("0", "-1", "deep"):
             self.assertIn("--max-depth", self.invoke("--grep", "x", "--max-depth", depth, ok=False))
+        for option in ("--glob=*.py", "--exclude-glob=tmp/**"):
+            for source in (("--files-from", "-"), (self.source.name,)):
+                self.assertIn("require --git-changes", self.invoke(*source, option, ok=False))
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_globs_intersect_walk_rules_and_match_whole_path_components(self):
@@ -585,6 +587,11 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(self.invoke(*flags, "--path=-alias", "--exclude-path", literal)[0][6:], [str(alias)])
         self.assertEqual(self.invoke(*flags, "--path", "src/generated/../" + literal.name)[0][6:],
                          [str(literal), str(literal)])
+        self.assertEqual(self.invoke(*flags, "--glob", "src/**", "--exclude-glob", "generated*",
+                                     "--exclude-glob", "**/generated/**")[0][6:], [str(literal)] * 2)
+        self.assertEqual(self.invoke(*flags, "--glob", "external", "--glob", "./-alias")[0][6:],
+                         [str(alias), str(outside)])
+        self.assertIn("no matches", self.invoke(*flags, "--glob", "**/external", ok=False))
         for name in ("src/*", "missing", "src/新 1*:3"):
             self.assertIn("no matches", self.invoke(*flags, "--path", name, ok=False))
 
@@ -604,6 +611,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("one"))
         self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000003")
         self.assertEqual(self.invoke(*flags, "--path", self.source)[0], argv)
+        self.assertEqual(self.invoke(*flags, "--glob", "./*.py")[0], argv)
         # Excluded matches still consume the original input budget.
         event = dropped.encode().rjust(1024 * 1024)
         with paths.open("wb") as output:
@@ -615,6 +623,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                         json.dumps({"type": "match", "data": dict(gone, submatches=[dict(span, end=8)])})):
             paths.write_text(good + invalid)
             self.assertIn("line 2", self.invoke(*flags, "--exclude-path", "generated", ok=False))
+            self.assertIn("line 2", self.invoke(*flags, "--exclude-glob", "generated/**", ok=False))
         for option in ("--path", "--exclude-path"):
             for value in ("", "bad\nname"):
                 self.assertIn("path", self.invoke(*flags, option, value, ok=False))
@@ -658,6 +667,100 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.git("add", "--", self.source.name)
         self.git("commit", "-qm", "initial")
         (self.bin / "rg").symlink_to(shutil.which("rg"))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_changed_files_search_worktree_text_including_unchanged_lines_and_renames(self):
+        self.init_changed_search("中文 TODO TODO\nnot changed\nremove\n")
+        unchanged = self.cwd / "unchanged.py"
+        unchanged.write_text("TODO\n" * 5001)
+        self.git("add", "--", unchanged)
+        self.git("commit", "-qm", "unrelated")
+        dest = self.cwd / "src" / '-改名 "x":1.py'
+        dest.parent.mkdir()
+        self.git("mv", "--", self.source, dest)
+        flags = ("--grep", "TODO", "--changed-files", "--type", "py")
+        argv, _, env = self.invoke(*flags, "--staged")
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,8],[1,13]], 0)", "--", str(dest), str(dest)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中文 TODO TODO") * 2)
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000004000004")
+        self.assertIn("no matches", self.invoke(*flags, "--unstaged", ok=False))
+        self.assertIn("no matches", self.invoke("--grep", "TODO", "--changed-lines", ok=False))
+        # The index selects the name. It need not agree with worktree contents.
+        dest.write_text("TODO worktree\n")
+        self.assertEqual(self.invoke(*flags, "--staged")[2]["JVIDE_MATCH_RANGES"], match_record("TODO worktree"))
+        self.git("commit", "-qm", "rename")
+        dest.write_text("中文 TODO TODO\nnot changed\n")
+        self.assertEqual(self.invoke(*flags, "--unstaged")[0], argv)
+        self.assertIn("no matches", self.invoke("--grep", "TODO", "--changed-lines", ok=False))
+        self.git("restore", "--", dest)
+        self.assertIn("no matches", self.invoke(*flags, ok=False))
+        self.assertEqual(self.invoke(*flags, "--base", "HEAD~1", "--merge-base")[0], argv)
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_changed_files_walk_from_subdirectory_and_filter_untracked_files(self):
+        self.init_changed_search("old\n")
+        self.source.write_text("TODO\n")
+        self.cwd /= "src"
+        self.cwd.mkdir()
+        (self.cwd / ".gitignore").write_text("ignored.py\n")
+        (self.cwd / ".ignore").write_text("skip.py\n")
+        for name in ("ok.py", "test.py", "ignored.py", "skip.py", ".private.py", "other.rs", "sub/x.py"):
+            file = self.cwd / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_text("TODO\n")
+        (self.cwd / "link.py").symlink_to(self.source)
+        flags = ("--grep", "TODO", "--changed-files", "--include-untracked", "--type", "py",
+                 "--exclude-glob", "test*", "--max-depth", "1", "--path", "..")
+        self.assertEqual(self.invoke(*flags)[0][6:], [str(self.cwd / "ok.py")])
+        self.assertEqual(self.invoke(*flags, "--exclude-path", "ok.py", "--hidden")[0][6:],
+                         [str(self.cwd / ".private.py")])
+        self.assertIn("no matches", self.invoke(*flags, "--glob", "sub/**", ok=False))
+        self.assertIn("no matches", self.invoke(*flags, "--glob", "ignored.py", ok=False))
+        self.assertIn("working tree", self.invoke(*flags, "--path", "../../", ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_changed_files_import_verifies_multiline_hits_and_does_not_need_rg(self):
+        self.init_changed_search("first\nlast\n")
+        self.source.write_bytes("first\r\n中 last\r\n".encode())
+        saved = self.home / "hits.jsonl"
+        saved.write_bytes(subprocess.check_output(
+            ["rg", "--json", "-U", r"first\r?\n中", self.source.name], cwd=self.cwd))
+        (self.bin / "rg").unlink()
+        flags = ("--changed-files", "--glob", "*.py")
+        argv, _, env = self.invoke("--rg-json", saved, *flags)
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0)", "--", str(self.source)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("first", "中 last"))
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000000")
+        self.assertEqual(json.loads(self.tty("--rg-json", "-", *flags, payload=saved.read_bytes()))[0], argv)
+        self.source.write_text("first\n中 changed\n")
+        self.assertIn("stale matches", self.invoke("--rg-json", saved, *flags, ok=False))
+        self.assertIn("no matches", self.invoke("--rg-json", saved, *flags, "--exclude-glob", "*.py", ok=False))
+
+    def test_changed_files_requires_exactly_one_git_search_mode(self):
+        for flags in (("--git-changes",), ("--doctor",), (self.source.name,), ("--files-from", "-")):
+            self.assertIn("requires --grep", self.invoke("--changed-files", *flags, ok=False))
+        for flags in (("--changed-lines",), ("--staged", "--include-untracked"), ("--unstaged", "--base", "HEAD")):
+            self.assertIn("error:", self.invoke("--grep", "one", "--changed-files", *flags, ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_git_search_only_requires_single_line_names_for_actual_results(self):
+        self.init_changed_search("old\n")
+        self.source.write_text("TODO\n")
+        other = self.cwd / "unrelated\tfile.txt"
+        other.write_text("TODO\n")
+        self.git("add", "--all")
+        saved = self.home / "matches.jsonl"
+        saved.write_bytes(subprocess.check_output(
+            ["rg", "--json", "TODO", self.source.name], cwd=self.cwd))
+        for mode in ("--changed-files", "--changed-lines"):
+            flags = (mode, "--staged")
+            expected = self.invoke("--rg-json", saved, *flags)[0]
+            self.assertEqual(expected[6:], [str(self.source)])
+            self.assertEqual(self.invoke("--grep", "TODO", "--type", "py", *flags)[0], expected)
+            self.assertIn("one line", self.invoke("--grep", "TODO", *flags, ok=False))
+        self.source.unlink()
+        self.source.symlink_to(other)
+        self.assertIn("no matches", self.invoke("--rg-json", saved, "--changed-files", "--staged", ok=False))
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_changed_lines_keep_only_complete_matches_and_original_byte_columns(self):
@@ -734,6 +837,9 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         by_glob = ("--changed-lines", "--grep", "TODO", "--staged", "--hidden", "--glob", "./*.py")
         self.assertEqual(self.invoke(*by_glob, "--exclude-glob", ".*")[0], argv)
         self.assertIn("cannot map", self.invoke(*by_glob, ok=False))
+        self.assertEqual(self.invoke("--git-changes", "--staged", "--glob", "./*.py",
+                                     "--exclude-glob", ".*", "--exclude-path", "ignored.py")[0][6:],
+                         [str(self.source)])
         skipped_file = self.cwd / "other.rs"
         skipped_file.unlink()
         self.assertEqual(self.invoke(*flags, "--staged")[0], argv)
@@ -1063,6 +1169,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(self.invoke(*flags, "--exclude-path", self.source)[0][5:],
                          ["--", str(large), str(self.cwd / "other")])
         self.assertEqual(self.invoke(*flags, "--path", self.source)[0][5:], ["--", str(self.source)])
+        self.assertEqual(self.invoke(*flags, "--glob", "*.py")[0][5:], ["--", str(self.source)])
 
     def test_git_unstaged_skips_unmerged_paths_even_with_a_stage_two_patch(self):
         root = self.cwd.rename(self.cwd.with_name("work tree [1]:*"))
@@ -1449,6 +1556,13 @@ autocmd VimEnter * ++nested call Record()
             self.assertEqual(json.loads(result.read_text()),
                              [1, 2, [[2, 4], [2, 8]], match_record("中文 x") * 2])
             result.unlink()
+        self.git("init", "-q")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "initial")
+        self.source.write_text("replacement\n中文 x\n")
+        self.tty("--grep", "文|x", "--changed-files", "--glob", "*.py")
+        self.assertEqual(json.loads(result.read_text()),
+                         [1, 2, [[2, 4], [2, 8]], match_record("中文 x") * 2])
 
     def real_vim(self):
         target = shutil.which(os.getenv("VIM9_TEST_VIM") or "vim")
