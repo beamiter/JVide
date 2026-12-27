@@ -198,7 +198,9 @@ and rebuild all services together.
           jvide --grep TODO --print-paths > /tmp/review.txt
 <       Then open a tree at that root and mark only those files >
           :SimpleTreeMarkFile! /tmp/review.txt
-<
+<       To view the same paths without changing any marks, use
+        |:SimpleTreeFilterFile| or |:SimpleTreeFilterRegister|.
+
                                            *:SimpleTreeMarkIntersectFile*
                                        *:SimpleTreeMarkIntersectRegister*
 :SimpleTreeMarkIntersectFile {file}
@@ -367,6 +369,47 @@ simpletree#FilterArgs([{marked_only}])
         Pass true for the ! form. Return true when the snapshot is
         applied or already current, false if rejected or superseded.
 
+                                             *:SimpleTreeFilterFile*
+                                             *:SimpleTreeFilterRegister*
+:SimpleTreeFilterFile[!] {file}
+:SimpleTreeFilterRegister[!] [register]
+        Show paths from a text file or register in the tree in this tab.
+        Omit the register to read the unnamed register. A directory
+        contributes only its own row. Use ! to keep just the listed files
+        with explicit marks. It skips directory entries, even marked ones.
+
+        The path list follows |:SimpleTreeMarkFile| and
+        |:SimpleTreeMarkRegister|. Each line is a literal absolute path
+        below the tree root or a path relative to that root. Spaces and
+        suffixes like :1 are part of the name. Relative list filenames
+        use the working directory. Use LF or CRLF, without --null.
+        For example, run this at the tree root in a shell >
+          jvide --grep TODO --print-paths > /tmp/review.txt
+<       In Vim, review all results, then only marked results >
+          :SimpleTreeFilterFile /tmp/review.txt
+          :SimpleTreeFilterFile! /tmp/review.txt
+          :SimpleTreeClearFilter
+<
+        As with |:SimpleTreeFilterArgs|, the snapshot temporarily expands
+        parent directories and keeps marks, history, registers and editor
+        focus intact. The entire input must be valid, even with !.
+        Duplicate paths and dotfiles hidden by the tree are skipped before
+        checking |g:simpletree_filter_max_results|. Invalid, empty or
+        excessive selections leave the previous view intact. Repeat the
+        command to update the snapshot. Use gF to restore manual expansion.
+
+                                             *simpletree#FilterFile()*
+                                             *simpletree#FilterRegister()*
+                                             *simpletree#FilterPaths()*
+simpletree#FilterFile({file} [, {marked_only}])
+simpletree#FilterRegister([{register} [, {marked_only}]])
+simpletree#FilterPaths({paths} [, {marked_only}])
+        The first two functions read the same lists as the commands.
+        FilterPaths takes a nonempty List of absolute file paths, for
+        example from a picker. Directories and relative paths cancel the
+        request. The input List stays intact. Pass true for the marked
+        subset. All three return a boolean as in |simpletree#FilterArgs()|.
+
                                              *:SimpleTreeFilterMarked*
                                              *:SimpleTreeFilterBookmarks*
 :SimpleTreeFilterMarked
@@ -411,8 +454,9 @@ simpletree#FilterArgs([{marked_only}])
 :SimpleTreeClearFilter
         Cancel any pending Git filter and restore manual expansion.
         simpletree#FilterSource() returns 'quickfix', 'location', 'args',
-        'args-marked', 'git', 'staged', 'marked', 'bookmarks', 'daemon'
-        or 'loaded' while filtering, otherwise ''.
+        'args-marked', 'file', 'file-marked', 'register', 'register-marked',
+        'paths', 'paths-marked', 'git', 'staged', 'marked', 'bookmarks',
+        'daemon' or 'loaded' while filtering, otherwise ''.
         The SimpleTreeFilterChanged event includes source, query and
         count. For a snapshot, count is the number of eligible paths
         and the query is empty. For a name filter, count is zero.

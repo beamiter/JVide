@@ -3287,12 +3287,19 @@ def FilterActive(): bool
   return s_filter_source !=# ''
 enddef
 
-def ArgumentFilter(): bool
-  return s_filter_source ==# 'args' || s_filter_source ==# 'args-marked'
+const LIST_FILTER_LABELS = {
+  args: '参数', 'args-marked': '已标参数',
+  paths: '路径', 'paths-marked': '已标路径',
+  file: '清单', 'file-marked': '已标清单',
+  register: '寄存器', 'register-marked': '已标寄存器',
+}
+
+def ListFilter(): bool
+  return has_key(LIST_FILTER_LABELS, s_filter_source)
 enddef
 
 def ReviewingPaths(): bool
-  return s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks' || ArgumentFilter()
+  return s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks' || ListFilter()
 enddef
 
 def NameMatchesFilter(name: string): bool
@@ -8712,41 +8719,57 @@ export def MarkArgs(mode: string = 'add'): bool
   return !empty(rows) && ImportMarkRows(rows, mode, true, true)
 enddef
 
-export def FilterArgs(marked_only: bool = false): bool
-  var rows = ArgumentRows()
+def FilterRows(rows: list<string>, source: string, marked_only: bool): bool
   if empty(rows)
     return false
   endif
-  # Validate every argument before narrowing, including unmarked files.
+  # Validate the entire list, including hidden and unmarked entries, before
+  # superseding the current filter. Picker and argv() paths must identify
+  # absolute files, never relative names in the invoking window's cwd.
+  var absolute_files = source ==# 'args' || source ==# 'paths'
   var prefix = TreePathPrefix()
-  var files = CheckedMarkPaths(rows, prefix, true, true)
-  if empty(files)
+  var entries = CheckedMarkPaths(rows, prefix, absolute_files, absolute_files)
+  if empty(entries)
     return false
   endif
   var paths: dict<bool> = {}
   var limit = FilterMaxResults()
-  for path in files
-    if (marked_only && !IsMarked(path))
-        || (s_hide_dotfiles && strpart(path, strlen(prefix)) =~# '\m\%(^\|/\)\.')
+  for path in entries
+    # Ordinary snapshots can show a directory as a single row. The !
+    # form is an intersection of explicit file paths, never subtrees.
+    if (s_hide_dotfiles && strpart(path, strlen(prefix)) =~# '\m\%(^\|/\)\.')
+        || (marked_only && (!IsMarked(path) || (!absolute_files && isdirectory(path))))
       continue
     endif
     paths[path] = true
     if len(paths) > limit
-      echo printf('[SimpleTree] more than %d files. Narrow the argument list', limit)
+      echo printf('[SimpleTree] more than %d paths. Narrow the list', limit)
       return false
     endif
   endfor
   if empty(paths)
-    echo '[SimpleTree] no eligible ' .. (marked_only ? 'marked ' : '') .. 'files in this argument list'
+    echo '[SimpleTree] no eligible ' .. (marked_only ? 'marked files' : 'paths') .. ' in this list'
     return false
   endif
-  return ApplyPathSnapshot(marked_only ? 'args-marked' : 'args', paths)
+  return ApplyPathSnapshot(marked_only ? source .. '-marked' : source, paths)
 enddef
 
-export def MarkRegister(register: string = '', mode: string = 'add'): bool
+export def FilterArgs(marked_only: bool = false): bool
+  return FilterRows(ArgumentRows(), 'args', marked_only)
+enddef
+
+export def FilterPaths(paths: list<string>, marked_only: bool = false): bool
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
+  return FilterRows(paths, 'paths', marked_only)
+enddef
+
+def RegisterRows(register: string): list<string>
   var reg = PathRegister(register)
   if reg ==# ''
-    return false
+    return []
   endif
   var root = s_root_generation
   var session = s_session_generation
@@ -8755,31 +8778,40 @@ export def MarkRegister(register: string = '', mode: string = 'add'): bool
     info = getreginfo(reg)
   catch
     echo '[SimpleTree] could not read register ' .. reg
-    return false
+    return []
   endtry
   if root != s_root_generation || session != s_session_generation || !WinValid()
-    return false
+    return []
   endif
   if empty(info) || index(['v', 'V'], info.regtype) < 0
     echo '[SimpleTree] expected one path per line in register ' .. reg
-    return false
+    return []
   endif
-  return ImportMarkRows(info.regcontents, mode)
+  return info.regcontents
 enddef
 
-export def MarkFile(file: string, mode: string = 'add'): bool
+export def MarkRegister(register: string = '', mode: string = 'add'): bool
+  var rows = RegisterRows(register)
+  return !empty(rows) && ImportMarkRows(rows, mode)
+enddef
+
+export def FilterRegister(register: string = '', marked_only: bool = false): bool
+  return FilterRows(RegisterRows(register), 'register', marked_only)
+enddef
+
+def FileRows(file: string): list<string>
   if s_root ==# '' || !WinValid()
     echo '[SimpleTree] open the tree in this tab first'
-    return false
+    return []
   endif
   if file ==# '-' || getftype(file) !=# 'file' || !filereadable(file)
     echo '[SimpleTree] expected a readable local path list file'
-    return false
+    return []
   endif
   var size = getfsize(file)
   if size <= 0 || size > MARK_LIST_BYTES
     echo '[SimpleTree] expected a nonempty path list of at most 8 MiB'
-    return false
+    return []
   endif
   var rows: list<string>
   try
@@ -8788,11 +8820,11 @@ export def MarkFile(file: string, mode: string = 'add'): bool
     rows = readfile(file, 'b', MARK_LIST_ROWS + 2)
   catch
     echo '[SimpleTree] could not read path list'
-    return false
+    return []
   endtry
   if len(rows) > MARK_LIST_ROWS + 1
     echo '[SimpleTree] too many paths in list'
-    return false
+    return []
   endif
   var bytes = len(rows) - 1
   for i in range(len(rows))
@@ -8804,12 +8836,21 @@ export def MarkFile(file: string, mode: string = 'add'): bool
   endfor
   if bytes != size
     echo '[SimpleTree] path list changed while reading'
-    return false
+    return []
   endif
   if rows[-1] ==# ''
     remove(rows, -1)
   endif
-  return ImportMarkRows(rows, mode)
+  return rows
+enddef
+
+export def MarkFile(file: string, mode: string = 'add'): bool
+  var rows = FileRows(file)
+  return !empty(rows) && ImportMarkRows(rows, mode)
+enddef
+
+export def FilterFile(file: string, marked_only: bool = false): bool
+  return FilterRows(FileRows(file), 'file', marked_only)
 enddef
 
 # Only finite, ordinary local files. Take text from the exact loaded buffer
@@ -9271,9 +9312,9 @@ def TerminalStatus(width: number, flags: list<string>): string
   if room < 4
     return jvide#display#Elide(path, width)
   endif
-  # Keep the distinction between the argument snapshot and its marked
+  # Keep the distinction between the list snapshot and its marked
   # subset even when the other flags would crowd out the filter name.
-  if ArgumentFilter() && strdisplaywidth(suffix) > room - 5
+  if ListFilter() && strdisplaywidth(suffix) > room - 5
     suffix = ' ' .. flags[0]
   endif
   if strdisplaywidth(suffix) > room - 5
@@ -9306,8 +9347,8 @@ export def StatusLine(): string
   if GitFilterPending()
     flags->add('git…')
   endif
-  if terminal && ArgumentFilter()
-    flags->insert(printf('%s:%d', s_filter_source ==# 'args' ? '参数' : '已标参数', len(s_filter_hits)))
+  if terminal && ListFilter()
+    flags->insert(printf('%s:%d', LIST_FILTER_LABELS[s_filter_source], len(s_filter_hits)))
   elseif FilterActive()
     # 后端过滤是流式到达的，"没有更多结果了"和"结果还在路上"看起来一模一样；
     # 截断同理，否则用户会以为剩下的文件不存在。

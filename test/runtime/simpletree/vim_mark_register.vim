@@ -179,8 +179,10 @@ writefile([], LIST)
 assert_false(simpletree#MarkFile(LIST))
 writefile(repeat(['b.txt'], 50001), LIST)
 assert_false(simpletree#MarkFile(LIST))
+assert_false(simpletree#FilterFile(LIST))
 writefile([repeat('a', 8 * 1024 * 1024 + 1)], LIST, 'b')
 assert_false(simpletree#MarkFile(LIST))
+assert_false(simpletree#FilterFile(LIST))
 if has('unix')
   writefile(['b.txt'], LIST)
   for [source, link] in [[LIST, 'list-link'], [OTHER, ROOT .. '/escape'], [B, ROOT .. '/leaf']]
@@ -188,9 +190,11 @@ if has('unix')
     assert_equal(0, v:shell_error)
   endfor
   assert_false(simpletree#MarkFile('list-link'))
+  assert_false(simpletree#FilterFile('list-link'))
   for bad in ['escape/b.txt', 'leaf']
     setreg('x', ['b.txt', bad], 'V')
     assert_false(simpletree#MarkRegister('x'))
+    assert_false(simpletree#FilterRegister('x'))
   endfor
 endif
 assert_equal(0, simpletree#TestGetState().render_stats.renders)
