@@ -85,7 +85,10 @@ export def Update()
 enddef
 
 export def Prompt(kind: string, state: dict<any>, items: list<dict<any>>, Plan: func): string
-  var label = kind ==# 'template' ? 'Template {n:3} {text}: ' : $'SimpleMulti {kind}: '
+  var label = $'SimpleMulti {kind}: '
+  if kind ==# 'template'
+    label = &columns >= 80 ? 'Template {n:3} {text} {line} {col} {i}: ' : 'Template {n:3} {text}: '
+  endif
   var configured: any = get(g:, 'simplemulti_preview_lines', 4)
   var limit = min([(&lines - &cmdheight - 4) / 2, 12,
     type(configured) == v:t_number ? configured : 4])
@@ -118,7 +121,10 @@ export def Prompt(kind: string, state: dict<any>, items: list<dict<any>>, Plan: 
     endif
     while i < len(ordered) && ordered[i].lnum == first.lnum
       var item = ordered[i]
-      add(sample, base == 0 ? item : {lnum: item.lnum, col: item.col - base, length: item.length})
+      # Plan edits the excerpt at col. Template {col} still refers to
+      # the original byte column, even after a long prefix was dropped.
+      add(sample, base == 0 ? item : {lnum: item.lnum, col: item.col - base,
+        source_col: item.col, length: item.length})
       i += 1
     endwhile
     var last = sample[-1]

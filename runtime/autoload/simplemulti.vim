@@ -1730,9 +1730,10 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
   var parts: list<string> = []
   var texts: list<number> = []
   var counters: list<dict<any>> = []
+  var positions: list<dict<any>> = []
   var width = 0
   var offset = 0
-  var syntax = 'Expected {text}, {n} or {n:width[:start[:step]]}. Double literal braces'
+  var syntax = 'Expected {text}, {n}, {line}, {col} or {i}. Double literal braces'
   while offset < size
     var token = TemplateToken(pattern, offset)
     if empty(token)
@@ -1744,14 +1745,21 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
       add(texts, len(parts))
     elseif token[0] ==# '{' && token !=# '{{'
       var spec = split(strpart(token, 1, strlen(token) - 2), ':', true)
-      if get(spec, 0, '') !=# 'n' || len(spec) > 4
+      var name = get(spec, 0, '')
+      var position = index(['line', 'col', 'i'], name) >= 0
+      if (!position && name !=# 'n') || len(spec) > (position ? 2 : 4)
         return TemplateError(syntax, report)
       endif
       var fields = NumberFields([get(spec, 2, '1'), get(spec, 3, '1'), get(spec, 1, '0')])
       if empty(fields)
-        return TemplateError('Expected decimal width (0 to 64), start and step', report)
+        return TemplateError(position ? 'Expected decimal width (0 to 64)'
+          : 'Expected decimal width (0 to 64), start and step', report)
       endif
-      add(counters, {index: len(parts), fields: fields})
+      if position
+        add(positions, {index: len(parts), name: name, width: fields[2]})
+      else
+        add(counters, {index: len(parts), fields: fields})
+      endif
       width += max([1, fields[2]])
     else
       literal = token ==# '{{' || token ==# '}}' ? token[0] : token
@@ -1759,7 +1767,7 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
     endif
     add(parts, literal)
   endwhile
-  if empty(texts) && empty(counters)
+  if empty(texts) && empty(counters) && empty(positions)
     return TemplateError(syntax, report)
   endif
   # Reject amplification before copying any selected text. Exact lengths
@@ -1782,7 +1790,19 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
   var originals = empty(texts) ? [] : SelectedText(ordered, true, sources)
   var values: list<string> = []
   var remaining = TEMPLATE_BYTES
+  var at = {line: 0, col: 0, i: 0}
   for i in range(len(ordered))
+    if !empty(positions)
+      # Advance once per original selection, including insertion cursors.
+      # The preview keeps all selections of each sampled line in file order.
+      var item = ordered[i]
+      at.i = at.line == item.lnum ? at.i + 1 : 1
+      at.line = item.lnum
+      at.col = get(item, 'source_col', item.col)
+      for slot in positions
+        parts[slot.index] = printf('%0*d', slot.width, at[slot.name])
+      endfor
+    endif
     for index in texts
       parts[index] = originals[i]
     endfor

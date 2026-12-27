@@ -13,7 +13,7 @@
 *:SimpleMultiAbove*            Add a cursor above.
 *:SimpleMultiBelow*            Add a cursor below.
 *:SimpleMultiReplace* [!] [text]   Replace all selections. ! keeps case.
-|:SimpleMultiTemplate|         Combine each selection with a counter.
+|:SimpleMultiTemplate|         Combine text, positions and counters.
 |:SimpleMultiSubstitute|       Substitute within each selection.
 |:SimpleMultiSort|             Sort selected text by bytes or natural order.
 |:SimpleMultiReverse|          Reverse the order of selected values.
@@ -393,23 +393,36 @@ keys. Example for copying distinct matching lines to register a >
 
                                                    *:SimpleMultiTemplate*
 :SimpleMultiTemplate [template]
-    Combine a selection's original text with a counter. For example, on a
-    line containing "alice bob", create "user_001_alice user_002_bob" with >
+    Combine original text, source positions and counters. For example, on
+    a line containing "alice bob", create "user_001_alice user_002_bob" with >
         :.SimpleMultiSearch \k\+
         :SimpleMultiTemplate user_{n:3}_{text}
 <
     Use at least one of the following fields. Fields are case-sensitive.
 
         {text}                  Original text, empty at an insertion cursor.
+        {line}                  Original line number in the buffer.
+        {col}                   Original byte column at the selection start.
+        {i}                     Index among selections on this line.
         {n}                     1, 2, 3, ... in file order.
         {n:width}               Pad with zeros to at least width digits.
         {n:width:start}         Start at a value, e.g. {n:2:9} gives 09, 10.
         {n:width:start:step}    Set a positive, zero or negative increment.
 
+    Positions start at 1. Each line restarts {i} at 1, including after
+    filtering the selections. Use {line:3}, {col:3} or {i:2} for zero
+    padding. A tab counts as one byte. A UTF-8 character can span several
+    bytes. Earlier replacements leave the reported positions unchanged.
+    For example, on line 7 containing "猫 x x", this produces
+    "猫 007:5/1 007:7/2" >
+        :.SimpleMultiSearch x
+        :SimpleMultiTemplate {line:3}:{col}/{i}
+<
     Width ranges from 0 to 64 and excludes a minus sign. Use 0 for no
-    padding. Start and step are signed decimal integers. Each counter
-    advances once per selection. For example, {n:3:10:-2} gives 010, 008,
-    006. Repeating {n} uses the same number within a single replacement.
+    padding. Only {n} accepts a start and step, both signed decimal
+    integers. It advances once per selection across lines. For example,
+    {n:3:10:-2} gives 010, 008, 006. Repeated fields keep the same value
+    within a single replacement.
 
     Write {{ and }} for literal braces. For example, {{{text}}} wraps
     each selection in braces. Backslashes, ampersands and inserted text
