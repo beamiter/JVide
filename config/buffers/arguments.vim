@@ -32,7 +32,9 @@ export const MATCH_GUIDE = ['F3     标记单行原匹配的精确范围', 'Ctrl
   'Ctrl-K 导出后按 Space xG 多选', '只导入当前文件，跨行用 Ctrl-S']
 const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-D 标记或取消当前项',
   'Ctrl-F 仅看此文件或返回', 'Ctrl-R 仅看标记项或返回', 'Ctrl-U 清除全部筛选',
-  'Ctrl-B 全选或取消筛选结果', 'Ctrl-L 预览，再按带回并标记']
+  'Ctrl-B 全选或取消筛选结果', 'Ctrl-L 预览，再按带回并标记',
+  'Shift-F6 可见标记按起始行去重',
+  'Shift-F9 撤销标记或选段', 'Shift-F10 重做标记或选段']
 const ACTIONS = ['Ctrl-Q 导出到 quickfix',
   'Ctrl-K 导出到位置列表', '有标记时导出所有标记项', '未标记时导出筛选结果',
   '[ ]    在预览中切换参数', 'Enter  打开第 N 项', '双击   打开第 N 项',
@@ -151,14 +153,77 @@ def Mark(row: dict<any>, value: bool): number
   return value ? 1 : -1
 enddef
 
-export def Toggle(menu: dict<any>, row: dict<any>, batch: bool)
-  var select = batch ? indexof(menu.rows, (_, item) => !item.marked) >= 0 : !row.marked
-  for item in (batch ? menu.rows : [row])
+# Store only selection data, never the rendered label or a copy of the
+# query. The same occurrence may be hidden when this change is replayed.
+def Selection(row: dict<any>): dict<any>
+  return {marked: row.marked, batch: row.batch, digest: row.digest, exact: row.exact,
+    anchor: row.anchor, anchor_column: row.anchor_column, lnum: row.lnum, column: row.column, at: row.at}
+enddef
+
+def Capture(row: dict<any>): dict<any>
+  return {row: row, saved: Selection(row)}
+enddef
+
+const HISTORY_ROWS = 8192
+
+def Record(menu: dict<any>, changes: list<dict<any>>)
+  if empty(changes)
+    return
+  endif
+  if !has_key(menu, 'mark_history')
+    menu.mark_history = {steps: [], at: 0, rows: 0, bytes: 0}
+  endif
+  var history = menu.mark_history
+  while len(history.steps) > history.at
+    var stale = remove(history.steps, -1)
+    history.rows -= len(stale.changes)
+    history.bytes -= stale.bytes
+  endwhile
+  # Budget both directions so swapping a saved state with a live one
+  # never grows the history beyond its limit.
+  var bytes = 0
+  for change in changes
+    bytes += strlen(change.saved.exact) + strlen(change.row.exact)
+  endfor
+  add(history.steps, {changes: changes, bytes: bytes})
+  history.rows += len(changes)
+  history.bytes += bytes
+  while len(history.steps) > 32 || history.rows > HISTORY_ROWS || history.bytes > 8 * 1024 * 1024
+    var oldest = remove(history.steps, 0)
+    history.rows -= len(oldest.changes)
+    history.bytes -= oldest.bytes
+  endwhile
+  history.at = len(history.steps)
+enddef
+
+def SetMarks(menu: dict<any>, rows: list<dict<any>>, select: bool): bool
+  var retain = len(rows) <= HISTORY_ROWS
+  var changes: list<dict<any>> = []
+  for item in rows
+    if retain
+      add(changes, Capture(item))
+    endif
     menu.marked += Mark(item, select)
     if !select && !has_key(menu, 'code') && has_key(item, 'reviewed')
       remove(item, 'reviewed')
     endif
   endfor
+  if retain
+    Record(menu, changes)
+  elseif has_key(menu, 'mark_history')
+    # A large, manually constructed :args can exceed the launcher limit.
+    # Never replay a partial change across an unrecorded operation.
+    remove(menu, 'mark_history')
+  endif
+  return retain
+enddef
+
+export def Toggle(menu: dict<any>, row: dict<any>, batch: bool): bool
+  if !batch
+    return SetMarks(menu, [row], !row.marked)
+  endif
+  var pending = filter(copy(menu.rows), (_, item) => !item.marked)
+  return empty(pending) ? SetMarks(menu, menu.rows, false) : SetMarks(menu, pending, true)
 enddef
 
 # Keep the moving endpoint for revisiting a preview. External consumers
@@ -166,6 +231,36 @@ enddef
 def Bounds(row: dict<any>): list<number>
   var anchor = row.anchor > 0 ? row.anchor : row.lnum
   return [min([anchor, row.lnum]), max([anchor, row.lnum])]
+enddef
+
+# Compare exported start lines. A backwards preview selection has its
+# moving endpoint first, a forward one has its anchor first.
+export def UniqueMarks(menu: dict<any>, focus: dict<any>): dict<any>
+  var seen: dict<dict<any>> = {}
+  var duplicates: list<dict<any>> = []
+  var keep = focus
+  for row in menu.rows
+    if !row.marked
+      continue
+    endif
+    var key = string(Bounds(row)[0]) .. ':' .. row.name
+    if !has_key(seen, key)
+      seen[key] = row
+    else
+      if len(duplicates) == HISTORY_ROWS
+        return {error: '重复标记超过 8192 项，请先筛选'}
+      endif
+      add(duplicates, row)
+      if row is focus
+        keep = seen[key]
+      endif
+    endif
+  endfor
+  if empty(duplicates)
+    return {error: '当前结果没有重复标记'}
+  endif
+  SetMarks(menu, duplicates, false)
+  return {error: '', keep: keep}
 enddef
 
 def SetPick(row: dict<any>, lnum: number, column: number,
@@ -184,8 +279,12 @@ def SetPick(row: dict<any>, lnum: number, column: number,
 enddef
 
 export def Pick(menu: dict<any>, row: dict<any>, lnum: number, column: number, snapshot: dict<any>)
+  var change = Capture(row)
   menu.marked += SetPick(row, lnum, column, snapshot.anchor, snapshot.anchor_column,
     sha256(join(snapshot.lines, "\n")), false)
+  if change.saved !=# Selection(row)
+    Record(menu, [change])
+  endif
 enddef
 
 def Groups(rows: list<dict<any>>): dict<list<number>>
@@ -357,13 +456,22 @@ export def SelectHunks(menu: dict<any>, action: string): string
   if !empty(plan.error)
     return plan.error
   endif
+  var changes: list<dict<any>> = []
   for pick in plan.picks
+    var change = Capture(pick.row)
     menu.marked += SetPick(pick.row, pick.first, pick.start, pick.last, pick.end, pick.digest, true,
       get(pick, 'exact', ''))
+    if change.saved !=# Selection(pick.row)
+      add(changes, change)
+    endif
   endfor
   for row in plan.deletions
+    if row.marked
+      add(changes, Capture(row))
+    endif
     menu.marked += Mark(row, false)
   endfor
+  Record(menu, changes)
   menu.skipped = len(plan.deletions)
   return ''
 enddef
@@ -518,6 +626,9 @@ export def CodeScope(menu: dict<any>): string
   menu.code = {rows: plan.rows, blocks: plan.blocks, entries: plan.entries,
     query: menu.query, caret: menu.caret, file: menu.file, only_marked: menu.only_marked}
   for row in plan.rows
+    # A selection saved before this search must also pass verification
+    # when replayed later. This fact outlives the temporary code scope.
+    row.seen_in_code = true
     row.reviewed = true
   endfor
   menu.query = ''
@@ -551,7 +662,7 @@ enddef
 
 # Reuse each check across repeated occurrences. Automatic hunk ranges
 # must still match the disk, while manual excerpts can use unsaved text.
-def Fresh(row: dict<any>, checked: dict<string>): bool
+def MatchesSnapshot(row: dict<any>, checked: dict<string>): bool
   if empty(row.digest)
     return true
   endif
@@ -560,11 +671,66 @@ def Fresh(row: dict<any>, checked: dict<string>): bool
     var source = row.batch ? Hunk.Read(row.name) : g:VimrcPreviewText(row.name)
     checked[key] = empty(source.error) ? sha256(join(source.lines, "\n")) : ''
   endif
-  if checked[key] !=# row.digest
+  return checked[key] ==# row.digest
+enddef
+
+def Fresh(row: dict<any>, checked: dict<string>): bool
+  if !MatchesSnapshot(row, checked)
     g:VimrcWarn(printf('参数 %d 的内容已变化，请重新预览或按 Ctrl-D 取消标记', row.index + 1))
     return false
   endif
   return true
+enddef
+
+# Validate every restored excerpt before exchanging any states. A failed
+# retry leaves both the current selection and the history cursor intact.
+export def Replay(menu: dict<any>, redo: bool): string
+  var history = get(menu, 'mark_history', {steps: [], at: 0})
+  var at = history.at - (redo ? 0 : 1)
+  if at < 0 || at >= len(history.steps)
+    return redo ? '没有可重做的标记' : '没有可撤销的标记'
+  endif
+  var entries = has_key(menu, 'code') ? menu.code.entries : {}
+  var changes = history.steps[at].changes
+  var checked: dict<string> = {}
+  var positions: list<dict<any>> = []
+  for change in changes
+    if !change.saved.marked
+      continue
+    endif
+    var row = change.row
+    if !empty(change.saved.digest)
+      var target = {name: row.name, batch: change.saved.batch, digest: change.saved.digest}
+      if !MatchesSnapshot(target, checked)
+        return printf('参数 %d 的内容已变化，未恢复标记', row.index + 1)
+      endif
+    elseif has_key(row, 'seen_in_code')
+      add(positions, {name: row.name, index: row.index, pos: row.pos, digest: ''})
+    endif
+  endfor
+  if !empty(positions)
+    var error = PrepareHunks(positions, 'verify').error
+    if !empty(error)
+      return error
+    endif
+  endif
+  for change in changes
+    var row = change.row
+    var previous = Selection(row)
+    if row.marked != change.saved.marked
+      menu.marked += row.marked ? -1 : 1
+    endif
+    extend(row, change.saved)
+    row.width = 0
+    if has_key(row, 'seen_in_code') && (row.marked || has_key(entries, string(row.index)))
+      row.reviewed = true
+    elseif has_key(row, 'reviewed')
+      remove(row, 'reviewed')
+    endif
+    change.saved = previous
+  endfor
+  history.at += redo ? 1 : -1
+  return ''
 enddef
 
 # Pass only a number to Ex. :sargument inherits local lists and keeps

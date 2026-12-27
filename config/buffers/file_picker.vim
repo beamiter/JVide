@@ -431,6 +431,24 @@ def Activate(menu: dict<any>, id: number, action: string)
   if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K', 'F6'], action) >= 0
     Notice(menu, id, menu.blocked)
     return
+  elseif action ==# 'Shift-F6'
+    if menu.args && Active(menu, id, row)
+      var result = Args.UniqueMarks(menu, row)
+      if empty(result.error)
+        Update(id, menu, at, result.keep)
+      else
+        Notice(menu, id, result.error)
+      endif
+    endif
+  elseif action ==# 'Shift-F9' || action ==# 'Shift-F10'
+    if menu.args && Active(menu, id, row)
+      var error = Args.Replay(menu, action ==# 'Shift-F10')
+      if empty(error)
+        Update(id, menu, at, row)
+      else
+        Notice(menu, id, error)
+      endif
+    endif
   elseif action ==# '^U'
     # Clearing the filter should leave the last previewed file selected.
     var scoped = menu.args && (!empty(menu.file) || menu.only_marked || has_key(menu, 'code'))
@@ -524,8 +542,11 @@ def Activate(menu: dict<any>, id: number, action: string)
     Preview(menu, id, at)
   elseif action ==# 'Ctrl-B' || (menu.args && action ==# 'Ctrl-D')
     if menu.args
-      Args.Toggle(menu, row, action ==# 'Ctrl-B')
+      var recorded = Args.Toggle(menu, row, action ==# 'Ctrl-B')
       Update(id, menu, at, menu.only_marked ? row : {})
+      if !recorded
+        Notice(menu, id, '已更改超过 8192 项，标记历史已清空')
+      endif
     endif
   elseif action ==# 'Ctrl-D'
     # Only the keyboard can forget a record. The hint is not a button.
@@ -543,6 +564,8 @@ def Activate(menu: dict<any>, id: number, action: string)
 enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
+  "\<S-F6>": 'Shift-F6', "\<F18>": 'Shift-F6',
+  "\<S-F9>": 'Shift-F9', "\<S-F10>": 'Shift-F10', "\<F21>": 'Shift-F9', "\<F22>": 'Shift-F10',
   "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3', "\<F4>": 'F4', "\<F5>": 'F5',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y', "\<F6>": 'F6',
   "\<C-Q>": 'Ctrl-Q', "\<CR>": 'Enter', "\<kEnter>": 'Enter', "\<C-D>": 'Ctrl-D', "\<C-U>": '^U',
