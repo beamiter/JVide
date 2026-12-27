@@ -157,6 +157,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderMarkDown	simplefinder.txt	/*:SimpleFinderMarkDown*
 :SimpleFinderMarkFromTree	simplefinder.txt	/*:SimpleFinderMarkFromTree*
 :SimpleFinderMarkRedo	simplefinder.txt	/*:SimpleFinderMarkRedo*
+:SimpleFinderMarkSort	simplefinder.txt	/*:SimpleFinderMarkSort*
 :SimpleFinderMarkTree	simplefinder.txt	/*:SimpleFinderMarkTree*
 :SimpleFinderMarkUndo	simplefinder.txt	/*:SimpleFinderMarkUndo*
 :SimpleFinderMarkUp	simplefinder.txt	/*:SimpleFinderMarkUp*
@@ -306,6 +307,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiTranspose	simplemulti.txt	/*:SimpleMultiTranspose*
 :SimpleMultiUndo	simplemulti.txt	/*:SimpleMultiUndo*
 :SimpleMultiUnique	simplemulti.txt	/*:SimpleMultiUnique*
+:SimpleMultiUniqueRows	simplemulti.txt	/*:SimpleMultiUniqueRows*
 :SimpleMultiYank	simplemulti.txt	/*:SimpleMultiYank*
 :SimplePairsChange	simplepairs.txt	/*:SimplePairsChange*
 :SimplePairsSurround	simplepairs.txt	/*:SimplePairsSurround*
@@ -360,9 +362,11 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeDebug	simpletree.txt	/*:SimpleTreeDebug*
 :SimpleTreeFilterArgs	simpletree.txt	/*:SimpleTreeFilterArgs*
 :SimpleTreeFilterBookmarks	simpletree.txt	/*:SimpleTreeFilterBookmarks*
+:SimpleTreeFilterFile	simpletree.txt	/*:SimpleTreeFilterFile*
 :SimpleTreeFilterGit	simpletree.txt	/*:SimpleTreeFilterGit*
 :SimpleTreeFilterMarked	simpletree.txt	/*:SimpleTreeFilterMarked*
 :SimpleTreeFilterQuickfix	simpletree.txt	/*:SimpleTreeFilterQuickfix*
+:SimpleTreeFilterRegister	simpletree.txt	/*:SimpleTreeFilterRegister*
 :SimpleTreeGrepMarked	simpletree.txt	/*:SimpleTreeGrepMarked*
 :SimpleTreeHealth	simpletree.txt	/*:SimpleTreeHealth*
 :SimpleTreeLog	simpletree.txt	/*:SimpleTreeLog*
@@ -875,6 +879,7 @@ jvide-locations	jvide.txt	/*jvide-locations*
 jvide-per-file	jvide.txt	/*jvide-per-file*
 jvide-print-paths	jvide.txt	/*jvide-print-paths*
 jvide-review	jvide.txt	/*jvide-review*
+jvide-review-merge	jvide.txt	/*jvide-review-merge*
 jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
 jvide-terminal-preview	jvide.txt	/*jvide-terminal-preview*
@@ -1157,6 +1162,9 @@ simpletree#ExternalSelectedNode()	simpletree.txt	/*simpletree#ExternalSelectedNo
 simpletree#ExternalSelectedPath()	simpletree.txt	/*simpletree#ExternalSelectedPath()*
 simpletree#ExternalSetRoot()	simpletree.txt	/*simpletree#ExternalSetRoot()*
 simpletree#FilterArgs()	simpletree.txt	/*simpletree#FilterArgs()*
+simpletree#FilterFile()	simpletree.txt	/*simpletree#FilterFile()*
+simpletree#FilterPaths()	simpletree.txt	/*simpletree#FilterPaths()*
+simpletree#FilterRegister()	simpletree.txt	/*simpletree#FilterRegister()*
 simpletree#MarkArgs()	simpletree.txt	/*simpletree#MarkArgs()*
 simpletree#MarkPaths()	simpletree.txt	/*simpletree#MarkPaths()*
 simpletree#MarkPattern()	simpletree.txt	/*simpletree#MarkPattern()*

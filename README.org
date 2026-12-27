@@ -135,6 +135,28 @@ jvide --git-changes --staged --print-review | jvide --review-from -
 jvide --review-from ../todo-review.json --skip-per-file 10 --limit-per-file 10
 #+end_src
 
+可以重复指定 =--review-from=，把同一启动目录保存的多份搜索清单合并。多份 Git
+清单也能合并，搜索与 Git 两种清单请分开处理。例如把已有的 TODO 清单和一轮新搜索
+合并，再导出前 100 处涉及的文件。
+
+#+begin_src sh
+jvide --grep 'TODO|FIXME' --print-review > ../notes.json &&
+jvide --review-from ../todo-review.json --review-from ../notes.json \
+  --unique-items --print-review > ../combined.json &&
+jvide --review-from ../combined.json --items :100 --print-paths > ../files.txt
+#+end_src
+
+合并时按输入顺序连续编号，从 1 开始。=--items 4= 只取第 4 项，=--items 10:20=
+包含两端，=--items 21:= 选第 21 项到末尾。可重复指定范围，排除项 =--exclude-items=
+优先。编号始终指向筛选前的条目，=--lines= 仍指文件行号。按编号、路径和行号筛选后，
+=--unique-items= 只保留每条完整记录的第一次出现，然后再应用逐文件跳过和限额。
+同一位置但匹配长度不同的记录会保留。默认保留所有重复项。
+
+合并的所有输入共用上面的数量和大小限制。标准输入 =-= 仅能使用一次。若同一个文件的
+校验值不同，整批取消。=--print-review= 只在新清单中保留选中的条目和相关文件的校验值，
+也可用 =--print-locations= 或 =--print-paths= 导出。请把结果重定向到新文件，
+避免 shell 在读取前清空输入。导出为空时退出码为 1，清单无效时为 2。
+
 =--grep= 用 ripgrep 从当前目录递归搜索，在终端 Vim 中打开第一处匹配。
 默认使用区分大小写的正则表达式。加 =--fixed-strings= 搜字面文本，或用
 =--ignore-case= 忽略大小写。搜索词以短横线开头时写成 ~--grep=-name~ 。
@@ -661,6 +683,15 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 只想在树里查看这批文件时，在拥有目标参数列表的窗口运行 =:SimpleTreeFilterArgs=。
 加 =!= 只显示列表中已单独标记的文件。标记目录不会选中其子文件。树会临时展开父目录，
 保留原有标记和撤销历史。参数或标记变化后可再次执行命令更新视图，在树中按 =gF= 恢复原来的展开状态。
+
+若只想看部分参数，在同一标签页打开树后，回到编辑窗按 =Space ba=，输入路径筛选词，
+再按 =F6=。有 =Ctrl-D= 标记时使用所有标记项，包括当前筛选隐藏的项。未标记时使用
+当前结果。同一文件只显示一次。参数菜单保持打开，原有树标记、寄存器和 quickfix 不变。
+
+也可在项目根目录用 =:SimpleTreeFilterFile ../files.txt= 查看上面导出的路径清单，
+或用 =:SimpleTreeFilterRegister a= 查看寄存器 a 中的路径。省略寄存器名会读取未命名
+寄存器。清单每行一个路径，相对路径从树根算起。目录只显示自身，加 =!= 后只显示清单中
+已单独标记的文件。清单文件名按当前工作目录解析，清单请用 LF 或 CRLF 分行。
 
 要从当前树中挑选文件，按相对树根的路径匹配 Vim 正则。例如标记展开的 =src= 中所有
 可见的 Rust 文件，再取消生成目录中的标记。
@@ -2588,6 +2619,27 @@ long=xxx;2
 同值保持原顺序，所以 =x2= 仍在 =x02= 之前。选区数量和行大小限制与转置相同。
 按 =Space x.= 重选排好的字段，按一次 =u= 撤销整次排序。
 
+*** 按列去重选区
+
+在下面三行中，以第二个数据字段为准，只保留每个值最后一次出现时的整组选区。
+
+#+begin_example
+甲=apple,A;1
+乙=梨,B;2
+丙=banana,A;3
+#+end_example
+
+#+begin_src vim
+:SimpleMultiSearch [^=,;]\+
+:SimpleMultiSlice line 2:
+:SimpleMultiUniqueRows! 2
+#+end_src
+
+两条记录的键都是 =A=，因此保留乙、丙两行中的六个字段，原文不变。最后一步也可按
+=Space xZ= 输入 =2=，改用 =Space xz= 则保留第一次出现的行。列号 =-1= 代表末列。
+省略列号的 =:SimpleMultiUniqueRows= 按每行所有选中字段的组合去重，区分大小写。
+选区形状和大小限制与按列排序相同。按 =Space xU= 恢复去重前的选区。
+
 *** 接着编辑上次的结果
 
 批量编辑后，在保存或继续修改文件前，按 =Space x.= 或运行 =:SimpleMultiReselect= 选中新文字。
@@ -3206,6 +3258,11 @@ quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被�
 焦点跟随该行，首尾不循环。每次移动都可以用 =Shift-F9= 撤销、=Shift-F10= 重做。
 =Ctrl-Q= 和 =Ctrl-L= 分别按调整后的顺序导出到 quickfix 和位置列表，原搜索排序不变。
 终端占用组合键时可自行绑定 =:SimpleFinderMarkUp= 和 =:SimpleFinderMarkDown=。
+
+按 =Shift-F4= 可把全部标记按文件路径、行号、字节列升序排列。已经升序时改为降序。
+使用 =:SimpleFinderMarkSort= 固定升序，或用 =:SimpleFinderMarkSort!= 固定降序。
+同一位置的标记保持相对顺序，焦点跟随原标记。一次 =Shift-F9= 撤销整次排序。
+若需要换位的标记超过 8,192 行，原顺序和撤销历史都会保留。
 
 在 =:SimpleFinderFiles= 中退格或重新输入刚才的查询时，后端可以直接恢复排名、
 高亮和命中数，中文和特殊匹配符也适用。至少有 2,000 个文件时，后端在同一份
