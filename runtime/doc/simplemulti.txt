@@ -4,7 +4,8 @@
 *:SimpleMultiAll*              Select every exact occurrence.
 *:SimpleMultiSearch* [pat]    Select matches in the buffer or a line range.
 |:SimpleMultiExtract|          Select matches or fields inside the selections.
-|:SimpleMultiSlice|            Keep selections by position, globally or per line.
+|:SimpleMultiSlice|            Keep positions overall, per line or per value.
+|:SimpleMultiSliceRows|        Keep rows by occurrence within each key.
 |:SimpleMultiUniqueRows|       Keep whole records by one key or all fields.
 |:SimpleMultiRepeated|         Keep repeated text or text seen only once.
 |:SimpleMultiRepeatedRows|     Keep rows with repeated or single keys.
@@ -222,10 +223,12 @@ Confirmation always applies the edit to the original, complete lines.
         simplemulti#Extract({pattern} [, {invert}]) returns true on success.
 
                                                        *:SimpleMultiSlice*
-:SimpleMultiSlice[!] [line] {spec}
+:SimpleMultiSlice[!] [line or value] {spec}
         Keep text selections by their position in file order, starting at
-        1. Add ! to drop those positions. Use line to restart the count on
-        each source line. Tab completes line, odd and even.
+        1. Add ! to drop those positions. By default, count all selections
+        together. Use line to restart on each source line or value to count
+        each distinct selected text separately across the buffer. Tab
+        completes line, value, odd and even.
 
         {spec}          Positions to keep ~
         odd             1, 3, 5, ...
@@ -251,12 +254,58 @@ Confirmation always applies the edit to the original, complete lines.
                 :SimpleMultiSlice line 2
                 :SimpleMultiTransform upper
 <
+        For example, in "red blue blue red red", keep the second blue
+        and the second red, in that order >
+                :SimpleMultiSearch \S\+
+                :SimpleMultiSlice value 2
+<
+        After |:SimpleMultiUndo|, use :SimpleMultiSlice value -1 to keep
+        the last of each value or :SimpleMultiSlice! value 1 to drop
+        the first of each. Compare exact bytes regardless of 'ignorecase'.
+        Use |:SimpleMultiRepeated| to include every occurrence of a value
+        that appears at least twice.
+
         Only the active selections count. The primary stays primary if
         retained. Otherwise the first remaining selection becomes primary.
         |:SimpleMultiAll| stays within this subset. |:SimpleMultiUndo|
         restores the previous set before editing. Invalid input, insertion
         cursors and empty results leave the original set unchanged.
         simplemulti#Slice({args} [, {invert}]) returns true on success.
+
+                                                   *:SimpleMultiSliceRows*
+:SimpleMultiSliceRows[!] {spec} [column]
+    Number the rows for each distinct key in file order. Apply the
+    positions from |:SimpleMultiSlice| to each group separately, keeping
+    all selected fields of each matching row. Add ! to exclude those
+    rows. Interleaved groups keep their original order. No text moves.
+
+    With no column, the key is the sequence of selected fields, including
+    field boundaries. Give a column to compare only that field. Count
+    from 1 on the left or -1 on the right. Tab completes odd and even,
+    then the available column numbers. The comparison, rectangular
+    selection and size limits are the same as |:SimpleMultiUniqueRows|.
+
+    For example, select the second record for each letter >
+        甲=apple,A;1
+        乙=梨,B;2
+        丙=banana,A;3
+        丁=kiwi,B;4
+        戊=pear,A;5
+<
+    Skip the labels, then use the second selected field as the key >
+        :SimpleMultiSearch [^=,;]\+
+        :SimpleMultiSlice line 2:
+        :SimpleMultiSliceRows 2 2
+<
+    The six fields on the banana and kiwi lines remain selected.
+    After |:SimpleMultiUndo|, :SimpleMultiSliceRows -1 -2 selects the
+    kiwi and pear records. Use :SimpleMultiSliceRows! 1 2 on the same
+    original fields to select every record after the first per letter.
+
+    Both slice commands preserve the cursor and any surviving primary.
+    |:SimpleMultiAll| stays within the result. Use |:SimpleMultiUndo|
+    and |:SimpleMultiRedo| to switch sets. Invalid input or an empty
+    result leaves the selections and history intact.
 
                                                         *:SimpleMultiLines*
 :SimpleMultiLines[!]
@@ -729,6 +778,7 @@ selection when supported. Clipboard reads may be asynchronous. Replacing
 the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
+simplemulti#CanSliceRows()
 simplemulti#CanRepeatedRows()
 simplemulti#CanUniqueRows()
 simplemulti#CanSortRows()
@@ -736,6 +786,11 @@ simplemulti#CanTranspose()
     Check the selection counts, shape and editable state without
     reading any text. The command checks the byte limit and field
     boundaries before applying any change.
+simplemulti#SliceRows({args} [, {invert}])
+    Accept the argument string of |:SimpleMultiSliceRows|. For example,
+    simplemulti#SliceRows('2:4 -1') keeps the second through fourth rows
+    for each last-column value. Pass true to exclude those rows. Return
+    true on a nonempty result, including an unchanged set.
 simplemulti#Repeated([{invert}])
 simplemulti#RepeatedRows([{args} [, {invert}]])
     Apply |:SimpleMultiRepeated| or |:SimpleMultiRepeatedRows|. Pass a

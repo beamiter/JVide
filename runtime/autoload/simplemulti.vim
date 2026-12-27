@@ -894,7 +894,7 @@ def FileOrder(items: list<dict<any>>): list<dict<any>>
   return items
 enddef
 
-# End-exclusive boundary shared by per-line selection and editing.
+# End-exclusive boundary shared by per-line editing commands.
 def GroupEnd(ordered: list<dict<any>>, start: number, per_line: bool): number
   if !per_line
     return len(ordered)
@@ -1064,42 +1064,47 @@ export def Extract(query: string, invert: bool = false): bool
   return Refine(state, ranges, preferred)
 enddef
 
+def ColumnChoices(lead: string): list<string>
+  var choices: list<string> = []
+  if lead =~# '\m^[+-]\=\d*$'
+    var shape = GridShape(EditableState())
+    if !empty(shape)
+      var sign = matchstr(lead, '\m^[+-]')
+      for i in range(1, shape[1])
+        add(choices, sign .. i)
+      endfor
+    endif
+  endif
+  return choices
+enddef
+
 export def CompleteSlice(lead: string, cmdline: string, pos: number): list<string>
-  var choices = ['odd', 'even']
-  if strpart(cmdline, 0, pos) !~# '\m\sline\s'
-    add(choices, 'line')
+  var prefix = strpart(cmdline, 0, pos - strlen(lead))
+  var choices: list<string> = []
+  if prefix =~# '\mSimpleMultiSlice!\=\s\+$'
+    choices = ['odd', 'even', 'line', 'value']
+  elseif prefix =~# '\mSimpleMultiSliceRows!\=\s\+$'
+      || prefix =~# '\mSimpleMultiSlice!\=\s\+\%(line\|value\)\s\+$'
+    choices = ['odd', 'even']
+  else
+    var spec = matchstr(prefix, '\mSimpleMultiSliceRows!\=\s\+\zs\S\+\ze\s\+$')
+    if !empty(spec) && !empty(simpleslice#Parse(spec))
+      choices = ColumnChoices(lead)
+    endif
   endif
   return filter(choices, (_, name) => stridx(name, lead) == 0)
 enddef
 
-# Inclusive, one-based endpoints. Resolve negative indices only after the
-# group's size is known. A single index supplies both endpoints.
-def SliceBounds(spec: string): list<number>
-  if spec ==# 'odd' || spec ==# 'even'
-    return [spec ==# 'odd' ? 1 : 2, -1, 2]
-  endif
-  var fields = split(spec, ':', true)
-  if len(fields) == 1
-    add(fields, spec)
-  elseif len(fields) > 3 || (len(fields) == 3 && fields[2] ==# '')
-    return []
-  endif
-  var bounds = [1, -1, 1]
-  for [i, field] in items(fields)
-    if field ==# ''
-      continue
+# Each position in the mask represents one selection or a complete row.
+# Walk the ordered fields so interleaved groups stay in source order.
+def RefineMask(state: dict<any>, ordered: list<dict<any>>, mask: list<bool>, cols: number = 1): bool
+  var kept: list<dict<any>> = []
+  for i in range(len(ordered))
+    if mask[i / cols]
+      add(kept, ordered[i])
     endif
-    var parsed = Decimal(field)
-    if empty(parsed) || parsed[0] == 0
-      return []
-    endif
-    bounds[i] = parsed[0]
   endfor
-  var [first, last, step] = bounds
-  if step < 1 || ((first < 0) == (last < 0) && first > last)
-    return []
-  endif
-  return bounds
+  return Refine(state, kept, state.items[state.primary])
 enddef
 
 export def Slice(args: string, invert: bool = false): bool
@@ -1108,36 +1113,21 @@ export def Slice(args: string, invert: bool = false): bool
     return false
   endif
   var fields = split(args, '\m[ \t]\+')
-  var per_line = len(fields) == 2 && fields[0] ==# 'line'
-  var bounds = per_line || len(fields) == 1 ? SliceBounds(fields[-1]) : []
+  var mode = len(fields) == 2 ? fields[0] : ''
+  var bounds = len(fields) == 1 || mode ==# 'line' || mode ==# 'value'
+    ? simpleslice#Parse(fields[-1]) : []
   if empty(bounds)
-    echo '[SimpleMulti] Expected [line] odd, even, index or start:end[:step]'
+    echo '[SimpleMulti] Expected [line or value] odd, even, index or start:end[:step]'
     return false
   endif
-  var [first, last, step] = bounds
+  if indexof(state.items, (_, item) => item.length == 0) >= 0
+    echo '[SimpleMulti] Slicing requires text selections'
+    return false
+  endif
   var ordered = FileOrder(state.items)
-  var kept: list<dict<any>> = []
-  var start = 0
-  while start < len(ordered)
-    var stop = GroupEnd(ordered, start, per_line)
-    var size = stop - start
-    var low = first > 0 ? first : max([1, size + first + 1])
-    var high = last > 0 ? last : size + last + 1
-    # Walk only live items, even for a very large endpoint or step.
-    for i in range(start, stop - 1)
-      var item = ordered[i]
-      if item.length == 0
-        echo '[SimpleMulti] Slicing requires text selections'
-        return false
-      endif
-      var pos = i - start + 1
-      if (pos >= low && pos <= high && (pos - low) % step == 0) != invert
-        add(kept, item)
-      endif
-    endfor
-    start = stop
-  endwhile
-  return Refine(state, kept, state.items[state.primary])
+  var keys: list<string> = mode ==# 'value' ? SelectedText(ordered)
+    : mode ==# 'line' ? mapnew(ordered, (_, item) => string(item.lnum)) : repeat(['all'], len(ordered))
+  return RefineMask(state, ordered, simpleslice#Select(keys, bounds, invert))
 enddef
 
 # Keep one span per selected row. A vertical cursor also identifies a row.
@@ -1192,18 +1182,8 @@ def RefineByFrequency(state: dict<any>, ordered: list<dict<any>>, keys: list<str
   for key in keys
     counts[key] = get(counts, key, 0) + 1
   endfor
-  var kept: list<dict<any>> = []
-  for i in range(len(keys))
-    if (counts[keys[i]] > 1) != invert
-      if cols == 1
-        add(kept, ordered[i])
-      else
-        var start = i * cols
-        extend(kept, ordered[start : start + cols - 1])
-      endif
-    endif
-  endfor
-  return Refine(state, kept, state.items[state.primary])
+  var mask = mapnew(keys, (_, key) => (counts[key] > 1) != invert)
+  return RefineMask(state, ordered, mask, cols)
 enddef
 
 export def Repeated(invert: bool = false): bool
@@ -1709,26 +1689,13 @@ def Apply(ordered: list<dict<any>>, kind: string, values: list<string>,
   return true
 enddef
 
-# Return [value] or [] so the entire signed range remains available.
-def Decimal(field: string): list<number>
-  if field !~# '\m^[+-]\=\d\+$'
-    return []
-  endif
-  # str2nr() clamps out-of-range values, including the magnitude of
-  # v:numbermin. Round-trip normalized decimal text before using it.
-  var digits = trim(field, '+-0', 1)
-  var decimal = empty(digits) ? '0' : (field[0] ==# '-' ? '-' : '') .. digits
-  var value = decimal ==# string(v:numbermin) ? v:numbermin : str2nr(decimal, 10)
-  return string(value) ==# decimal ? [value] : []
-enddef
-
 def NumberFields(fields: list<string>): list<number>
   if len(fields) > 3
     return []
   endif
   var values = [1, 1, 0]
   for [i, field] in items(fields)
-    var parsed = Decimal(field)
+    var parsed = simpleslice#Decimal(field)
     if empty(parsed)
       return []
     endif
@@ -1797,7 +1764,7 @@ export def Adjust(delta: string = ''): bool
   if empty(state)
     return false
   endif
-  var amount = Decimal(empty(delta) ? '1' : delta)
+  var amount = simpleslice#Decimal(empty(delta) ? '1' : delta)
   if empty(amount)
     echo '[SimpleMulti] Expected a signed decimal increment'
     return false
@@ -1815,7 +1782,7 @@ export def Adjust(delta: string = ''): bool
   # Build all replacements before editing. Invalid or overflowing input
   # anywhere leaves the original selection, registers and undo tree alone.
   for [i, text] in items(values)
-    var parsed = Decimal(text)
+    var parsed = simpleslice#Decimal(text)
     if empty(parsed) || AdditionOverflows(parsed[0], step)
       echo $'[SimpleMulti] Selection {i + 1} needs a decimal integer and a result in range'
       return false
@@ -2371,15 +2338,7 @@ export def CompleteOrder(lead: string, cmdline: string, pos: number): list<strin
     if prefix =~# '\mSimpleMultiSortRows!\=\s\+$'
       choices = ['natural']
     endif
-    if lead =~# '\m^[+-]\=\d*$'
-      var shape = GridShape(EditableState())
-      if !empty(shape)
-        var sign = matchstr(lead, '\m^[+-]')
-        for i in range(1, shape[1])
-          add(choices, sign .. i)
-        endfor
-      endif
-    endif
+    extend(choices, ColumnChoices(lead))
   elseif prefix =~# '\mSimpleMultiSortRows!\=\s\+[+-]\=0*[1-9]\d*\s\+$'
     choices = ['natural']
   elseif prefix =~# '\mSimpleMultiSort!\=\s\+$'
@@ -2459,6 +2418,10 @@ export def CanUniqueRows(): bool
   return !empty(GridShape(EditableState()))
 enddef
 
+export def CanSliceRows(): bool
+  return !empty(GridShape(EditableState()))
+enddef
+
 export def CanRepeatedRows(): bool
   return !empty(GridShape(EditableState()))
 enddef
@@ -2518,7 +2481,7 @@ export def SortRows(args: string = '', descending: bool = false): bool
   if natural
     remove(args_list, -1)
   endif
-  var parsed = empty(args_list) ? [1] : Decimal(args_list[0])
+  var parsed = empty(args_list) ? [1] : simpleslice#Decimal(args_list[0])
   if len(args_list) > 1 || empty(parsed)
     echo '[SimpleMulti] Expected [column] [natural]'
     return false
@@ -2544,7 +2507,7 @@ enddef
 
 def KeyedGrid(args: string): dict<any>
   var column = trim(args, " \t")
-  var parsed = column ==# '' ? [1] : Decimal(column)
+  var parsed = column ==# '' ? [1] : simpleslice#Decimal(column)
   if empty(parsed)
     echo '[SimpleMulti] Expected a selected column or no argument'
     return {}
@@ -2560,6 +2523,21 @@ def KeyedGrid(args: string): dict<any>
   endfor
   grid.keys = keys
   return grid
+enddef
+
+export def SliceRows(args: string, invert: bool = false): bool
+  var fields = split(args, '\m[ \t]\+')
+  var bounds = len(fields) <= 2 ? simpleslice#Parse(get(fields, 0, '')) : []
+  if empty(bounds)
+    echo '[SimpleMulti] Expected odd, even, index or start:end[:step] followed by an optional column'
+    return false
+  endif
+  var grid = KeyedGrid(get(fields, 1, ''))
+  if empty(grid)
+    return false
+  endif
+  var mask = simpleslice#Select(grid.keys, bounds, invert)
+  return RefineMask(grid.state, grid.ordered, mask, grid.cols)
 enddef
 
 export def RepeatedRows(args: string = '', invert: bool = false): bool
@@ -2828,7 +2806,7 @@ def Reorder(kind: string, args: string, descending: bool = false): bool
   if kind ==# 'sort' && fields ==# ['natural']
     mode = 'natural'
   elseif kind ==# 'rotate' && !empty(fields)
-    var parsed = len(fields) == 1 ? Decimal(fields[0]) : []
+    var parsed = len(fields) == 1 ? simpleslice#Decimal(fields[0]) : []
     if empty(parsed)
       echo '[SimpleMulti] Expected [line] [signed decimal count]'
       return false
