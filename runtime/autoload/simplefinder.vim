@@ -66,6 +66,9 @@ var s_has_session: bool = false     # a search was opened before (for Resume)
 var s_include_globs: list<string> = []
 var s_exclude_globs: list<string> = []
 var s_glob_error: string = ''
+var s_glob_key = false
+var s_panel_globs: list<string> = []  # newest first, signed +include or !exclude
+var s_files_globs: list<any> = []     # snapshot while cycling through other lists
 
 # Snapshot of the SimpleRemote workspace owned by the current panel.  An empty
 # local_root means the workspace is virtual and search I/O must cross the
@@ -237,9 +240,15 @@ def AwaitNegotiation(): bool
   return true
 enddef
 
-def EnsureBackend(): bool
+def EnsureBackend(may_start: bool): bool
   SetupCore()
-  return simplefinder#core#Ensure()
+  if may_start ? simplefinder#core#Ensure() : simplefinder#core#Ready()
+    return !AwaitNegotiation()
+  endif
+  s_loading = false
+  s_error = may_start ? 'Could not start the local backend' : 'local backend stopped before the refreshed search'
+  PanelRender()
+  return false
 enddef
 
 def Send(req: dict<any>): bool
@@ -270,26 +279,9 @@ def OnDaemonEvent(ev: dict<any>)
     return
   endif
 
-  # The handshake reply is bookkeeping, not a search result.  A configured
-  # filter must fail closed with an old daemon instead of silently searching
-  # paths the user explicitly excluded.
-  if ev.type ==# 'pong'
-    if (!empty(s_include_globs) || !empty(s_exclude_globs))
-        && !get(get(ev, 'capabilities', {}), 'path_globs', false)
-      if s_current_id > 0
-        Send({type: 'cancel', id: s_current_id})
-      endif
-      s_current_id = 0
-      s_loading = false
-      s_error = 'backend lacks path-glob support; run :JVideBuild'
-      PanelRender()
-    endif
-    return
-  endif
-
   var id = CoerceNumber(get(ev, 'id', 0), 0)
-  # Only handle events for the current active request
-  if id != s_current_id
+  # The supervisor handles the handshake. Only a live search owns results.
+  if id <= 0 || id != s_current_id
     return
   endif
 
@@ -1362,11 +1354,22 @@ def ReadPathGlobList(option: string): list<string>
   return result
 enddef
 
-def SnapshotPathGlobs(mode: string)
+def PathGlobSource(mode: string): bool
+  return index(['files', 'grep', 'igrep', 'symbols'], mode) >= 0
+enddef
+
+def SnapshotPathGlobs(mode: string, cycling: bool)
+  if !cycling
+    s_files_globs = []
+  elseif mode ==# 'files' && !empty(s_files_globs)
+    [s_include_globs, s_exclude_globs, s_glob_error, s_panel_globs] = s_files_globs
+    return
+  endif
   s_include_globs = []
   s_exclude_globs = []
+  s_panel_globs = []
   s_glob_error = ''
-  if index(['files', 'grep', 'igrep', 'symbols'], mode) < 0
+  if !PathGlobSource(mode)
     return
   endif
   try
@@ -1386,21 +1389,45 @@ def PathGlobsReady(): bool
     PanelRender()
     return false
   endif
-  # Remote searches apply globs in the transport command (rg --glob / the
-  # portable fallback).  The local daemon's path_globs capability is irrelevant
-  # there, and an older daemon left running from a previous local search must
-  # not fail-close a remote listing that never talks to it.
-  if RemoteTransportActive()
-    return true
-  endif
-  if (!empty(s_include_globs) || !empty(s_exclude_globs))
-      && simplefinder#core#Ready() && !simplefinder#core#HasCap('path_globs')
+  # A local panel can resume after switching to a remote transport, which
+  # has no way to intersect these filters with its configured include list.
+  if !empty(s_panel_globs) && RemoteTransportActive()
     s_loading = false
-    s_error = 'backend lacks path-glob support; run :JVideBuild'
+    s_error = 'Local globs active. Enter - to clear.'
     PanelRender()
     return false
   endif
   return true
+enddef
+
+def SendPathSearch(req: dict<any>)
+  # Keep the configured union intact. Only exclusions can be appended
+  # directly. Each positive panel glob must match independently.
+  if !empty(s_panel_globs)
+    var includes: list<string> = []
+    var excludes = copy(s_exclude_globs)
+    for glob in s_panel_globs
+      add(glob[0] ==# '+' ? includes : excludes, strpart(glob, 1))
+    endfor
+    req.exclude_globs = excludes
+    if !empty(includes)
+      req.narrow_globs = includes
+    endif
+  endif
+  # Check after negotiation and before sending. A timeout gives no proof
+  # that the backend will apply these rules, even if a pong arrives later.
+  if (!empty(req.include_globs) || !empty(req.exclude_globs)) && !simplefinder#core#HasCap('path_globs')
+    s_error = 'backend lacks path-glob support; run :JVideBuild'
+  elseif has_key(req, 'narrow_globs') && !simplefinder#core#HasCap('narrow_globs')
+    s_error = 'Path glob needs :JVideBuild'
+  elseif !Send(req)
+    s_error = 'Could not send search to backend'
+  else
+    return
+  endif
+  s_current_id = 0
+  s_loading = false
+  PanelRender()
 enddef
 
 # =============================================================
@@ -1477,6 +1504,24 @@ def CycleSource(delta: number)
   endif
 enddef
 
+def ClearSearchRows()
+  s_items = []
+  s_cursor_idx = 0
+  s_scroll_off = 0
+  s_total = 0
+  s_loading = false
+  s_error = ''
+  s_elapsed_ms = 0
+  s_capped = false
+  s_total_exact = true
+  s_stream_id = 0
+  s_marked = {}
+  s_marked_items = {}
+  s_mark_order = []
+  s_preview_key = ''
+  PreviewReset()
+enddef
+
 def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = false)
   CancelRelated()
   CancelActiveSearch()
@@ -1511,6 +1556,9 @@ def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = fal
   endif
   var cycling = source_index >= 0 && s_source_index >= 0 && source_index != s_source_index
     && win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && initial_query ==# s_query
+  if cycling && s_mode ==# 'files'
+    s_files_globs = [s_include_globs, s_exclude_globs, s_glob_error, s_panel_globs]
+  endif
   s_source_index = source_index
   var insertion = s_query_cursor
   s_mode = mode
@@ -1519,20 +1567,7 @@ def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = fal
     s_query_cursor = insertion
   endif
   s_history_idx = -1
-  s_items = []
-  s_cursor_idx = 0
-  s_scroll_off = 0
-  s_total = 0
-  s_current_id = 0
-  s_loading = false
-  s_error = ''
-  s_elapsed_ms = 0
-  s_capped = false
-  s_total_exact = true
-  s_stream_id = 0
-  s_marked = {}
-  s_marked_items = {}
-  s_mark_order = []
+  ClearSearchRows()
   s_omitted = {}
   s_omit_history = []
   s_has_session = true
@@ -1550,13 +1585,11 @@ def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = fal
     s_no_ignore = ConfigFlag('no_ignore', false)
   endif
   if !keep_options
-    SnapshotPathGlobs(mode)
+    SnapshotPathGlobs(mode, cycling)
   endif
   if s_glob_error !=# ''
     s_error = s_glob_error
   endif
-  s_preview_key = ''
-  PreviewReset()
   s_local_search_root = ''
   if !cycling
     s_source_views = {}
@@ -1570,6 +1603,7 @@ def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = fal
     SetupSyntax()
   endif
   SetupExpandKey()
+  SetupGlobKey()
   PanelRender()
   # After the render, not before it: a message echoed first is painted over by
   # the panel and the user never sees the one thing that explains why their
@@ -1897,8 +1931,17 @@ def PanelRender()
   add(lines, TruncDisplay(' > ' .. strcharpart(s_query, 0, s_query_cursor)
     .. "\u2581" .. strcharpart(s_query, s_query_cursor) .. flags, width))
 
-  # Separator
-  add(lines, repeat('─', width))
+  # Keep the session filters visible even when a long query fills its row.
+  var label = ''
+  if !empty(s_panel_globs) || (s_glob_key && !RemoteTransportActive())
+    label = s_glob_key ? ' F6 glob ' : ' glob '
+    if !empty(s_panel_globs)
+      label ..= printf('(%d) ', len(s_panel_globs)) .. join(s_panel_globs[: 2], '  ')
+        .. (len(s_panel_globs) > 3 ? ' … ' : ' ')
+    endif
+    label = TruncDisplay(label, width)
+  endif
+  add(lines, label .. repeat('─', max([0, width - strdisplaywidth(label)])))
 
   # Result items
   var height = s_eff_height
@@ -3241,6 +3284,25 @@ def SetupExpandKey()
   endif
 enddef
 
+def SetupGlobKey()
+  var mapping = maparg('<F6>', 'n', false, true)
+  if get(mapping, 'buffer', 0) && mapping.rhs ==# '<Cmd>call simplefinder#PathGlob()<CR>'
+    nunmap <buffer> <F6>
+  endif
+  s_glob_key = PathGlobSource(s_mode) && (!RemoteTransportActive() || !empty(s_panel_globs))
+    && empty(mapcheck('<F6>', 'n'))
+  if s_glob_key
+    nnoremap <silent><buffer> <F6> <Cmd>call simplefinder#PathGlob()<CR>
+  endif
+enddef
+
+export def PathGlob()
+  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && PathGlobSource(s_mode)
+      && (!RemoteTransportActive() || !empty(s_panel_globs))
+    PanelHandleKey(0, "\<F6>")
+  endif
+enddef
+
 export def ExpandFile()
   if s_expand_key && win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && CanExpand()
     PanelHandleKey(0, "\<F4>")
@@ -3585,6 +3647,10 @@ def PanelHandleKey(winid: number, key: string): bool
   endif
 
   # Search option toggles
+  if k ==# "\<F6>"
+    EditPathGlob()
+    return true
+  endif
   if k ==# "\<C-]>" && (s_mode ==# 'grep' || s_mode ==# 'igrep')
     s_word_regexp = !s_word_regexp
     DispatchSearch()
@@ -4016,6 +4082,57 @@ def EditQueryLine()
   SetQuery(edited)
   s_history_idx = -1
   QueryChanged(before)
+enddef
+
+def EditPathGlob()
+  var before = s_panel_globs
+  var root = s_project_root
+  var text: string
+  try
+    text = input('Path glob (+include, !exclude, - clear): ')
+  catch /^Vim:Interrupt$/
+    return
+  endtry
+  redraw
+  # Timers and workspace switches may have replaced the panel during input().
+  if text ==# '' || before isnot s_panel_globs || root !=# s_project_root
+      || win_getid() != s_panel_winid || bufnr() != s_panel_bufnr
+    return
+  endif
+  if text ==# '-'
+    if empty(s_panel_globs)
+      return
+    endif
+    s_panel_globs = []
+  else
+    var glob = text =~# '^[+!]' ? text : '+' .. text
+    var pattern = strpart(glob, 1)
+    if RemoteTransportActive()
+      s_notice = 'Local filters only. Enter - to clear.'
+    elseif pattern =~# '^\s*$\|^!\|[[:cntrl:]]' || strlen(pattern) > 4096
+      s_notice = 'Invalid path glob'
+    elseif index(s_panel_globs, glob) >= 0
+      return
+    elseif len(s_panel_globs) + len(s_include_globs) + len(s_exclude_globs) >= 256
+      s_notice = 'Maximum 256 path globs'
+    endif
+    if s_notice !=# ''
+      PanelRender()
+      return
+    endif
+    insert(s_panel_globs, glob)
+  endif
+
+  # Marks are independent of the current result page and would otherwise
+  # still export paths that the new filter explicitly removed.
+  CancelActiveSearch()
+  s_deferred = false
+  ClearSearchRows()
+  s_source_views = {}
+  if RemoteTransportActive()
+    SetupGlobKey()
+  endif
+  DispatchSearch()
 enddef
 
 # ─────────────────── Debounced search ───────────────────
@@ -4828,15 +4945,7 @@ def SendFilesRequest(query: string, may_start: bool = true)
     SendRemoteFilesRequest(query)
     return
   endif
-  if may_start ? !EnsureBackend() : !simplefinder#core#Ready()
-    if !may_start
-      s_loading = false
-      s_error = 'local backend stopped before the refreshed search'
-      PanelRender()
-    endif
-    return
-  endif
-  if AwaitNegotiation()
+  if !EnsureBackend(may_start)
     return
   endif
   # Cancel previous
@@ -4849,7 +4958,7 @@ def SendFilesRequest(query: string, may_start: bool = true)
   s_loading = true
   s_error = ''
   PanelRender()
-  Send({
+  SendPathSearch({
     type: 'files',
     id: id,
     root: s_project_root,
@@ -4889,15 +4998,7 @@ def SendGrepRequest(pattern: string, may_start: bool = true)
     SendRemoteGrepRequest(pattern)
     return
   endif
-  if may_start ? !EnsureBackend() : !simplefinder#core#Ready()
-    if !may_start
-      s_loading = false
-      s_error = 'local backend stopped before the refreshed search'
-      PanelRender()
-    endif
-    return
-  endif
-  if AwaitNegotiation()
+  if !EnsureBackend(may_start)
     return
   endif
   if s_word_regexp && !simplefinder#core#HasCap('word_regexp')
@@ -4922,7 +5023,7 @@ def SendGrepRequest(pattern: string, may_start: bool = true)
   # smart: case-insensitive unless the pattern contains an uppercase letter
   var eff_ignore_case = s_case_mode ==# 'ignore'
     || (s_case_mode ==# 'smart' && match(pattern, '\u') < 0)
-  Send({
+  SendPathSearch({
     type: 'grep',
     id: id,
     root: s_project_root,
@@ -6011,15 +6112,7 @@ def SendSymbolRequest(query: string, may_start: bool = true)
     SendRemoteGrepRequest(pattern, true, query)
     return
   endif
-  if may_start ? !EnsureBackend() : !simplefinder#core#Ready()
-    if !may_start
-      s_loading = false
-      s_error = 'local backend stopped before the refreshed search'
-      PanelRender()
-    endif
-    return
-  endif
-  if AwaitNegotiation()
+  if !EnsureBackend(may_start)
     return
   endif
   if s_current_id > 0
@@ -6035,7 +6128,7 @@ def SendSymbolRequest(query: string, may_start: bool = true)
   # still applies to what the user typed.
   var eff_ignore_case = s_case_mode ==# 'ignore'
     || (s_case_mode ==# 'smart' && match(query, '\u') < 0 && query !=# '')
-  Send({
+  SendPathSearch({
     type: 'grep',
     id: id,
     root: s_project_root,
@@ -7488,12 +7581,13 @@ enddef
 def CancelActiveSearch()
   s_pending_key = ''
   CancelTreeRefresh()
+  var retired = s_current_id
+  s_current_id = 0
   if s_remote_job_id > 0
     CancelRemoteJob()
-  elseif s_current_id > 0 && simplefinder#core#IsRunning()
-    Send({type: 'cancel', id: s_current_id})
+  elseif retired > 0 && simplefinder#core#IsRunning()
+    Send({type: 'cancel', id: retired})
   endif
-  s_current_id = 0
 enddef
 
 # The Tree event describes a filesystem entry, not the target of a leaf

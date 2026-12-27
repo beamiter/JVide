@@ -135,6 +135,8 @@ function! Watch(timer) abort
     let s.finder_title = id ? popup_getoptions(id).title : ''
     let s.finder_rows = id ? getbufline(winbufnr(id), 1, '$') : []
     let s.finder_query = empty(s.results) ? '' : getline(2)
+    let s.finder_status = empty(s.results) ? '' : getline(1)
+    let s.finder_globs = empty(s.results) ? '' : getline(3)
     let s.finder_marks = id ? getmatches(id) : []
     if exists('g:watch_finder_messages')
       let s.finder_messages = execute('messages')

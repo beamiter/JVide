@@ -280,6 +280,12 @@ Space xU restores the previous selections. See |:SimpleMultiExtract|
 and |:SimpleMultiSlice|. To switch whole words on or off during live
 grep in Vim, press CTRL-] in |:SimpleFinderIGrep|.
 
+Press F6 in local Files, Grep, IGrep or Symbols to narrow the search by
+path. Enter src/** first, then press F6 again and enter *.py. To remove
+temporary filters, enter - at the F6 prompt. In Grep and IGrep, CTRL-B
+selects the focused file's matches. Use Space xt and enter {text}_{n}
+to preview numbered names. See |:SimpleMultiTemplate|.
+
                                                       *jvide-git-changes*
 Review tracked changes from anywhere in a Git worktree. For example: >
     jvide --git-changes

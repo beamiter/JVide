@@ -48,6 +48,8 @@ enum Request {
         include_globs: Vec<String>,
         #[serde(default)]
         exclude_globs: Vec<String>,
+        #[serde(default)]
+        narrow_globs: Vec<String>,
         /// Worker threads for the walk and the scoring; 0 means "one per
         /// core".  An older daemon ignores the field, and an older plugin
         /// omits it, so both directions land on the default.
@@ -75,6 +77,8 @@ enum Request {
         include_globs: Vec<String>,
         #[serde(default)]
         exclude_globs: Vec<String>,
+        #[serde(default)]
+        narrow_globs: Vec<String>,
         /// Opt in to partial `done: false` batches.  The plugin sets it only
         /// after the handshake advertises `stream`, so an older plugin paired
         /// with this daemon keeps getting exactly one reply per request.
@@ -178,6 +182,7 @@ fn capabilities() -> BTreeMap<&'static str, bool> {
         ("cancel", true),
         ("match_indices", true),
         ("path_globs", true),
+        ("narrow_globs", true),
         ("stream", true),
         ("grep_cache", true),
         ("extended_lines", true),
@@ -359,17 +364,23 @@ fn prune_cache(cache: &mut HashMap<String, CacheEntry>) {
 }
 
 /// Everything that decides which files a walk yields, and how many threads
-/// yield them. Only the first four affect the list and belong in the cache key.
+/// yield them. Only the thread count is independent of the cached file list.
 struct WalkOptions<'a> {
     hidden: bool,
     no_ignore: bool,
     include_globs: &'a [String],
     exclude_globs: &'a [String],
+    narrow_globs: &'a [String],
     threads: usize,
 }
 
 impl WalkOptions<'_> {
     fn builder(&self, root: &Path) -> Result<WalkBuilder, String> {
+        if self.include_globs.len() + self.exclude_globs.len() + self.narrow_globs.len()
+            > MAX_PATH_GLOBS
+        {
+            return Err(format!("too many path globs (maximum {MAX_PATH_GLOBS})"));
+        }
         let mut builder = WalkBuilder::new(root);
         builder
             .hidden(!self.hidden)
@@ -379,6 +390,26 @@ impl WalkOptions<'_> {
                 self.include_globs,
                 self.exclude_globs,
             )?);
+        if !self.narrow_globs.is_empty() {
+            // Positive overrides can admit ignored files and combine by OR.
+            // A panel refinement must only remove files. Apply each pattern
+            // independently after the normal walker rules, before reading
+            // files for grep. Keep parent directories available to descend.
+            let mut filters = Vec::with_capacity(self.narrow_globs.len());
+            for glob in self.narrow_globs {
+                let filter = build_path_overrides(root, std::slice::from_ref(glob), &[])?;
+                if filter.num_whitelists() == 0 {
+                    return Err(format!("invalid include glob {glob:?}: expected a pattern"));
+                }
+                filters.push(filter);
+            }
+            builder.filter_entry(move |entry| {
+                entry.file_type().is_some_and(|kind| kind.is_dir())
+                    || filters
+                        .iter()
+                        .all(|filter| filter.matched(entry.path(), false).is_whitelist())
+            });
+        }
         if self.no_ignore {
             builder
                 .ignore(false)
@@ -405,6 +436,7 @@ fn walk_cache_key(
         options.no_ignore,
         options.include_globs,
         options.exclude_globs,
+        options.narrow_globs,
     ))
     .map_err(|error| format!("could not build file-cache key: {error}"))
 }
@@ -596,10 +628,6 @@ fn build_path_overrides(
     include_globs: &[String],
     exclude_globs: &[String],
 ) -> Result<ignore::overrides::Override, String> {
-    if include_globs.len() + exclude_globs.len() > MAX_PATH_GLOBS {
-        return Err(format!("too many path globs (maximum {MAX_PATH_GLOBS})"));
-    }
-
     let mut builder = OverrideBuilder::new(root);
     for (kind, patterns) in [("include", include_globs), ("exclude", exclude_globs)] {
         for pattern in patterns {
@@ -1008,6 +1036,7 @@ struct GrepOptions {
     no_ignore: bool,
     include_globs: Vec<String>,
     exclude_globs: Vec<String>,
+    narrow_globs: Vec<String>,
     /// Whether the caller wants this walk's file list back, to share with the
     /// file finder's cache.  False is the opt-out (`g:simplefinder_grep_cache
     /// = 0`, and every plugin too old to send the field), and it has to make
@@ -1494,6 +1523,7 @@ fn handle_grep_at(
             no_ignore: options.no_ignore,
             include_globs: &options.include_globs,
             exclude_globs: &options.exclude_globs,
+            narrow_globs: &options.narrow_globs,
             threads: options.threads,
         }
         .builder(root_path)?;
@@ -1841,6 +1871,7 @@ where
                 no_ignore,
                 include_globs,
                 exclude_globs,
+                narrow_globs,
                 threads,
             } => {
                 let tx = out_tx.clone();
@@ -1867,6 +1898,7 @@ where
                             no_ignore,
                             include_globs: &include_globs,
                             exclude_globs: &exclude_globs,
+                            narrow_globs: &narrow_globs,
                             threads,
                         },
                         &token,
@@ -1962,6 +1994,7 @@ where
                 no_ignore,
                 include_globs,
                 exclude_globs,
+                narrow_globs,
                 stream,
                 file_cache: use_file_cache,
                 extended_lines,
@@ -2024,6 +2057,7 @@ where
                         no_ignore,
                         include_globs: &include_globs,
                         exclude_globs: &exclude_globs,
+                        narrow_globs: &narrow_globs,
                         threads,
                     };
                     // Keep the key across the scan so publishing needs no
@@ -2051,6 +2085,7 @@ where
                                 no_ignore,
                                 include_globs,
                                 exclude_globs,
+                                narrow_globs,
                                 file_cache: use_file_cache,
                                 extended_lines,
                                 threads,
@@ -2212,6 +2247,7 @@ mod tests {
         assert_eq!(event["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(event["capabilities"]["extended_lines"], true);
         assert_eq!(event["capabilities"]["word_regexp"], true);
+        assert_eq!(event["capabilities"]["narrow_globs"], true);
     }
 
     #[tokio::test]
@@ -2780,6 +2816,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
+                narrow_globs: Vec::new(),
                 file_cache: true,
                 extended_lines: false,
                 threads: 0,
@@ -2801,6 +2838,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
+                narrow_globs: Vec::new(),
                 file_cache: true,
                 extended_lines: false,
                 threads: 0,
@@ -2876,6 +2914,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
+                narrow_globs: Vec::new(),
                 file_cache: true,
                 extended_lines: false,
                 threads: 0,
@@ -3095,6 +3134,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
+                narrow_globs: Vec::new(),
                 file_cache: true,
                 extended_lines: false,
                 threads: 0,
@@ -3136,6 +3176,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
+                narrow_globs: Vec::new(),
                 file_cache: true,
                 extended_lines: false,
                 threads: 0,
@@ -3207,6 +3248,7 @@ mod tests {
                     no_ignore: false,
                     include_globs: Vec::new(),
                     exclude_globs: Vec::new(),
+                    narrow_globs: Vec::new(),
                     file_cache: true,
                     extended_lines: false,
                     threads: 0,
@@ -3392,6 +3434,7 @@ mod tests {
             no_ignore: false,
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
+            narrow_globs: Vec::new(),
             file_cache: true,
             extended_lines: false,
             threads: 0,
@@ -3418,6 +3461,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: &[],
                 exclude_globs: &[],
+                narrow_globs: &[],
                 threads,
             };
             let builder = options.builder(&root).unwrap();
@@ -3450,6 +3494,7 @@ mod tests {
             no_ignore: false,
             include_globs: &[],
             exclude_globs: &[],
+            narrow_globs: &[],
             threads: 2,
         };
         let files = get_or_walk_files(&cache, &tracked, &options, &token)
@@ -3518,6 +3563,7 @@ mod tests {
             no_ignore: false,
             include_globs: &[],
             exclude_globs: &[],
+            narrow_globs: &[],
             threads: 0,
         };
         let walked = get_or_walk_files(&cache, &tracked, &options, &CancellationToken::new())
@@ -3693,6 +3739,7 @@ mod tests {
             no_ignore: false,
             include_globs: &include,
             exclude_globs: &exclude,
+            narrow_globs: &[],
             threads: 0,
         };
         let files = get_or_walk_files(&cache, &tracked, &options, &token)
@@ -3728,6 +3775,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: &["*.md".to_owned()],
                 exclude_globs: &[],
+                narrow_globs: &[],
                 threads: 0,
             },
             &token,
@@ -3750,6 +3798,7 @@ mod tests {
                 no_ignore: false,
                 include_globs: include,
                 exclude_globs: exclude,
+                narrow_globs: Vec::new(),
                 file_cache: true,
                 extended_lines: false,
                 threads: 0,
@@ -3764,6 +3813,95 @@ mod tests {
         assert_eq!(grepped.items.len(), 1);
         assert_eq!(grepped.items[0].path, "src/keep.rs");
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn panel_globs_intersect_normal_walk_rules_before_grep() {
+        let root = temp_project();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join(".ignore"), "ignored.rs\n").unwrap();
+        for path in [
+            "src/keep.rs",
+            "src/skip.rs",
+            "src/ignored.rs",
+            "src/.hidden.rs",
+            "src/readme.md",
+            "other.rs",
+        ] {
+            fs::write(root.join(path), "needle\n").unwrap();
+        }
+        let options = WalkOptions {
+            hidden: false,
+            no_ignore: false,
+            include_globs: &[],
+            exclude_globs: &["skip.rs".into()],
+            narrow_globs: &["src/**".into(), "*.rs".into()],
+            threads: 2,
+        };
+        let token = CancellationToken::new();
+        let run = |opts: &WalkOptions| {
+            let builder = opts.builder(&root).unwrap();
+            walk_files(&builder, &root, &token, None, None, true).unwrap()
+        };
+        assert_eq!(run(&options), ["src/keep.rs"]);
+        let base = WalkOptions {
+            narrow_globs: &[],
+            ..options
+        };
+        assert_ne!(
+            walk_cache_key(&root, &base).unwrap(),
+            walk_cache_key(&root, &options).unwrap()
+        );
+        assert_eq!(run(&base), ["other.rs", "src/keep.rs", "src/readme.md"]);
+        assert!(
+            run(&WalkOptions {
+                include_globs: &["*.md".into()],
+                ..options
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            run(&WalkOptions {
+                no_ignore: true,
+                hidden: true,
+                ..options
+            }),
+            ["src/.hidden.rs", "src/ignored.rs", "src/keep.rs"]
+        );
+        for file_cache in [true, false] {
+            let grep = handle_grep_sync(
+                root.to_str().unwrap(),
+                "needle",
+                GrepOptions {
+                    file_cache,
+                    narrow_globs: options.narrow_globs.to_vec(),
+                    exclude_globs: options.exclude_globs.to_vec(),
+                    ..grep_options(5)
+                },
+                None,
+                None,
+                &token,
+            )
+            .unwrap();
+            assert_eq!(grep.total, 1);
+            assert_eq!(grep.items[0].path, "src/keep.rs");
+        }
+        for patterns in [
+            vec!["[unclosed".into()],
+            vec!["!*.rs".into()],
+            vec!["# comment".into()],
+            vec!["*.rs".into(); MAX_PATH_GLOBS],
+        ] {
+            assert!(
+                WalkOptions {
+                    narrow_globs: &patterns,
+                    ..options
+                }
+                .builder(&root)
+                .is_err()
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3791,6 +3929,7 @@ mod tests {
             no_ignore: false,
             include_globs: &[],
             exclude_globs: &[],
+            narrow_globs: &[],
             threads: 1,
         };
         let before_files = begin_file_search(&cache, path.to_str().unwrap())

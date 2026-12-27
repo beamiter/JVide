@@ -69,6 +69,7 @@ Requires Vim 9.1+ with |+job|, |+channel|, |+timers|, |+textprop| and
 :SimpleFinderFiles [query]   Fuzzy-find project files.
                              Honours |g:simplefinder_include_globs| and
                              |g:simplefinder_exclude_globs|.
+                             Press <F6> to narrow the current search.
 
 Append :line or :line:column to a file query, e.g. main.rs:42:7. Both are
 one-based, with columns in bytes. Use :42 on its own in the Files panel to
@@ -584,6 +585,7 @@ Query editing~
   <Home> <End>    move to the start / end of the query
   <C-y>{reg}      paste a register into the query at the cursor
   <C-f>           edit the query on Vim's command line
+  <F6>            add or clear a path filter in a local project search
   <S-Left>        previous local source
   <S-Right>       next local source
   <C-Up>          recall an older query for this source
@@ -594,7 +596,7 @@ From a local editing window, <S-Right> cycles through |:SimpleFinderFiles|,
 <S-Left> reverses direction. The same panel keeps the query, insertion point,
 preview setting and project root. Each source remembers its highlighted
 result and screen row until you edit the query or close the panel. Marks
-and exclusions clear on each switch. Two splits of one buffer keep separate
+and hidden rows clear on each switch. Two splits of one buffer keep separate
 window identities. A SimpleTree refresh also follows the highlighted file.
 If a result disappears, the panel prompts you to choose again and guards
 against a quick <CR> opening another result. <Esc> returns to the original
@@ -623,6 +625,31 @@ does. <C-Down> past the newest entry restores the query recall started from.
 g:simplefinder_history_max (default 50) caps each list. The history lives in
 the running Vim only -- it is not written to disk and does not survive a
 restart.
+
+Path filters (Files, Grep, IGrep and Symbols)~
+Press <F6> and enter one glob relative to the project root. Spaces and
+Unicode are accepted directly. Press <CR> to apply the filter. An empty
+line or <Esc> leaves the current search unchanged.
+
+  src/**          keep matches under src/
+  *.rs            also require the .rs extension
+  !**/tests/**    exclude paths under tests/
+  -               clear all temporary filters
+
+Each include narrows the previous results. A leading + is optional. The
+configured globs, hidden-file setting and ignore rules still apply. The
+daemon checks paths before opening files for grep. The separator shows
+the number of temporary filters and the newest ones first.
+
+Changing filters keeps your query and insertion point and clears Tab marks
+so an export cannot include newly excluded files. Switching away from Files
+and back restores its filters. |:SimpleFinderResume| also keeps them. A new
+search uses your configured defaults. A malformed glob can cause a panel
+error. Enter - with <F6> to return to the original scope.
+
+This feature requires a local daemon search. A remote transport cannot
+apply these temporary filters. If <F6> is already mapped, the mapping is
+preserved. A custom mapping can call simplefinder#PathGlob().
 
 Search options (grep modes)~
   <C-]>           toggle whole words              flag: [word]
@@ -908,7 +935,8 @@ g:simplefinder_exclude_globs
 	  let g:simplefinder_exclude_globs = ['*.generated.rs', 'fixtures/**']
 <
 	Filtering happens inside the Rust walker, before grep opens a file. At
-	most 256 patterns are accepted and each may be at most 4096 UTF-8 bytes.
+	most 256 patterns are accepted, including temporary <F6> filters. Each
+	may be at most 4096 UTF-8 bytes.
 	A panel snapshots the lists when it opens; |:SimpleFinderResume| preserves
 	that snapshot. Invalid syntax is shown as a panel error. Protocol-v3 path
 	globs fail closed with an older daemon and ask you to rerun :JVideBuild.

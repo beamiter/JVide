@@ -2890,6 +2890,16 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 如需默认启用，在 =~/.vimrc.before= 加 ~let g:simplefinder_word_regexp = 1~。
 远程整词搜索需要远端安装 =rg=。本地更新旧后端后请执行 =:JVideBuild= 并重启 Vim。
 
+在本地文件、Grep、IGrep 和符号搜索面板按 =F6=，可以临时缩小搜索路径。例如先按
+=Space fg= 搜索 =TODO=，再分别按 =F6= 输入 =src/**=、=*.py= 和 =!**/tests/**=。
+每次输入后按回车，最后只剩 =src= 内测试目录之外的 Python 文件。按 =Ctrl-B=
+多选焦点文件中的匹配，再按 =Space xt= 输入 ={text}_{n}= 可以给它们编号。
+
+新规则与已有规则取交集，前缀 =!= 表示排除。按 =F6= 输入 =-= 清空临时规则，
+空输入或 =Esc= 取消。应用新规则会保留查询和输入位置，清除旧的 Tab 标记。
+=:SimpleFinderResume= 可以恢复临时筛选，新搜索仍使用全局配置。已映射的 =F6=
+会保留，也可以自行绑定 =simplefinder#PathGlob()=。
+
 在 =:SimpleFinderFiles= 中退格或重新输入刚才的查询时，后端可以直接恢复排名、
 高亮和命中数，中文和特殊匹配符也适用。至少有 2,000 个文件时，后端在同一份
 文件列表上最多记住 8 个查询，每个查询限 256 字节。文件列表更新后会重新搜索。

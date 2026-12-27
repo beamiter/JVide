@@ -1015,6 +1015,57 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    def test_finder_globs_limit_live_grep_and_handoff_to_multiedit(self):
+        setup = self.setup + self.multi + """
+let g:watch_finder = 1
+let g:simplecc_prompt_install = 0
+let g:simplecc_auto_install = 0
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.rs', '*.py']
+call mkdir('src', 'p')
+call writefile(['TODO'], 'src/keep.rs')
+call writefile(['中文 TODO TODO'], 'src/keep.py')
+call writefile(['TODO'], 'src/hidden.txt')
+call writefile(['TODO'], 'outside.py')
+"""
+        f6 = "\x1b[17~"
+
+        def results(count):
+            # Streaming batches may briefly have the final count while
+            # Ctrl-B still waits for the daemon's completion message.
+            label = f"{count} result"
+            return self.pty.wait(lambda s: label in s["finder_status"] and "searching" not in s["finder_status"])
+
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleFinderIGrep TODO\r")
+            initial = results(3)
+            self.assertIn("F6", initial["finder_globs"])
+            self.pty.send(f6 + "src/**\r")
+            narrowed = results(2)
+            self.assertIn("+src/**", narrowed["finder_globs"])
+            self.pty.send(f6 + "ignored")
+            self.pty.wait(lambda s: s["mode"].startswith("c"))
+            self.pty.send("\x1b")
+            restored = self.pty.wait(lambda s: s["mode"] == "n" and s["results"])
+            for key in ("finder_query", "finder_globs", "results"):
+                self.assertEqual(restored[key], narrowed[key])
+            self.pty.send(f6 + "-\r")
+            results(3)
+            self.pty.send(f6 + "*.py\r")
+            results(2)
+            self.pty.send(f6 + "!outside.py\r")
+            focused = results(1)
+            self.assertIn("keep.py", focused["results"][0])
+            self.assertIn("TODO", focused["finder_query"])
+            self.pty.send("\x02")
+            selected = self.pty.wait(lambda s: s["multi"] == ["TODO", "TODO"])
+            self.assertEqual(selected["name"], "keep.py")
+            self.pty.send(" xt{text}_{n}\r")
+            self.pty.wait(lambda s: s["text"] == "中文 TODO_1 TODO_2")
+            self.pty.send("u")
+            self.pty.wait(lambda s: s["text"] == "中文 TODO TODO" and not s["modified"])
+
     @classmethod
     def code_changes(cls, home):
         command = cls.changes(home)
