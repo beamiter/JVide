@@ -27,6 +27,8 @@ command! SimpleEditUnicode echo 'symbol'
 command! SimpleEditAlign g:aligned = true
 command! SimpleMultiNumber echo 'number'
 command! SimpleMultiTemplate g:template_prompted = true
+command! SimpleMultiReselect g:reselected = true
+assert_false(Has('multi_reselect'))
 command! -bang -nargs=* SimpleMultiSort g:reorder = ['sort' .. '<bang>', <q-args>]
 command! -nargs=* SimpleMultiReverse g:reorder = ['reverse', <q-args>]
 command! -nargs=* SimpleMultiRotate g:reorder = ['rotate', <q-args>]
@@ -123,6 +125,8 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   'export def Summary(): dict<any>', "  return get(b:, 'selections', {})", 'enddef',
   'export def CanReorder(per_line: bool = false): bool',
   "  return get(b:, 'orderable', 0) >= (per_line ? 2 : 1)", 'enddef',
+  'export def CanReselect(): bool',
+  "  return get(b:, 'reselectable', false)", 'enddef',
   'export def CompleteTransform(lead: string, cmd: string, pos: number): list<string>',
   "  return get(g:, 'transforms', [])", 'enddef',
   'export def Filter(query: string): bool', '  g:filter_pattern = query',
@@ -151,6 +155,15 @@ assert_equal('write', g:reference_kind)
 assert_false(Has('multi_filter'))
 assert_false(Has('multi_number'))
 assert_false(Has('multi_template'))
+assert_false(Has('multi_reselect'))
+b:reselectable = true
+assert_true(Has('multi_reselect'))
+setlocal readonly
+assert_false(Has('multi_reselect'))
+setlocal noreadonly
+VimrcAction simple_multi_reselect
+assert_true(g:reselected)
+unlet b:reselectable
 b:selections = {count: 2, kind: 'vertical'}
 assert_true(Has('multi_lines'))
 assert_true(Has('multi_number'))
@@ -313,10 +326,15 @@ command! SimpleTreeFilterBookmarks g:filter_source = 'bookmarks'
 command! SimpleTreeMarkUndo g:mark_action = 'undo'
 command! SimpleTreeMarkRedo g:mark_action = 'redo'
 command! -bang SimpleTreeYankMarked g:mark_action = <bang>0 ? 'absolute' : 'relative'
-command! SimpleTreeMarkRegister g:mark_action = 'register'
+command! -bang SimpleTreeMarkRegister g:mark_action = <bang>0 ? 'replace' : 'register'
+command! SimpleTreeMarkIntersectRegister g:mark_action = 'intersect'
+command! SimpleTreeMarkSubtractRegister g:mark_action = 'subtract'
 assert_false(Has('tree_yank_marked'))
 assert_false(Has('tree_yank_absolute'))
 assert_false(Has('tree_mark_register'))
+assert_false(Has('tree_replace_register'))
+assert_false(Has('tree_intersect_register'))
+assert_false(Has('tree_subtract_register'))
 assert_false(Has('tree_filter_marked'))
 assert_false(Has('tree_filter_bookmarks'))
 assert_false(Has('tree_mark_visible'))
@@ -339,6 +357,10 @@ assert_false(Has('tree_yank_marked'))
 assert_false(Has('tree_yank_absolute'))
 VimrcAction simple_tree_mark_register
 assert_equal('register', g:mark_action)
+VimrcAction simple_tree_replace_register
+assert_equal('replace', g:mark_action)
+assert_false(Has('tree_intersect_register'))
+assert_false(Has('tree_subtract_register'))
 VimrcAction simple_tree_filter_bookmarks
 assert_equal('bookmarks', g:filter_source)
 unlet g:tree_marks
@@ -353,6 +375,10 @@ VimrcAction simple_tree_yank_marked
 assert_equal('relative', g:mark_action)
 VimrcAction simple_tree_yank_absolute
 assert_equal('absolute', g:mark_action)
+VimrcAction simple_tree_intersect_register
+assert_equal('intersect', g:mark_action)
+VimrcAction simple_tree_subtract_register
+assert_equal('subtract', g:mark_action)
 VimrcAction simple_tree_mark_redo
 assert_equal('redo', g:mark_action)
 VimrcAction simple_tree_filter_marked

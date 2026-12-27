@@ -740,6 +740,7 @@ if get(C, 'plugins_ready', false)
     ['l[', 'simple_prev_project_diagnostic', 'previous-project-diagnostic'],
     ['xN', 'simple_multi_number', 'number-selections'],
     ['xt', 'simple_multi_template', 'fill-selections-from-template'],
+    ['x.', 'simple_multi_reselect', 'reselect-edited-text'],
     ['x[', 'simple_multi_reorder_left', 'rotate-selections-left'],
     ['x]', 'simple_multi_reorder_right', 'rotate-selections-right'],
     ['cE', 'simple_edit_align', 'align-lines'],

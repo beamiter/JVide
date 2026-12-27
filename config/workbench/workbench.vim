@@ -425,6 +425,8 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return Boolean(Cached('simplemulti#CanUndoSelection'))
   elseif scope ==# 'selection-restore'
     return writable && RestorableSelections()
+  elseif scope ==# 'selection-reselect'
+    return writable && Boolean(Cached('simplemulti#CanReselect'))
   elseif scope ==# 'project-diagnostics'
     return g:VimrcLocalProjectSource()
   elseif scope ==# 'git-hunk-list'
