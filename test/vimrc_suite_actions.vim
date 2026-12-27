@@ -17,6 +17,64 @@ def Lines(): list<string>
   return getbufline(winbufnr(panels[0]), 1, '$')
 enddef
 
+def ArgumentMarkHistory()
+  # A backward and a forward selection both start at line 1. The file
+  # and the visible occurrences determine which duplicates are removed.
+  var a = TMP .. '/a'
+  var b = TMP .. '/b'
+  var rows = Args.Rows([a, a, b, b, a])
+  var menu: dict<any> = {rows: rows, marked: 0}
+  Args.Toggle(menu, rows[0], true)
+  var lines = ['one', 'two', 'three']
+  Args.Pick(menu, rows[0], 1, 1, {anchor: 3, anchor_column: 1, lines: lines})
+  Args.Pick(menu, rows[2], 3, 1, {anchor: 1, anchor_column: 1, lines: lines})
+  menu.rows = rows[: 3]
+  var result = Args.UniqueMarks(menu, rows[1])
+  assert_equal('', result.error)
+  assert_true(result.keep is rows[0])
+  assert_equal([true, false, true, false, true], mapnew(rows, (_, row) => row.marked))
+  assert_equal('', Args.Replay(menu, false))
+  assert_equal(5, menu.marked)
+  menu.rows = [rows[0], rows[2]]
+  assert_false(empty(Args.UniqueMarks(menu, rows[0]).error))
+  assert_equal('', Args.Replay(menu, true))
+  assert_equal(3, menu.marked)
+
+  rows = Args.Rows(repeat([a], 8194))
+  menu = {rows: rows[: 8191], marked: 0}
+  for i in range(34)
+    Args.Toggle(menu, rows[0], false)
+  endfor
+  for i in range(32)
+    assert_equal('', Args.Replay(menu, false))
+  endfor
+  assert_false(empty(Args.Replay(menu, false)))
+  assert_equal(0, menu.marked)
+  assert_true(Args.Toggle(menu, rows[0], true))
+  assert_equal(8192, menu.marked)
+  assert_equal('', Args.Replay(menu, false))
+  assert_equal(0, menu.marked)
+
+  # An oversized batch still applies in full and invalidates both
+  # directions. Deduplication instead refuses an unrecordable change.
+  Args.Toggle(menu, rows[0], false)
+  Args.Toggle(menu, rows[1], false)
+  assert_equal('', Args.Replay(menu, false))
+  assert_equal(1, menu.marked)
+  menu.rows = rows
+  assert_false(Args.Toggle(menu, rows[0], true))
+  assert_false(empty(Args.Replay(menu, true)))
+  assert_false(empty(Args.Replay(menu, false)))
+  assert_false(empty(Args.UniqueMarks(menu, rows[0]).error))
+  assert_equal(8194, menu.marked)
+  menu.rows = rows[: 8192]
+  assert_equal('', Args.UniqueMarks(menu, rows[1]).error)
+  assert_equal(2, menu.marked)
+  assert_equal('', Args.Replay(menu, false))
+  assert_equal(8194, menu.marked)
+enddef
+
+ArgumentMarkHistory()
 enew
 file example.md
 setlocal filetype=markdown commentstring=#%s
@@ -30,6 +88,7 @@ command! SimpleEditAlign g:aligned = true
 command! SimpleMultiNumber echo 'number'
 command! SimpleMultiTemplate g:template_prompted = true
 command! SimpleMultiReselect g:reselected = true
+command! SimpleMultiRedo g:redone = true
 command! -bang SimpleMultiAlign g:aligned_edge = <bang>0 ? 'end' : 'start'
 command! -bang SimpleMultiTranspose g:transpose = <bang>0 ? 'inverse' : 'columns'
 command! -bang -nargs=* SimpleMultiSortRows echo 'sort rows'
@@ -137,6 +196,8 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   "  return get(b:, 'orderable', 0) >= (per_line ? 2 : 1)", 'enddef',
   'export def CanReselect(): bool',
   "  return get(b:, 'reselectable', false)", 'enddef',
+  'export def CanRedoSelection(): bool',
+  "  return get(b:, 'redoable', false)", 'enddef',
   'export def CanAlign(): bool',
   "  return get(b:, 'alignable', false)", 'enddef',
   'export def CanTranspose(): bool',
@@ -170,11 +231,19 @@ writefile(['vim9script', 'export def MarkedCount(): number',
   '  g:tree_paths = paths', '  return true', 'enddef',
   'export def CanUndoMarks(): bool', "  return get(g:, 'undo_marks', false)", 'enddef',
   'export def CanRedoMarks(): bool', "  return get(g:, 'redo_marks', false)", 'enddef',
+  'export def CanFilterBack(): bool', "  return get(g:, 'filter_back', false)", 'enddef',
+  'export def CanFilterForward(): bool', "  return get(g:, 'filter_forward', false)", 'enddef',
   'export def FilterSource(): string',
   "  return get(g:, 'filter_source', '')", 'enddef'], TMP .. '/autoload/simpletree.vim')
 for provider in ['simplecc', 'simplemulti', 'simpletree']
   execute 'source ' .. fnameescape(TMP .. '/autoload/' .. provider .. '.vim')
 endfor
+assert_false(Has('multi_redo'))
+b:redoable = true
+assert_true(Has('multi_redo'))
+VimrcAction simple_multi_redo
+assert_true(g:redone)
+unlet b:redoable
 assert_true(Has('tree_marked'))
 assert_true(Has('motion_loclist'))
 assert_false(Has('multi_linked'))
@@ -384,6 +453,10 @@ unlet b:vimrc_large_file
 # Filter actions require an actual tree in this tab and a nonempty source.
 command! -bang SimpleTreeFilterQuickfix g:filter_source = <bang>0 ? 'location' : 'quickfix'
 command! SimpleTreeClearFilter g:filter_source = ''
+command! SimpleTreeFilterBack g:filter_action = 'back'
+command! SimpleTreeFilterForward g:filter_action = 'forward'
+g:filter_back = true
+assert_false(Has('tree_filter_back'))
 command! -bang SimpleTreeFilterGit g:filter_source = <bang>0 ? 'staged' : 'git'
 command! -bang SimpleTreeMarkVisible g:mark_action = <bang>0 ? 'invert' : 'mark'
 command! -bang -nargs=1 SimpleTreeMarkPattern echo 'pattern'
@@ -421,6 +494,11 @@ var edit_window = win_getid()
 new
 setlocal buftype=nofile filetype=simpletree
 var tree_window = win_getid()
+assert_true(Has('tree_filter_back'))
+assert_false(Has('tree_filter_forward'))
+VimrcAction simple_tree_filter_back
+assert_equal('back', g:filter_action)
+g:filter_forward = true
 assert_false(Has('tree_mark_undo'))
 assert_false(Has('tree_mark_redo'))
 g:undo_marks = true
@@ -527,6 +605,8 @@ VimrcAction simple_tree_subtract_register
 assert_equal('subtract', g:mark_action)
 VimrcAction simple_tree_mark_redo
 assert_equal('redo', g:mark_action)
+VimrcAction simple_tree_filter_forward
+assert_equal('forward', g:filter_action)
 VimrcAction simple_tree_filter_marked
 assert_equal('marked', g:filter_source)
 assert_true(Has('tree_clear_filter'))

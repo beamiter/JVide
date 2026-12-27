@@ -852,6 +852,7 @@ if get(C, 'plugins_ready', false)
     ['fL', 'simple_finder_loclist', 'filter-location-list'],
     ['cy', 'simple_copy_snippet', 'copy-code-snippet'],
     ['xU', 'simple_multi_undo', 'undo-selection'],
+    ['xY', 'simple_multi_redo', 'redo-selection'],
     ['xK', 'simple_multi_move_up', 'move-selected-lines-up'],
     ['xJ', 'simple_multi_move_down', 'move-selected-lines-down'],
     ['xH', 'simple_multi_duplicate_up', 'duplicate-selected-lines-above'],

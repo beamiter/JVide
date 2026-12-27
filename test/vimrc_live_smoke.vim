@@ -106,6 +106,11 @@ def CheckSuiteActions()
           assert_equal(['one', 'two'], simplemulti#SelectionTexts())
           feedkeys(g:mapleader .. 'xU', 'xt')
           assert_equal(['api_one', 'api_two'], simplemulti#SelectionTexts())
+          if exists(':SimpleMultiRedo') == 2
+            feedkeys(g:mapleader .. 'xY', 'xt')
+            assert_equal(['one', 'two'], simplemulti#SelectionTexts())
+            feedkeys(g:mapleader .. 'xU', 'xt')
+          endif
         endif
         VimrcAction simple_multi_upper
         assert_equal(['API_ONE', 'API_TWO', 'label'], getline(1, 3))

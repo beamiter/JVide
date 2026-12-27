@@ -369,6 +369,10 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return TreeVisible() && Boolean(Cached('simpletree#CanUndoMarks'))
   elseif scope ==# 'tree-mark-redo'
     return TreeVisible() && Boolean(Cached('simpletree#CanRedoMarks'))
+  elseif scope ==# 'tree-filter-back'
+    return TreeVisible() && Boolean(Cached('simpletree#CanFilterBack'))
+  elseif scope ==# 'tree-filter-forward'
+    return TreeVisible() && Boolean(Cached('simpletree#CanFilterForward'))
   elseif scope ==# 'tree-quickfix' || scope ==# 'tree-locations'
     return get(scope ==# 'tree-quickfix' ? getqflist({size: 0}) : getloclist(0, {size: 0}), 'size', 0) > 0 && TreeVisible()
   elseif scope ==# 'tree-git'
@@ -450,6 +454,8 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return get(getloclist(0, {size: 0}), 'size', 0) > 0
   elseif scope ==# 'undo-selection'
     return Boolean(Cached('simplemulti#CanUndoSelection'))
+  elseif scope ==# 'redo-selection'
+    return Boolean(Cached('simplemulti#CanRedoSelection'))
   elseif scope ==# 'selection-restore'
     return writable && RestorableSelections()
   elseif scope ==# 'selection-reselect'
