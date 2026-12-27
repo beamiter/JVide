@@ -286,6 +286,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiReplace	simplemulti.txt	/*:SimpleMultiReplace*
 :SimpleMultiSearch	simplemulti.txt	/*:SimpleMultiSearch*
 :SimpleMultiSkip	simplemulti.txt	/*:SimpleMultiSkip*
+:SimpleMultiSlice	simplemulti.txt	/*:SimpleMultiSlice*
 :SimpleMultiSubstitute	simplemulti.txt	/*:SimpleMultiSubstitute*
 :SimpleMultiTransform	simplemulti.txt	/*:SimpleMultiTransform*
 :SimpleMultiUndo	simplemulti.txt	/*:SimpleMultiUndo*

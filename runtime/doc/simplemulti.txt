@@ -4,6 +4,7 @@
 *:SimpleMultiAll*              Select every exact occurrence.
 *:SimpleMultiSearch* [pat]    Select matches in the buffer or a line range.
 |:SimpleMultiExtract|          Select matches or fields inside the selections.
+|:SimpleMultiSlice|            Keep selections by position, globally or per line.
 *:SimpleMultiSkip*             Move the primary to the next unselected match.
 *:SimpleMultiFocusNext*        Cycle forward through selections, with count.
 *:SimpleMultiFocusPrev*        Cycle backward through selections, with count.
@@ -148,6 +149,43 @@ with the first g:simplemulti_preview_lines source lines (default 4, maximum
         of resulting selections must fit g:simplemulti_max_selections.
         Use ,\+ to treat consecutive commas as a single delimiter.
         simplemulti#Extract({pattern} [, {invert}]) returns true on success.
+
+                                                       *:SimpleMultiSlice*
+:SimpleMultiSlice[!] [line] {spec}
+        Keep text selections by their position in file order, starting at
+        1. Add ! to drop those positions. Use line to restart the count on
+        each source line. Tab completes line, odd and even.
+
+        {spec}          Positions to keep ~
+        odd             1, 3, 5, ...
+        even            2, 4, 6, ...
+        3               Third selection
+        -1              Last selection
+        2:8:3           2, 5, 8
+        2::3            Every third selection starting at 2
+        :4              First four selections
+        -3:             Last three selections
+        2:-2            All except the first and last
+
+        Ranges use start:end[:step] with inclusive endpoints. An omitted
+        endpoint defaults to the first or last position. Negative indices
+        count from the end. A single missing index contributes nothing.
+        Ranges are clipped to existing positions before stepping forward.
+        Use nonzero decimal indices and a positive step (default 1).
+
+        To uppercase the second nonempty comma-separated field on each
+        line, leaving shorter rows and all commas untouched, run >
+                :SimpleMultiSearch .\+
+                :SimpleMultiExtract! ,
+                :SimpleMultiSlice line 2
+                :SimpleMultiTransform upper
+<
+        Only the active selections count. The primary stays primary if
+        retained. Otherwise the first remaining selection becomes primary.
+        |:SimpleMultiAll| stays within this subset. |:SimpleMultiUndo|
+        restores the previous set before editing. Invalid input, insertion
+        cursors and empty results leave the original set unchanged.
+        simplemulti#Slice({args} [, {invert}]) returns true on success.
 
                                                         *:SimpleMultiLines*
 :SimpleMultiLines[!]
@@ -362,6 +400,13 @@ simplemulti#EditLines({ShiftRows})
 simplemulti#SelectionTexts()
     Return a detached list of the selected strings in file order. Any empty
     cursor or stale selection returns an empty list. No register is written.
+
+simplemulti#ValidateRanges({lines}, {ranges})
+    Check the same ranges against a list of source lines before changing
+    buffers. Returns true for a nonempty valid set within the cap. Ignores
+    the current buffer and its writable status. Does not print errors or
+    change selections. Call simplemulti#SelectRanges() after opening the
+    destination to recheck the ranges against the live buffer.
 
 simplemulti#SelectRanges([{lnum: 1, col: 3, length: 4}, ...] [, preferred])
     Select nonempty single-line spans in the current editable buffer. The

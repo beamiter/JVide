@@ -478,6 +478,7 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 | =Space mn= / =mp= | 在已打开的缩略图上跳到下一行或上一行标记 |
 | =Space sM= | 只搜索当前文件树标记的文件，优先读取尚未保存的内容 |
 | =Space xE= / =Space xS= | 提取选区内的匹配，或按分隔符把每个选区拆成多段 |
+| =Space xi= / =Space xI= | 按序号保留或排除选区。输入 =line -1= 可以逐行取最后一项 |
 | =Space qS= | 按来源、错误码、相对路径或消息搜索项目诊断 |
 | =Space pJ= / =pK= | 在同一父章节内跳到下一节或上一节 |
 | =Space pS= / =pY= | 选中或复制当前 Markdown 章节，包含标题和所有子章节 |
@@ -537,6 +538,20 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 =api_READ= 和 =api_WRITE=。要按逗号拆分已有选区，按 =Space xS= 输入
 =,\+=，或执行 =:SimpleMultiExtract! ,\+=。只选择非空片段，分隔符留在原位。
 提取和拆分都只改变选区。按 =Space xU= 恢复上一次选区，编辑后按 =u= 撤销正文修改。
+
+例如每行都有 =name,region,port= 三个非空字段，要将第二个字段改成大写，可以执行
+
+#+begin_example
+:SimpleMultiSearch .\+
+:SimpleMultiExtract! ,
+:SimpleMultiSlice line 2
+:SimpleMultiTransform upper
+#+end_example
+
+这里按字面逗号拆分，忽略空片段，不解析 CSV 引号。第三步也可按 =Space xi= 输入
+=line 2=。改用 =Space xI= 则排除每行第 2 项。省略 =line= 时按整个文件中的选区
+顺序从 1 计数。=odd= 和 =even= 分别取奇数和偶数项，=-1= 取最后一项，
+=2:8:3= 取第 2、5、8 项，=2::3= 从第 2 项起每隔三项取一项。
 
 按 =Space sb= 搜索未保存的文本，在结果中按 =Ctrl-B=，即可选中焦点缓冲区内
 的匹配项。可以先用 Tab 标记同一缓冲区的几行。如果搜索后文本发生变化，或某行

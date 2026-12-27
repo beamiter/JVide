@@ -260,8 +260,10 @@ Use |:JVideArgs| to return to a match after :next has visited it.
 In a direct local terminal, press F4 in |:JVideArgs| to select verified
 single-line hits in the focused file. With the api_ query above, press
 Space xE and enter ^api_\zs\w\+$ to select just the suffixes. Space xS
-splits selections at a pattern. Space xU restores the previous selections.
-See |:SimpleMultiExtract|. To switch whole words on or off during live
+splits selections at a pattern. Use Space xi with line 2 to keep the
+second selection per line, or Space xI with line -1 to exclude the last.
+Space xU restores the previous selections. See |:SimpleMultiExtract|
+and |:SimpleMultiSlice|. To switch whole words on or off during live
 grep in Vim, press CTRL-] in |:SimpleFinderIGrep|.
 
                                                       *jvide-git-changes*

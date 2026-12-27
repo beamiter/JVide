@@ -986,6 +986,88 @@ export def Extract(query: string, invert: bool = false): bool
   return Refine(state, ranges, preferred)
 enddef
 
+export def CompleteSlice(lead: string, cmdline: string, pos: number): list<string>
+  var choices = ['odd', 'even']
+  if strpart(cmdline, 0, pos) !~# '\m\sline\s'
+    add(choices, 'line')
+  endif
+  return filter(choices, (_, name) => stridx(name, lead) == 0)
+enddef
+
+# Inclusive, one-based endpoints. Resolve negative indices only after the
+# group's size is known. A single index supplies both endpoints.
+def SliceBounds(spec: string): list<number>
+  if spec ==# 'odd' || spec ==# 'even'
+    return [spec ==# 'odd' ? 1 : 2, -1, 2]
+  endif
+  var fields = split(spec, ':', true)
+  if len(fields) == 1
+    add(fields, spec)
+  elseif len(fields) > 3 || (len(fields) == 3 && fields[2] ==# '')
+    return []
+  endif
+  var bounds = [1, -1, 1]
+  for [i, field] in items(fields)
+    if field ==# ''
+      continue
+    endif
+    var parsed = Decimal(field)
+    if empty(parsed) || parsed[0] == 0
+      return []
+    endif
+    bounds[i] = parsed[0]
+  endfor
+  var [first, last, step] = bounds
+  if step < 1 || ((first < 0) == (last < 0) && first > last)
+    return []
+  endif
+  return bounds
+enddef
+
+export def Slice(args: string, invert: bool = false): bool
+  var state = LiveState(bufnr())
+  if empty(state) || !&l:modifiable || &l:readonly
+    return false
+  endif
+  var fields = split(args, '\m[ \t]\+')
+  var per_line = len(fields) == 2 && fields[0] ==# 'line'
+  var bounds = per_line || len(fields) == 1 ? SliceBounds(fields[-1]) : []
+  if empty(bounds)
+    echo '[SimpleMulti] Expected [line] odd, even, index or start:end[:step]'
+    return false
+  endif
+  var [first, last, step] = bounds
+  var ordered = FileOrder(state.items)
+  var kept: list<dict<any>> = []
+  var start = 0
+  while start < len(ordered)
+    var stop = len(ordered)
+    if per_line
+      stop = start + 1
+      while stop < len(ordered) && ordered[stop].lnum == ordered[start].lnum
+        stop += 1
+      endwhile
+    endif
+    var size = stop - start
+    var low = first > 0 ? first : max([1, size + first + 1])
+    var high = last > 0 ? last : size + last + 1
+    # Walk only live items, even for a very large endpoint or step.
+    for i in range(start, stop - 1)
+      var item = ordered[i]
+      if item.length == 0
+        echo '[SimpleMulti] Slicing requires text selections'
+        return false
+      endif
+      var pos = i - start + 1
+      if (pos >= low && pos <= high && (pos - low) % step == 0) != invert
+        add(kept, item)
+      endif
+    endfor
+    start = stop
+  endwhile
+  return Refine(state, kept, state.items[state.primary])
+enddef
+
 # Keep one span per selected row. A vertical cursor also identifies a row.
 # As with the public range API, zero-length spans cannot enter this set.
 export def Lines(whole: bool = false): bool
@@ -1090,27 +1172,41 @@ export def SelectRanges(ranges: list<any>, preferred: dict<any> = {}): bool
 enddef
 
 def InstallRanges(ranges: list<any>, preferred: dict<any>): bool
-  if !&l:modifiable || &l:readonly || empty(ranges) || len(ranges) > MaximumSelections()
+  if !&l:modifiable || &l:readonly
     return false
+  endif
+  var source = CheckedRanges(ranges, line('$'))
+  return !empty(source) && ActivateRanges(source, preferred)
+enddef
+
+# Preflight a snapshot before switching buffers. The final SelectRanges()
+# still revalidates the destination buffer when the provider opens it.
+export def ValidateRanges(lines: list<string>, ranges: list<any>): bool
+  return !empty(CheckedRanges(ranges, len(lines), lines))
+enddef
+
+def CheckedRanges(ranges: list<any>, line_count: number, lines: list<string> = []): list<dict<any>>
+  if line_count < 1 || empty(ranges) || len(ranges) > MaximumSelections()
+    return []
   endif
   var source: list<dict<any>> = []
   for item in ranges
     if type(item) != v:t_dict || type(get(item, 'lnum', '')) != v:t_number
         || type(get(item, 'col', '')) != v:t_number
         || type(get(item, 'length', '')) != v:t_number
-        || item.lnum < 1 || item.lnum > line('$') || item.col < 1 || item.length < 1
-      return false
+        || item.lnum < 1 || item.lnum > line_count || item.col < 1 || item.length < 1
+      return []
     endif
     add(source, {lnum: item.lnum, col: item.col, length: item.length})
   endfor
   source = FileOrder(source)
-  return CheckRanges(source) && ActivateRanges(source, preferred)
+  return CheckRanges(source, lines) ? source : []
 enddef
 
 # Check ordered spans, using only the gap after the previous boundary.
 # A text filter can keep a subset but cannot hide invalid source spans.
-def CheckRanges(source: list<dict<any>>, pattern: string = '',
-    selected: list<dict<any>> = [], cap: number = 0): bool
+def CheckRanges(source: list<dict<any>>, lines: list<string> = [],
+    pattern: string = '', selected: list<dict<any>> = [], cap: number = 0): bool
   var row = 0
   var text = ''
   var size = 0
@@ -1119,7 +1215,7 @@ def CheckRanges(source: list<dict<any>>, pattern: string = '',
   for item in source
     if item.lnum != row
       row = item.lnum
-      text = getline(row)
+      text = empty(lines) ? getline(row) : lines[row - 1]
       size = strlen(text)
       base = 0
       stop = 0
@@ -1139,7 +1235,9 @@ def CheckRanges(source: list<dict<any>>, pattern: string = '',
     if gap < 0 || item.length > size - start
         || (gap > 0 && !Boundary(strpart(text, stop, gap + 6), gap))
         || !Boundary(strpart(text, start, item.length + 6), item.length)
-      echo '[SimpleMulti] Ranges overlap or split a character'
+      if empty(lines)
+        echo '[SimpleMulti] Ranges overlap or split a character'
+      endif
       return false
     endif
     stop = start + item.length
@@ -1792,7 +1890,7 @@ export def FromQuickfix(location: bool = false, query: string = '',
       endfor
     endfor
     try
-      if !CheckRanges(FileOrder(ranges), pattern, selected, cap)
+      if !CheckRanges(FileOrder(ranges), [], pattern, selected, cap)
         return false
       endif
     catch /^Vim/

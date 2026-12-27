@@ -250,6 +250,8 @@ export const ACTIONS = [
   {id: 'simple_multi_filter', command: 'SimpleMultiFilter', label: '按模式筛选多选内容', title: 'Filter selections by pattern', scope: 'selection-edit-text', prompt: '保留匹配项（Vim 正则）', handler: 'simplemulti#Filter'},
   {id: 'simple_multi_extract', command: 'SimpleMultiExtract', label: '提取各选区内的匹配', title: 'Extract matches within selections', scope: 'selection-edit-text', prompt: '提取匹配部分（Vim 正则）', handler: 'simplemulti#Extract'},
   {id: 'simple_multi_split', command: 'SimpleMultiExtract', bang: '!', label: '按分隔符拆分选区', title: 'Split selections by pattern', scope: 'selection-edit-text', prompt: '分隔符（Vim 正则）', handler: 'simplemulti#Extract'},
+  {id: 'simple_multi_slice', command: 'SimpleMultiSlice', label: '按序号保留选区', title: 'Keep selections by index', scope: 'selection-edit-text', prompt: '保留序号（如 odd、2:8:3、line -1）', handler: 'simplemulti#Slice'},
+  {id: 'simple_multi_exclude', command: 'SimpleMultiSlice', bang: '!', label: '按序号排除选区', title: 'Exclude selections by index', scope: 'selection-edit-text', prompt: '排除序号（如 even、2:8:3、line 1）', handler: 'simplemulti#Slice'},
   {id: 'simple_multi_copy', command: 'SimpleCopySelections', label: '复制多选内容到剪贴板', title: 'Copy selections to clipboard', scope: 'selections'},
   {id: 'simple_multi_comment', command: 'SimpleCommentSelections', label: '切换多选行的注释', title: 'Toggle comments on selected lines', scope: 'selection-comment'},
   {id: 'simple_multi_next_focus', command: 'SimpleMultiFocusNext', label: '聚焦下一处多选', title: 'Focus next selection', scope: 'selections'},

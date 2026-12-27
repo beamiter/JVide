@@ -818,6 +818,8 @@ if get(C, 'plugins_ready', false)
     ['xf', 'simple_multi_filter', 'filter-selections'],
     ['xE', 'simple_multi_extract', 'extract-selection-matches'],
     ['xS', 'simple_multi_split', 'split-selections'],
+    ['xi', 'simple_multi_slice', 'keep-selections-by-index'],
+    ['xI', 'simple_multi_exclude', 'exclude-selections-by-index'],
     ['xy', 'simple_multi_copy', 'copy-selections'],
     ['xC', 'simple_multi_comment', 'comment-selections'],
     ['xn', 'simple_multi_next_focus', 'next-selection'],
