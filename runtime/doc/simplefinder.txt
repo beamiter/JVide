@@ -208,6 +208,13 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
 :SimpleFinderReview          Toggle |simplefinder-review| in the focused Grep,
                              IGrep or GrepBuffers panel. See also <F4> below.
 
+                                                       *:SimpleFinderMarkUndo*
+:SimpleFinderMarkUndo        Undo one grep mark change in the focused panel.
+                             See |simplefinder-mark-history|.
+
+                                                       *:SimpleFinderMarkRedo*
+:SimpleFinderMarkRedo        Reapply the last undone grep mark change.
+
                                                           *:SimpleFinderMarks*
 :SimpleFinderMarks           Fuzzy-find marks: this buffer's a-z first, then
                              the file marks A-Z and 0-9. Rows show the mark,
@@ -538,6 +545,8 @@ Multi-select and quickfix/location lists~
   <F4>            review marked grep rows or return to the search
   <F9>            mark matching lines in the focused file or buffer
   <F10>           mark matching lines across all current results
+  <S-F9>          undo one grep mark change
+  <S-F10>         redo one grep mark change
   <C-q>           send marked results (or all, when none are marked) to the
                   quickfix list and open it
   <C-l>           send the same ordered selection to the location list owned
@@ -594,6 +603,34 @@ Press <F4> or <Esc> to return to your original result and scroll position.
 Removed marks stay removed. Editing the query or changing search options
 returns to the normal search automatically. Changing a path glob clears
 the marks as usual. <C-c> closes the panel directly.
+
+                                                   *simplefinder-mark-history*
+Undoing grep marks~
+Press Shift-F9 to undo a mark change in Grep, IGrep or GrepBuffers.
+Shift-F10 redoes it. Each <Tab>, <S-Tab>, <F9> or <F10> counts as one
+step. For example, if you had already marked two lines before pressing
+<F10>, Shift-F9 leaves those two marks in place. In |simplefinder-review|
+you can undo even after removing the last mark.
+
+History keeps the original order and match ranges, including marks
+hidden by a later query. It leaves your query and buffer text alone.
+A new mark change discards redo steps. Changing a path glob, switching
+sources or workspaces for a search, and closing the panel clear its
+mark history. |:SimpleFinderResume| opens with no marks or history.
+
+Wait for project searches to finish before undoing or redoing. The
+panel skips the key during a search. If any live buffer has changed
+or become unavailable, the panel refuses to restore that entire batch.
+Repeat |:SimpleFinderGrepBuffers| to collect fresh results.
+
+Undo and redo share a limit of 64 steps and 8,192 changed rows. Each
+step retains only the rows it changed. The oldest steps expire first.
+A single change to more than 8,192 rows takes effect in full and clears
+the history. The panel reports that it cannot undo this change.
+
+Existing mappings take precedence, including <F21> and <F22> on terminals
+that use those codes for shifted function keys. If the keys are unavailable,
+map |:SimpleFinderMarkUndo| and |:SimpleFinderMarkRedo| to other keys.
 
 Selecting matches~
 Pressing <C-b> before the first result waits for the final batch. If a

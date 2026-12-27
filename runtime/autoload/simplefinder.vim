@@ -71,6 +71,8 @@ var s_glob_error: string = ''
 var s_glob_key = false
 var s_grep_mark_hint = ''
 var s_grep_clear_hint = ''
+var s_mark_undo_key = false
+var s_mark_redo_key = false
 var s_panel_globs: list<string> = []  # newest first, signed +include or !exclude
 var s_files_globs: list<any> = []     # snapshot while cycling through other lists
 
@@ -1531,9 +1533,7 @@ def ClearSearchRows()
   s_capped = false
   s_total_exact = true
   s_stream_id = 0
-  s_marked = {}
-  s_marked_items = {}
-  s_mark_order = []
+  ClearMarks()
   s_preview_key = ''
   PreviewReset()
 enddef
@@ -1751,9 +1751,7 @@ def PanelClose()
   s_source_views = {}
   # A closed panel owns no selectable state. Resume restores the search, not a
   # hidden selection that can unexpectedly populate a later quickfix list.
-  s_marked = {}
-  s_marked_items = {}
-  s_mark_order = []
+  ClearMarks()
   s_omitted = {}
   s_omit_history = []
 enddef
@@ -2075,6 +2073,15 @@ def PanelRender()
     endfor
   elseif s_source_index >= 0 && s_notice ==# '' && s_error ==# ''
     help = ' Shift+←/→ source ' .. help
+  endif
+  if !empty(s_mark_history) && s_notice ==# '' && s_error ==# ''
+    var terminal = ConfigFlag('terminal_ui', false)
+    if s_mark_redo_key && s_mark_step < len(s_mark_history)
+      help = (terminal ? ' Shift-F10 重做 ' : ' Shift-F10 redo ') .. help
+    endif
+    if s_mark_undo_key && s_mark_step > 0
+      help = (terminal ? ' Shift-F9 撤销 ' : ' Shift-F9 undo ') .. help
+    endif
   endif
   add(lines, TruncDisplay(help, width))
 
@@ -3357,6 +3364,19 @@ def GrepPanel(): bool
     || (s_mode ==# 'list' && !empty(s_list_all) && has_key(s_list_all[0], '_simplefinder_live_bytes'))
 enddef
 
+def SetupMarkKey(lhs: string, rhs: string, enabled: bool, alias = ''): bool
+  var mapping = maparg(lhs, 'n', false, true)
+  if get(mapping, 'buffer', 0) && mapping.rhs ==# rhs
+      && expand('<SID>') ==# '<SNR>' .. mapping.sid .. '_'
+    execute 'nunmap <buffer> ' .. lhs
+  endif
+  if enabled && empty(mapcheck(lhs, 'n')) && (alias ==# '' || empty(mapcheck(alias, 'n')))
+    execute 'nnoremap <silent><buffer> ' .. lhs .. ' ' .. rhs
+    return true
+  endif
+  return false
+enddef
+
 def SetupGrepMarkKeys()
   s_grep_mark_hint = ''
   s_grep_clear_hint = ''
@@ -3367,17 +3387,20 @@ def SetupGrepMarkKeys()
       ['F10', '0', terminal ? '标记全部' : 'mark all', terminal ? '清除全部' : 'clear all']]
     var lhs = '<' .. key .. '>'
     var rhs = '<Cmd>call simplefinder#MarkGrep(' .. arg .. ')<CR>'
-    var mapping = maparg(lhs, 'n', false, true)
-    if get(mapping, 'buffer', 0) && mapping.rhs ==# rhs
-        && expand('<SID>') ==# '<SNR>' .. mapping.sid .. '_'
-      execute 'nunmap <buffer> ' .. lhs
-    endif
-    if grep && empty(mapcheck(lhs, 'n'))
-      execute 'nnoremap <silent><buffer> ' .. lhs .. ' ' .. rhs
+    if SetupMarkKey(lhs, rhs, grep)
       s_grep_mark_hint ..= ' ' .. key .. ' ' .. hint .. ' '
       s_grep_clear_hint ..= ' ' .. key .. ' ' .. clear .. ' '
     endif
   endfor
+  # Some terminals report shifted function keys as F21/F22.
+  s_mark_undo_key = SetupMarkKey('<S-F9>', '<Cmd>SimpleFinderMarkUndo<CR>', grep, '<F21>')
+  s_mark_redo_key = SetupMarkKey('<S-F10>', '<Cmd>SimpleFinderMarkRedo<CR>', grep, '<F22>')
+enddef
+
+export def MarkHistory(redo: bool)
+  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && GrepPanel()
+    PanelHandleKey(0, redo ? "\<S-F10>" : "\<S-F9>")
+  endif
 enddef
 
 export def Review()
@@ -3811,6 +3834,10 @@ def PanelHandleKey(winid: number, key: string): bool
     return true
   endif
 
+  if k ==# "\<S-F9>" || k ==# "\<S-F10>"
+    ReplayMarks(k ==# "\<S-F10>")
+    return true
+  endif
   if k ==# "\<F9>" || k ==# "\<F10>"
     ToggleGrepMarks(k ==# "\<F9>")
     return true
@@ -5202,6 +5229,132 @@ def ToggleReview()
   PanelRender()
 enddef
 
+# Store only the immutable snapshots changed by one key. Additions append,
+# removals also retain their original slots in ascending first-mark order.
+# The same bounded history serves undo and redo, separated by s_mark_step.
+const MARK_STEPS = 64
+const MARK_ROWS = 8192
+var s_mark_history: list<dict<any>> = []
+var s_mark_step = 0
+var s_mark_rows = 0
+
+def ResetMarkHistory()
+  s_mark_history = []
+  s_mark_step = 0
+  s_mark_rows = 0
+enddef
+
+def ClearMarks()
+  s_marked = {}
+  s_marked_items = {}
+  s_mark_order = []
+  ResetMarkHistory()
+enddef
+
+def RecordMarks(rows: list<dict<any>>, positions: list<number> = [])
+  if empty(rows) || !GrepPanel()
+    return
+  endif
+  if len(rows) > MARK_ROWS
+    # Retaining only part of this batch would also invalidate earlier edits.
+    ResetMarkHistory()
+    s_notice = 'Marks changed. Too many rows to undo.'
+    return
+  endif
+  while len(s_mark_history) > s_mark_step
+    s_mark_rows -= len(remove(s_mark_history, -1).rows)
+  endwhile
+  s_mark_rows += len(rows)
+  while len(s_mark_history) >= MARK_STEPS || s_mark_rows > MARK_ROWS
+    s_mark_rows -= len(remove(s_mark_history, 0).rows)
+  endwhile
+  add(s_mark_history, {rows: rows, positions: positions, focus: empty(s_review) ? -1 : s_cursor_idx})
+  s_mark_step = len(s_mark_history)
+enddef
+
+def RestoreMarks(rows: list<dict<any>>, positions: list<number>)
+  var ids: list<string> = []
+  for row in rows
+    var id = ItemIdentity(row)
+    s_marked[id] = true
+    s_marked_items[id] = row
+    add(ids, id)
+  endfor
+  if empty(positions)
+    extend(s_mark_order, ids)
+  elseif len(ids) == 1
+    insert(s_mark_order, ids[0], positions[0])
+  else
+    # Merge interleaved files in one pass. Repeated insert() at the
+    # front of a large selection would make restoring a file quadratic.
+    var order: list<string> = []
+    var next = 0
+    for i in range(len(s_mark_order) + len(ids))
+      if next < len(ids) && positions[next] == i
+        add(order, ids[next])
+        next += 1
+      else
+        add(order, s_mark_order[i - next])
+      endif
+    endfor
+    s_mark_order = order
+  endif
+enddef
+
+def ReplayMarks(redo: bool)
+  var step = redo ? s_mark_step : s_mark_step - 1
+  if s_error !=# ''
+    return
+  elseif GrepBusy()
+    s_notice = 'Search was still running. Try mark history again.'
+  elseif step < 0 || step >= len(s_mark_history)
+    s_notice = redo ? 'No mark change to redo.' : 'No mark change to undo.'
+  else
+    var change = s_mark_history[step]
+    # An empty slot list denotes an append. Undo removes those rows.
+    var restore = redo == !!empty(change.positions)
+    var focus = empty(s_review) ? '' : get(s_mark_order, s_cursor_idx, '')
+    if restore
+      # Also check hidden snapshots before changing any part of the batch.
+      if !ValidGrepBuffers(change.rows)
+        return
+      endif
+      RestoreMarks(change.rows, change.positions)
+    else
+      for row in change.rows
+        var id = ItemIdentity(row)
+        remove(s_marked, id)
+        remove(s_marked_items, id)
+      endfor
+      if empty(change.positions)
+        remove(s_mark_order, len(s_mark_order) - len(change.rows), -1)
+      elseif len(change.positions) == 1
+        remove(s_mark_order, change.positions[0])
+      else
+        filter(s_mark_order, (_, id) => has_key(s_marked, id))
+      endif
+    endif
+    s_mark_step += redo ? 1 : -1
+    if !empty(s_review)
+      if len(change.rows) == 1
+        # A single Tab edits one slot even in a large review. Appends
+        # use the previous tail on removal and the new tail on restore.
+        var at = get(change.positions, 0, len(s_mark_order) - (restore ? 1 : 0))
+        if restore
+          insert(s_items, change.rows[0], at)
+        else
+          remove(s_items, at)
+        endif
+      else
+        s_items = mapnew(s_mark_order, (_, id) => s_marked_items[id])
+      endif
+      var idx = restore && change.focus >= 0 ? change.focus : index(s_mark_order, focus)
+      UpdateReview(idx < 0 ? s_cursor_idx : idx)
+    endif
+  endif
+  PanelRender()
+enddef
+
 def ToggleMark(idx: number)
   if idx < 0 || idx >= len(s_items)
     return
@@ -5213,44 +5366,76 @@ def ToggleMark(idx: number)
     return
   endif
   if has_key(s_marked, key)
+    # Review rows and keys have the same order, even for duplicate lines.
+    var pos = empty(s_review) ? index(s_mark_order, key) : idx
+    remove(s_mark_order, pos)
     remove(s_marked, key)
-    if has_key(s_marked_items, key)
-      remove(s_marked_items, key)
-    endif
-    if empty(s_review)
-      filter(s_mark_order, (_, identity) => identity !=# key)
-    else
-      # Review rows and keys have the same order, even for duplicate lines.
-      remove(s_mark_order, idx)
-    endif
+    RecordMarks([remove(s_marked_items, key)], [pos])
   else
     s_marked[key] = true
     s_marked_items[key] = deepcopy(Located(item))
     add(s_mark_order, key)
+    RecordMarks([s_marked_items[key]])
   endif
 enddef
 
 # Mark immutable grep/list rows in their current order. On removal compact
 # the order just once, keeping hidden marks and their original positions.
 def ToggleRowMarks(rows: list<dict<any>>)
-  var added = false
+  var added: list<dict<any>> = []
   for item in rows
     var id = ItemIdentity(item)
     if !has_key(s_marked, id)
       s_marked[id] = true
       s_marked_items[id] = item
       add(s_mark_order, id)
-      added = true
+      add(added, item)
     endif
   endfor
-  if !added
-    for item in rows
-      var id = ItemIdentity(item)
-      remove(s_marked, id)
-      remove(s_marked_items, id)
-    endfor
-    filter(s_mark_order, (_, id) => has_key(s_marked, id))
+  if !empty(added)
+    RecordMarks(added)
+    return
   endif
+  for item in rows
+    remove(s_marked, ItemIdentity(item))
+  endfor
+  var kept: list<string> = []
+  var removed: list<dict<any>> = []
+  var positions: list<number> = []
+  for i in range(len(s_mark_order))
+    var id = s_mark_order[i]
+    if has_key(s_marked, id)
+      add(kept, id)
+    else
+      add(positions, i)
+      add(removed, remove(s_marked_items, id))
+    endif
+  endfor
+  s_mark_order = kept
+  RecordMarks(removed, positions)
+enddef
+
+def ValidGrepBuffers(rows: list<dict<any>>): bool
+  if s_mode !=# 'list'
+    return true
+  endif
+  # GrepBuffers snapshots each buffer once. Validate the entire target
+  # before changing even one mark, with one revision check per buffer.
+  var checked: dict<bool> = {}
+  for row in rows
+    if !has_key(checked, row.bufnr)
+      if !PickLocationValid(row)
+        return false
+      endif
+      if !buflisted(row.bufnr) || getbufvar(row.bufnr, '&buftype') !=# ''
+        s_notice = 'Buffer unavailable. Repeat the search.'
+        PanelRender()
+        return false
+      endif
+      checked[row.bufnr] = true
+    endif
+  endfor
+  return true
 enddef
 
 def ToggleGrepMarks(file_only: bool)
@@ -5271,23 +5456,8 @@ def ToggleGrepMarks(file_only: bool)
       var target = s_items[s_cursor_idx][key]
       rows = filter(copy(s_items), (_, row) => row[key] ==# target)
     endif
-    if s_mode ==# 'list'
-      # GrepBuffers snapshots each buffer once. Validate the entire target
-      # before changing even one mark, with one revision check per buffer.
-      var checked: dict<bool> = {}
-      for row in rows
-        if !has_key(checked, row.bufnr)
-          if !PickLocationValid(row)
-            return
-          endif
-          if !buflisted(row.bufnr) || getbufvar(row.bufnr, '&buftype') !=# ''
-            s_notice = 'Buffer unavailable. Repeat the search.'
-            PanelRender()
-            return
-          endif
-          checked[row.bufnr] = true
-        endif
-      endfor
+    if !ValidGrepBuffers(rows)
+      return
     endif
     EnsureSearchIdentities()
     ToggleRowMarks(rows)
