@@ -818,8 +818,12 @@ autocmd VimEnter * call Record()
             result.unlink()
 
         check(1, "--tui", source.name)
+        check(0, "--tui", source.name, self.source.name)
+        check(0, "--tabs", source.name, self.source.name)
         check(0, "--git-changes")
         (self.home / ".vimrc.before").write_text("let g:simplecc_prompt_install = 1\n")
+        check(1, "--tui", source.name, self.source.name)
+        check(1, "--tabs", source.name, self.source.name)
         check(1, "--git-changes")
 
     def test_git_changes_does_not_choose_between_multiple_merge_bases(self):

@@ -175,3 +175,13 @@ if !empty($JVIDE_OPEN_AT)
   endif
 endif
 execute 'source ' .. fnameescape(g:jvide_root .. '/config/init.vim')
+
+# Ordinary multi-file launches may have neither a layout nor any initial
+# line numbers, so no JVideOpen* callback is guaranteed. Follow the review
+# default after loading personal settings and before SimpleCC's VimEnter.
+if !v:vim_did_enter && !exists('g:simplecc_prompt_install')
+  var first_file = index(v:argv, '--') + 1
+  if first_file > 0 && len(v:argv) - first_file > 1
+    g:simplecc_prompt_install = 0
+  endif
+endif

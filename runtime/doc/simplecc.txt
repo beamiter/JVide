@@ -630,8 +630,9 @@ g:simplecc_prompt_install        number  default: 1
         Set to 0 to skip interactive installation prompts for missing
         servers. |:SimpleCCInstall| remains available. This option has
         no effect when |g:simplecc_auto_install| is enabled.
-        JVide defaults to 0 in --git-changes and --rg-json sessions.
-        Set this option explicitly to 1 to keep prompts in those sessions.
+        JVide defaults to 0 for --git-changes, --rg-json and launches
+        with multiple filenames after --. Set this option explicitly
+        to 1 to keep prompts in those sessions.
 
                                                *g:simplecc_inlay_hints*
 g:simplecc_inlay_hints           number  default: 1
