@@ -270,6 +270,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiBelow	simplemulti.txt	/*:SimpleMultiBelow*
 :SimpleMultiClear	simplemulti.txt	/*:SimpleMultiClear*
 :SimpleMultiDelete	simplemulti.txt	/*:SimpleMultiDelete*
+:SimpleMultiExtract	simplemulti.txt	/*:SimpleMultiExtract*
 :SimpleMultiFilter	simplemulti.txt	/*:SimpleMultiFilter*
 :SimpleMultiFocusNext	simplemulti.txt	/*:SimpleMultiFocusNext*
 :SimpleMultiFocusPrev	simplemulti.txt	/*:SimpleMultiFocusPrev*
@@ -836,6 +837,7 @@ jvide-daemon	jvide.txt	/*jvide-daemon*
 jvide-excerpts	jvide.txt	/*jvide-excerpts*
 jvide-git-batch	jvide.txt	/*jvide-git-batch*
 jvide-git-changes	jvide.txt	/*jvide-git-changes*
+jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
 jvide-terminal-preview	jvide.txt	/*jvide-terminal-preview*
 jvide-terminal-preview-colors	jvide.txt	/*jvide-terminal-preview-colors*

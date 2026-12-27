@@ -816,6 +816,8 @@ if get(C, 'plugins_ready', false)
     ['cU', 'simple_pairs_unwrap', 'unwrap-pair'],
     ['xs', 'simple_multi_search', 'select-search-matches'],
     ['xf', 'simple_multi_filter', 'filter-selections'],
+    ['xE', 'simple_multi_extract', 'extract-selection-matches'],
+    ['xS', 'simple_multi_split', 'split-selections'],
     ['xy', 'simple_multi_copy', 'copy-selections'],
     ['xC', 'simple_multi_comment', 'comment-selections'],
     ['xn', 'simple_multi_next_focus', 'next-selection'],

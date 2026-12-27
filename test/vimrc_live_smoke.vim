@@ -98,6 +98,15 @@ def CheckSuiteActions()
         assert_true(index(g:VimrcWorkbenchCapabilities(), 'simple_multi_restore') >= 0)
         feedkeys(g:mapleader .. 'xQ', 'xt')
         assert_equal(['api_one', 'api_two'], simplemulti#SelectionTexts())
+        if exists(':SimpleMultiExtract') == 2 && exists(':SimpleMultiUndo') == 2
+          feedkeys(g:mapleader .. "xS_\<CR>", 'xt')
+          assert_equal(['api', 'one', 'api', 'two'], simplemulti#SelectionTexts())
+          feedkeys(g:mapleader .. 'xU', 'xt')
+          feedkeys(g:mapleader .. "xE^api_\\zs\\w\\+\<CR>", 'xt')
+          assert_equal(['one', 'two'], simplemulti#SelectionTexts())
+          feedkeys(g:mapleader .. 'xU', 'xt')
+          assert_equal(['api_one', 'api_two'], simplemulti#SelectionTexts())
+        endif
         VimrcAction simple_multi_upper
         assert_equal(['API_ONE', 'API_TWO', 'label'], getline(1, 3))
         assert_equal(-1, index(g:VimrcWorkbenchCapabilities(), 'simple_multi_restore'))

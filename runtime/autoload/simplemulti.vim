@@ -1,5 +1,7 @@
 vim9script
 
+import autoload 'simplemulti/spacing.vim' as Spacing
+
 var s_applying = false
 var s_paste_id = 0
 
@@ -788,9 +790,20 @@ def Boundary(text: string, offset: number): bool
   elseif offset == 0 || offset == strlen(text)
     return true
   endif
+  var next = char2nr(strpart(text, offset, 4))
+  if next >= 0x903 && next <= 0x1d172 && Spacing.IsMark(next)
+    return false
+  endif
+  # Regional indicators pair from the left. A validated boundary at the
+  # start of the slice guarantees the run starts on a whole flag.
+  if next >= 0x1f1e6 && next <= 0x1f1ff && offset >= 4
+    var start = match(strpart(text, 0, offset), '\m[🇦-🇿]\+$')
+    if start >= 0 && (offset - start) % 8 == 4
+      return false
+    endif
+  endif
   # Vim treats joiners and emoji modifiers as separate characters. Reject
   # both edges of a joiner and the gap before an attached skin tone.
-  var next = char2nr(strpart(text, offset, 4))
   return (next < 128 || byteidx(text, charidx(text, offset)) == offset)
     && next != 0x200d && (next < 0x1f3fb || next > 0x1f3ff)
     && (offset < 3 || strpart(text, offset - 3, 3) !=# "\u200d")
@@ -886,7 +899,7 @@ enddef
 
 # An earlier RemoveCurrent can leave candidates outside the live set.
 # Freeze even an all-matching subset before a later SelectAll or Skip.
-def Refine(state: dict<any>, ranges: list<dict<any>>): bool
+def Refine(state: dict<any>, ranges: list<dict<any>>, preferred: dict<any> = {}): bool
   if empty(ranges)
     echo '[SimpleMulti] No selections would remain'
     return false
@@ -897,7 +910,80 @@ def Refine(state: dict<any>, ranges: list<dict<any>>): bool
   if state.kind ==# 'ranges' && ranges == get(state, 'ranges', [])
     return true
   endif
-  return SelectRanges(ranges)
+  return SelectRanges(ranges, preferred)
+enddef
+
+# Match each detached selection independently. Keep the full string for
+# subsequent matches so ^ and word boundaries are local to the selection,
+# not to the unconsumed suffix. The ! form keeps the gaps between hits.
+export def Extract(query: string, invert: bool = false): bool
+  var state = LiveState(bufnr())
+  if empty(state) || !&l:modifiable || &l:readonly || empty(query) || !SingleLinePattern(query)
+    return false
+  endif
+  var ordered = FileOrder(state.items)
+  var texts = SelectedText(ordered)
+  if empty(texts)
+    echo '[SimpleMulti] Extraction requires text selections'
+    return false
+  endif
+  var pattern = SearchFlags(query)
+  var cap = MaximumSelections()
+  var hits = 0
+  var ranges: list<dict<any>> = []
+  var preferred: dict<any> = {}
+  try
+    for i in range(len(ordered))
+      var item = ordered[i]
+      var text = texts[i]
+      var before = len(ranges)
+      var start = 0
+      var delimiter = ''
+      while true
+        var hit = matchstrpos(text, pattern, start, 1)
+        if hit[1] < 0
+          if invert && start < item.length
+            add(ranges, {lnum: item.lnum, col: item.col + start, length: item.length - start})
+          endif
+          break
+        endif
+        if hit[1] < start || hit[2] <= hit[1]
+          echo '[SimpleMulti] Pattern contains an empty or overlapping match'
+          return false
+        endif
+        # Bound the work even when every hit is an adjacent delimiter.
+        hits += 1
+        if hits > cap
+          echo $'[SimpleMulti] More than {cap} matches. Narrow the pattern or group delimiters'
+          return false
+        endif
+        var left = invert ? start : hit[1]
+        var right = invert ? hit[1] : hit[2]
+        if right > left
+          add(ranges, {lnum: item.lnum, col: item.col + left, length: right - left})
+        elseif start > 0 && !Boundary(delimiter .. strpart(hit[0], 0, 4), strlen(delimiter))
+          # Adjacent delimiters leave no gap for CheckRanges to validate.
+          echo '[SimpleMulti] Delimiters split a character'
+          return false
+        endif
+        if invert
+          delimiter = hit[0]
+        endif
+        start = hit[2]
+      endwhile
+      if len(ranges) > cap
+        echo $'[SimpleMulti] More than {cap} selections. Narrow the pattern'
+        return false
+      endif
+      if item is state.items[state.primary] && len(ranges) > before
+        preferred = ranges[before]
+      endif
+    endfor
+  catch /^Vim/
+    echo '[SimpleMulti] ' .. v:exception
+    return false
+  endtry
+  return Refine(state, ranges, preferred)
 enddef
 
 # Keep one span per selected row. A vertical cursor also identifies a row.
@@ -1028,15 +1114,24 @@ def CheckRanges(source: list<dict<any>>, pattern: string = '',
   var row = 0
   var text = ''
   var size = 0
+  var base = 0
   var stop = 0
   for item in source
     if item.lnum != row
       row = item.lnum
       text = getline(row)
       size = strlen(text)
+      base = 0
+      stop = 0
+    elseif stop > 8192 && stop >= size - stop
+      # Vim9 can copy the entire string for each strpart(). Retire a
+      # large, validated prefix when it halves the remaining input.
+      text = strpart(text, stop)
+      base += stop
+      size -= stop
       stop = 0
     endif
-    var start = item.col - 1
+    var start = item.col - 1 - base
     # stop is a validated character boundary. Pass only the gap or match
     # plus the next codepoint to Boundary(). Copying and walking from byte
     # zero for every endpoint rescanned a long CJK prefix up to 2,000 times.
@@ -1452,6 +1547,8 @@ def SelectedText(ordered: list<dict<any>>): list<string>
   var rows: list<string> = []
   var lnum = 0
   var text = ''
+  var first = 1
+  var limit = 8193
   for item in ordered
     if item.length == 0
       return []
@@ -1459,8 +1556,20 @@ def SelectedText(ordered: list<dict<any>>): list<string>
     if lnum != item.lnum
       lnum = item.lnum
       text = getline(lnum)
+      first = 1
+      limit = 8193
     endif
-    add(rows, strpart(text, item.col - 1, item.length))
+    # Avoid measuring the line on the short path. Like CheckRanges(),
+    # drop a consumed prefix only when it halves the remaining text.
+    if item.col > limit
+      limit = first + strlen(text) / 2
+      if item.col >= limit
+        text = strpart(text, item.col - first)
+        first = item.col
+        limit = first + 8192
+      endif
+    endif
+    add(rows, strpart(text, item.col - first, item.length))
   endfor
   return rows
 enddef

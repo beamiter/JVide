@@ -105,6 +105,8 @@ for [key, name] in items({
     'gV': 'git_pick_diff',
     'x+': 'multi_increment',
     'x-': 'multi_decrement',
+    'xE': 'multi_extract',
+    'xS': 'multi_split',
     'cF': 'edit_sort_field',
     'cG': 'edit_sort_field_desc',
     'gK': 'git_pick_log',

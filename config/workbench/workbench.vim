@@ -800,18 +800,23 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
         var origin = [win_getid(), bufnr(), bufname(), b:changedtick, line('.'), col('.')]
         # A selection can change without changing text. SimpleMulti increments
         # the revision even if the user restores the same spans before Enter.
+        var selection_prompt = entry.scope ==# 'selection-edit-text'
         var revision = get(b:, 'simplemulti_revision', 0)
         var value = input(entry.prompt .. ' ')
         if empty(value)
           return false
         endif
         if origin !=# [win_getid(), bufnr(), bufname(), b:changedtick, line('.'), col('.')]
-            || (action ==# 'simple_multi_filter' && revision != get(b:, 'simplemulti_revision', 0))
+            || (selection_prompt && revision != get(b:, 'simplemulti_revision', 0))
             || empty(AvailableActions([entry]))
           throw '[JVide] 输入期间源文件或选区已变化，请重新执行'
         endif
-        if action ==# 'simple_multi_filter'
-          if !call(entry.handler, [value])
+        if selection_prompt
+          var args: list<any> = [value]
+          if get(entry, 'bang', '') ==# '!'
+            add(args, true)
+          endif
+          if !call(entry.handler, args)
             return false
           endif
         else

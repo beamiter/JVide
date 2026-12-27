@@ -217,22 +217,57 @@ positional paths and implies --tui. Layout options still work. Directories
 and control characters in names are unsupported. Split very large lists
 into batches to stay within the system command-line limit.
 
-To open ripgrep matches in terminal Vim, try: >
+                                                       *jvide-search*
+Search the current directory or import an existing ripgrep result in
+terminal Vim. For example >
+    jvide --grep TODO --grep FIXME --word-regexp --type py
+    jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
+    jvide --grep TODO --changed-lines --staged
     rg --json 'TODO|FIXME' src | jvide --rg-json -
-    jvide --rg-json matches.jsonl
+    jvide --rg-json matches.jsonl --glob '*.py' --exclude-glob 'test_*'
 <
+Use --path and --exclude-path for literal names. Use --glob and
+--exclude-glob for case-sensitive patterns. These filters work with
+--grep, --rg-json and --git-changes. A bare name matches at any depth.
+Patterns with a slash start at the launch directory. Use ** as a full
+path component to match zero or more directories. Exclusions win.
+Direct searches apply the filters before reading file contents.
+
+To limit a search or import to Git changes, choose one of the following.
+See |jvide-git-changes| for --base, --merge-base and index options.
+
+  --changed-files  Search entire changed files, including unchanged lines
+                   and pure renames. --staged selects names from the index.
+                   Hits still refer to current worktree contents, including
+                   unstaged edits. Up to 50000 candidate paths.
+  --changed-lines  Keep hits entirely within one run of added or edited
+                   lines. With --staged these lines must map unambiguously
+                   to the worktree. Up to 50000 added runs.
+
+Both modes check the selected lines on disk before opening Vim, with a
+64 MiB verification limit. Add --include-untracked to search new files
+as well, except with --staged.
+
 Each match becomes an argument, including repeated hits on a line.
 Multiline matches start at the first matching byte. Inverted matches
 use column 1. Use line numbers and newline-delimited UTF-8 text, without
-rg --null-data. Paths are literal and must exist. Run in the original
+rg --null-data. Selected paths must exist. Run in the original
 working directory and repeat the search if the files have changed.
 Input is limited to 1 MiB per event, 64 MiB total and 5000 locations.
 System argument limits still apply. Layout options work as below.
 Use |:JVideArgs| to return to a match after :next has visited it.
 
+In a direct local terminal, press F4 in |:JVideArgs| to select verified
+single-line hits in the focused file. With the api_ query above, press
+Space xE and enter ^api_\zs\w\+$ to select just the suffixes. Space xS
+splits selections at a pattern. Space xU restores the previous selections.
+See |:SimpleMultiExtract|. To switch whole words on or off during live
+grep in Vim, press CTRL-] in |:SimpleFinderIGrep|.
+
                                                       *jvide-git-changes*
 Review tracked changes from anywhere in a Git worktree. For example: >
     jvide --git-changes
+    jvide --git-changes --glob '*.rs' --exclude-glob 'generated/**'
     jvide --git-changes --unstaged --path src --exclude-path src/generated
     jvide --git-changes --path src --path README.org
     jvide --git-changes --base HEAD~1

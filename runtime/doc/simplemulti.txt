@@ -3,6 +3,7 @@
 *:SimpleMultiNext*             Select current/next word occurrence.
 *:SimpleMultiAll*              Select every exact occurrence.
 *:SimpleMultiSearch* [pat]    Select matches in the buffer or a line range.
+|:SimpleMultiExtract|          Select matches or fields inside the selections.
 *:SimpleMultiSkip*             Move the primary to the next unselected match.
 *:SimpleMultiFocusNext*        Cycle forward through selections, with count.
 *:SimpleMultiFocusPrev*        Cycle backward through selections, with count.
@@ -116,6 +117,38 @@ with the first g:simplemulti_preview_lines source lines (default 4, maximum
         is limited to the surviving selections.
         Example: :SimpleMultiFilter! ^test_
 
+                                                     *:SimpleMultiExtract*
+:SimpleMultiExtract[!] {pattern}
+        Select every non-overlapping match inside each active selection.
+        Use |:SimpleMultiFilter| to keep whole selections. Anchors ^ and $
+        refer to each selection, even when several are on the same line.
+        For example, turn api_get and api_put into api_GET and api_PUT >
+                :SimpleMultiSearch api_\w\+
+                :SimpleMultiExtract ^api_\zs\w\+$
+                :SimpleMultiTransform upper
+<
+        Add ! to split at the matches. Each nonempty piece between, before
+        or after delimiters becomes a selection. A selection without a
+        delimiter stays whole. To number fields inside brackets, leaving
+        empty fields and commas untouched, use >
+                :SimpleMultiSearch \[\zs[^]]\+\ze\]
+                :SimpleMultiExtract! ,
+                :SimpleMultiNumber
+<
+        The first result in the old primary selection becomes primary if
+        possible. |:SimpleMultiAll| stays within the new set. Extraction
+        leaves text, cursor and registers unchanged. |:SimpleMultiUndo|
+        restores the previous set before an edit.
+
+        Pattern rules follow |:SimpleMultiSearch|. Invalid or zero-width
+        matches, split characters, insertion cursors and an empty result
+        leave the set unchanged. Even adjacent delimiters must respect
+        boundaries such as flag pairs and dependent vowel signs.
+        Both the number of matches and the number
+        of resulting selections must fit g:simplemulti_max_selections.
+        Use ,\+ to treat consecutive commas as a single delimiter.
+        simplemulti#Extract({pattern} [, {invert}]) returns true on success.
+
                                                         *:SimpleMultiLines*
 :SimpleMultiLines[!]
         Select one span per line containing a selection or vertical cursor.
@@ -180,10 +213,10 @@ keys. Example for copying distinct matching lines to register a >
     multiple matches on the same row. Diagnostics also require the exact
     buffer version. Every in-scope span must be valid, even if excluded
     by the pattern. Stale lines, duplicates, overlaps, incomplete entries
-    and split characters (including joined emoji and skin-tone modifiers)
-    cancel the import. An invalid pattern, an empty result or too many
-    matches also leave existing selections intact. SimpleMulti exports
-    use |:SimpleMultiFromLoclist|.
+    and split characters (including joined emoji, flag pairs and skin-tone
+    modifiers) cancel the import. An invalid pattern, an empty result or
+    too many matches also leave existing selections intact. SimpleMulti
+    exports use |:SimpleMultiFromLoclist|.
 
     Optional Normal targets are <Plug>(simplemulti-from-quickfix) and
     <Plug>(simplemulti-from-location). The corresponding function

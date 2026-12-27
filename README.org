@@ -51,6 +51,7 @@ jvide --grep 'client.send(' --fixed-strings --ignore-case
 jvide --grep TODO --grep FIXME --word-regexp
 jvide --grep TODO --type py --type rust --max-depth 3
 jvide --grep 'api_\w+' --word-regexp --glob 'src/**/*.py' --exclude-glob 'generated*'
+jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
 jvide --grep http --ignore-case --word-regexp --changed-lines --staged
 jvide --grep TODO --changed-lines --unstaged --include-untracked --path src
 rg --json FIXME src | jvide --rg-json - --changed-lines --base origin/master --merge-base
@@ -59,7 +60,9 @@ jvide --grep 'begin\r?\nfinish' --multiline
 rg --json 'TODO|FIXME' src | jvide --rg-json -
 jvide --rg-json matches.jsonl
 jvide --rg-json matches.jsonl --path src --exclude-path src/generated
+jvide --rg-json matches.jsonl --changed-files --exclude-glob 'test_*'
 jvide --git-changes
+jvide --git-changes --glob '*.rs' --exclude-glob 'generated/**'
 jvide --git-changes --staged --path src
 jvide --git-changes --include-untracked --path src
 jvide --git-changes --unstaged --path src --exclude-path src/generated
@@ -104,7 +107,7 @@ jvide --here README.org
 按文件名模式筛选。指定范围后，=--grep= 先用 ripgrep 列出文件，再搜索入选文件
 的内容。未入选文件的命中不会占用 JSON 输入额度。每种包含条件可重复指定，
 同类任选其一，路径、文件名模式、类型和深度要同时满足，排除项优先。
-这些筛选也适用于 =--changed-lines=，仍遵守忽略规则和隐藏文件设置。
+这些筛选也适用于 =--changed-lines= 和 =--changed-files=，仍遵守忽略规则和隐藏文件设置。
 
 文件名模式区分大小写，请加引号防止 shell 展开。没有斜杠时匹配任意层级的文件名，
 有斜杠时从启动目录开始匹配。单个路径段支持 =*=、=?= 和 =[a-z]=，独立的
@@ -116,6 +119,11 @@ jvide --here README.org
 | 仅当前目录的 Python 文件 | =--glob './*.py'= |
 | src 下的 Python 文件，排除测试文件 | =--glob 'src/**/*.py' --exclude-glob 'test_*'= |
 | 跳过任意层级的生成目录 | =--exclude-glob '**/generated/**'= |
+
+=--rg-json= 和 =--git-changes= 同样支持 =--glob= 和 =--exclude-glob=。
+从子目录启动时，=*.py= 也能匹配审阅列表中其他目录的文件，=**/*.py= 只匹配
+当前目录及其子目录。Git 审阅按新文件名筛选，排除的文件不会参与暂存行映射
+或未跟踪文件内容核对。=--type=、=--max-depth= 和 =--hidden= 等遍历选项仅用于直接搜索。
 
 也可用 =--rg-json= 导入已有的 ripgrep 搜索结果。两种方式都为每处匹配保留
 一个位置，同一行出现多次也能分别跳转。跨行匹配定位到起点，列号按 UTF-8
@@ -132,17 +140,30 @@ jvide --here README.org
 文件，请重新搜索。未入选的匹配也会校验行号和匹配范围。每条 JSON 记录最多
 1 MiB，全部输入最多 64 MiB。筛选后最多 5,000 个位置，仍受系统参数长度限制。
 
-在 Git 仓库中给 =--grep= 或 =--rg-json= 加上 =--changed-lines=，可以只查本次改动
-中的匹配。默认比较 =HEAD= 和磁盘上的工作树。只要一行有改动，整行都可命中。
+在 Git 仓库中，用 =--changed-files= 或 =--changed-lines= 限定 =--grep= 或
+=--rg-json= 的范围。两者任选其一，默认比较 =HEAD= 和磁盘上的工作树。
+
+| 目标 | 命令 |
+|-
+| 在改动过的文件里找所有调用点 | =jvide --grep 'send\(' --changed-files= |
+| 在暂存过的文件里检查当前所有待办项 | =jvide --grep TODO --changed-files --staged= |
+| 仅检查暂存的新增或修改行 | =jvide --grep TODO --changed-lines --staged= |
+
+=--changed-files= 仅向 Git 取文件名，支持纯重命名和只删过几行的文件。
+即使使用 =--staged=，也只按暂存区选择文件名，搜索和定位都以磁盘上的当前内容为准。
+文件里尚未暂存的文字也会命中。跳过已删除的文件和符号链接。
+路径和文件名筛选后最多处理 50,000 个候选文件。打开前会核对命中行，读取量另限 64 MiB。
+
+=--changed-lines= 只查改动行。只要一行有改动，整行都可命中。
 跨行匹配必须完全落在同一个新增或修改块内，纯删除旁的行不会因此入选。
 可搭配下表中的 Git 比较选项。例如用 =--staged= 查已暂存的行，或用
 =--unstaged --include-untracked= 连同新文件一起查未暂存的行。
 
-=--grep TODO --changed-lines= 从当前目录向下搜索，先用 ripgrep 列出符合忽略规则、
+两种模式下，=--grep= 都从当前目录向下搜索，先用 ripgrep 列出符合忽略规则、
 文件类型和深度要求的路径，再搜索其中符合路径条件的改动文件。列出文件另限 20 秒。
 导入 =--rg-json= 时仍在原搜索目录运行，仅核对搜索结果涉及的暂存文件或未跟踪文件。
-两种方式都要求路径筛选范围在仓库内，
-最多处理 50,000 个新增或修改块。直接搜索最多收集 50,000 个未跟踪候选文件。
+路径筛选范围须在仓库内。=--changed-lines= 最多处理 50,000 个新增或修改块。
+该模式下直接搜索最多收集 50,000 个未跟踪候选文件。
 启动前会从磁盘核对入选的匹配行和所在改动块，读取量合计另限 64 MiB。
 若结果已过期，请重新搜索。搜索和打开结果都不会修改暂存区。
 
@@ -456,12 +477,17 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 | =Space pL= | 将未完成的 Markdown 任务列入位置列表 |
 | =Space mn= / =mp= | 在已打开的缩略图上跳到下一行或上一行标记 |
 | =Space sM= | 只搜索当前文件树标记的文件，优先读取尚未保存的内容 |
+| =Space xE= / =Space xS= | 提取选区内的匹配，或按分隔符把每个选区拆成多段 |
 | =Space qS= | 按来源、错误码、相对路径或消息搜索项目诊断 |
 | =Space pJ= / =pK= | 在同一父章节内跳到下一节或上一节 |
 | =Space pS= / =pY= | 选中或复制当前 Markdown 章节，包含标题和所有子章节 |
 | =Space pH= | 查看当前标题的层级路径 |
 | =Space cI= | 查看光标处的 Unicode 码位和可输入名称 |
 | =Space vK= | 查看当前缓冲区中遮蔽全局快捷键的局部映射 |
+
+在文件树中用空格标记文件，按 =]m= 或 =[m= 循环跳到下一个或上一个可见标记。
+折叠或被过滤的标记仍保留在批量操作中。用 =m= 切换书签，按 =]b= 或 =[b= 跳转。
+这四个跳转键都接受次数，例如 =3]m= 前进三个标记。
 
 想限定查找范围时，先在文件树中标记文件，再按 =Space sM= 输入 Vim 正则。
 用 =:SimpleTreeGrepMarked! a.b= 可以按原文搜索。结果写入 quickfix，超过搜索
@@ -492,6 +518,19 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 =Space xy= 复制到剪贴板，=Space xC= 批量切换注释，=Space xc= 清空。也可以用
 =:SimpleMultiFilter! {pattern}= 剔除匹配项。普通模式下的 =dgc= 和 =ygc=
 分别删除、复制连续的注释块。
+
+若要把 =api_read=、=api_write= 的后缀改成大写，可以执行以下三步。
+
+#+begin_example
+:SimpleMultiSearch api_\w\+
+:SimpleMultiExtract ^api_\zs\w\+$
+:SimpleMultiTransform upper
+#+end_example
+
+第二步也可以按 =Space xE= 输入同一条 Vim 正则。每个选区独立匹配，结果是
+=api_READ= 和 =api_WRITE=。要按逗号拆分已有选区，按 =Space xS= 输入
+=,\+=，或执行 =:SimpleMultiExtract! ,\+=。只选择非空片段，分隔符留在原位。
+提取和拆分都只改变选区。按 =Space xU= 恢复上一次选区，编辑后按 =u= 撤销正文修改。
 
 按 =Space sb= 搜索未保存的文本，在结果中按 =Ctrl-B=，即可选中焦点缓冲区内
 的匹配项。可以先用 Tab 标记同一缓冲区的几行。如果搜索后文本发生变化，或某行
@@ -2767,6 +2806,16 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 加 =!= 从位置列表读取，例如 =:SimpleMultiFromQuickfix! ^FIXME$=。
 筛选使用 Vim 正则，保留原列表。只有筛选留下的匹配占用多选名额。
 
+在 =:SimpleFinderIGrep= 或 =:SimpleFinderGrep= 中按 =Ctrl-]= 切换整词搜索。
+显示 =[word]= 时，搜索 =TODO= 会跳过 =TODO_LIST=，保留 =TODO:=。整词模式可以
+搭配 =Ctrl-R= 切换正则、=Ctrl-A= 切换大小写，=Ctrl-B= 和导出列表沿用精确匹配。
+如需默认启用，在 =~/.vimrc.before= 加 ~let g:simplefinder_word_regexp = 1~。
+远程整词搜索需要远端安装 =rg=。本地更新旧后端后请执行 =:JVideBuild= 并重启 Vim。
+
+在大型项目的 =:SimpleFinderFiles= 中连续输入普通英文文件名时，后端会复用同一份
+文件列表上一次的全部匹配，包含没有显示在第一页的路径。文件列表更新、扩大查询范围
+或输入特殊匹配符时会重新检索完整列表。
+
 使用 =:SimpleFinderIGrep= 搜索本地磁盘时，=Ctrl-B= 多选和结果导出还支持
 前 256 条长度为 513 到 4096 字节的命中行，面板外的匹配也会一并核对。
 超出这两项限制或单行超过 64 处匹配时，只能跳转。旧后端和远程 ripgrep 的
@@ -3595,6 +3644,15 @@ VIMRC_TEST_SYMBOLS=1 python3 -B test/terminal_bridge.py TerminalBridge.test_live
 #+begin_src sh
 VIMRC_SKIP_UPDATE_CHECK=1 vim -Nu .vimrc -n -i NONE -es \
   -S test/workbench_benchmark.vim
+#+end_src
+
+单独测量文件树和长行多选时，从已构建的仓库根目录运行以下命令。
+脚本在临时目录创建 8 个目录和 4,000 个文件，输出标记 12 次和跳书签 100 次的
+单次平均毫秒数，以及标记期间复用和重建的子树数。=selection_texts_ms= 是读取
+3 MB 中文前缀后 1,000 个选区原文的 11 次中位耗时，不含创建选区和绘制时间。
+
+#+begin_src sh
+vim -Nu NONE -n -i NONE -es -S test/navigation_benchmark.vim
 #+end_src
 
 检查内容包括：

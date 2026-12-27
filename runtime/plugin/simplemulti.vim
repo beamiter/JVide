@@ -36,6 +36,7 @@ enddef
 command! -range SimpleMultiNext call <SID>Select(<range> != 0, v:false)
 command! -range SimpleMultiAll call <SID>Select(<range> != 0, v:true)
 command! -bang -nargs=+ SimpleMultiFilter simplemulti#Filter(<q-args>, '<bang>' ==# '!')
+command! -bang -nargs=+ SimpleMultiExtract simplemulti#Extract(<q-args>, '<bang>' ==# '!')
 command! -bang SimpleMultiLines simplemulti#Lines('<bang>' ==# '!')
 command! -bang SimpleMultiUnique simplemulti#Unique('<bang>' ==# '!')
 command! SimpleMultiLoclist simplemulti#Loclist()

@@ -31,6 +31,7 @@ command! -bang SimpleEditSortField g:descending = <bang>0 ? 'desc' : 'asc'
 command! SimpleCopyPaste echo 'paste'
 command! SimpleFinderGrepBuffers echo 'grep'
 command! SimpleMultiFilter echo 'filter'
+command! -bang SimpleMultiExtract echo 'extract'
 command! SimpleMultiUnique echo 'unique'
 command! SimpleMultiLines echo 'lines'
 command! SimpleCommentSelections echo 'comment'
@@ -69,7 +70,7 @@ unlet g:simpleremote_workspace
 writefile(['vim9script', 'g:finder_loaded = true', 'export def GrepBuffers(pattern: string)',
   '  g:finder_pattern = pattern', 'enddef'], TMP .. '/autoload/simplefinder.vim')
 for name in ['start_sessions', 'git_pick_status', 'markdown_tasks', 'edit_unicode',
-    'multi_filter', 'multi_comment', 'multi_linked', 'tree_marked']
+    'multi_filter', 'multi_extract', 'multi_split', 'multi_comment', 'multi_linked', 'tree_marked']
   assert_false(Has(name), name)
 endfor
 command! SimpleFinderFiles echo 'files'
@@ -117,6 +118,9 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   'export def CompleteTransform(lead: string, cmd: string, pos: number): list<string>',
   "  return get(g:, 'transforms', [])", 'enddef',
   'export def Filter(query: string): bool', '  g:filter_pattern = query',
+  '  return true', 'enddef',
+  'export def Extract(query: string, invert: bool = false): bool',
+  '  g:extraction = [query, invert]',
   '  return true', 'enddef'], TMP .. '/autoload/simplemulti.vim')
 writefile(['vim9script', 'export def MarkedCount(): number',
   '  return 1', 'enddef', 'export def FilterSource(): string',
@@ -159,7 +163,7 @@ assert_false(exists('g:aligned'))
 &l:undolevels = saved_undo
 assert_true(Has('multi_number'))
 assert_true(Has('edit_align'))
-for name in ['multi_filter', 'multi_unique', 'multi_loclist', 'multi_upper', 'multi_swapcase']
+for name in ['multi_filter', 'multi_extract', 'multi_split', 'multi_unique', 'multi_loclist', 'multi_upper', 'multi_swapcase']
   assert_false(Has(name), name)
 endfor
 b:selections = {count: 3}
@@ -198,27 +202,35 @@ assert_true(Has('multi_unique'))
 assert_true(Has('multi_comment'))
 feedkeys(":VimrcAction simple_multi_filter\<CR>needle\<CR>", 'xt')
 assert_equal('needle', get(g:, 'filter_pattern', ''))
+feedkeys(":VimrcAction simple_multi_extract\<CR>中\\zs.*|let g:injected=1\<CR>", 'xt')
+assert_equal(['中\zs.*|let g:injected=1', false], get(g:, 'extraction', []))
+assert_false(exists('g:injected'))
+feedkeys(":VimrcAction simple_multi_split\<CR>_\\+\<CR>", 'xt')
+assert_equal(['_\+', true], get(g:, 'extraction', []))
 # An input mapping can replace the active set without editing the buffer.
 def ChangeSelections(): string
-  b:simplemulti_revision = 1
+  b:simplemulti_revision = get(b:, 'simplemulti_revision', 0) + 1
   return 'stale'
 enddef
 cnoremap <expr> <F6> <SID>ChangeSelections()
-feedkeys("\<F6>\<CR>", 't')
-try
-  g:VimrcWorkbenchAction('simple_multi_filter')
-  assert_report('a selection change during input must cancel the action')
-catch /输入期间源文件或选区已变化/
-endtry
+for action in ['simple_multi_filter', 'simple_multi_split', 'simple_multi_extract']
+  feedkeys("\<F6>\<CR>", 't')
+  try
+    g:VimrcWorkbenchAction(action)
+    assert_report('a selection change during input must cancel ' .. action)
+  catch /输入期间源文件或选区已变化/
+  endtry
+endfor
 cunmap <F6>
 assert_equal('needle', g:filter_pattern)
+assert_equal(['_\+', true], g:extraction)
 setlocal readonly
 assert_true(Has('multi_loclist'))
 assert_false(Has('multi_lower'))
 assert_true(Has('highlight_symbol'))
 assert_true(Has('markdown_tasks'))
 for name in ['multi_references', 'multi_comment', 'multi_filter', 'multi_lines', 'multi_unique', 'edit_unicode', 'pairs_change',
-    'markdown_toggle_task', 'copy_paste']
+    'multi_extract', 'multi_split', 'markdown_toggle_task', 'copy_paste']
   assert_false(Has(name), name)
 endfor
 setlocal noreadonly

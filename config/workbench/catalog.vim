@@ -246,6 +246,8 @@ export const ACTIONS = [
   {id: 'simple_pairs_unwrap', command: 'SimplePairsUnwrap', label: '移除外层括号或引号', title: 'Remove enclosing pair', scope: 'pairs', prompt: '要移除的符号', handler: 'simplepairs#Rewrap'},
   {id: 'simple_multi_search', command: 'SimpleMultiSearch', label: '多选上次搜索的匹配', title: 'Select last search matches', scope: 'last-search'},
   {id: 'simple_multi_filter', command: 'SimpleMultiFilter', label: '按模式筛选多选内容', title: 'Filter selections by pattern', scope: 'selection-edit-text', prompt: '保留匹配项（Vim 正则）', handler: 'simplemulti#Filter'},
+  {id: 'simple_multi_extract', command: 'SimpleMultiExtract', label: '提取各选区内的匹配', title: 'Extract matches within selections', scope: 'selection-edit-text', prompt: '提取匹配部分（Vim 正则）', handler: 'simplemulti#Extract'},
+  {id: 'simple_multi_split', command: 'SimpleMultiExtract', bang: '!', label: '按分隔符拆分选区', title: 'Split selections by pattern', scope: 'selection-edit-text', prompt: '分隔符（Vim 正则）', handler: 'simplemulti#Extract'},
   {id: 'simple_multi_copy', command: 'SimpleCopySelections', label: '复制多选内容到剪贴板', title: 'Copy selections to clipboard', scope: 'selections'},
   {id: 'simple_multi_comment', command: 'SimpleCommentSelections', label: '切换多选行的注释', title: 'Toggle comments on selected lines', scope: 'selection-comment'},
   {id: 'simple_multi_next_focus', command: 'SimpleMultiFocusNext', label: '聚焦下一处多选', title: 'Focus next selection', scope: 'selections'},
