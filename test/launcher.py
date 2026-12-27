@@ -328,6 +328,61 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertEqual(json.loads(saved.read_bytes())["items"][0][2:5], [7, 1, 0])
             self.assertEqual(self.invoke("--review-from", saved), self.invoke(*search))
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_review_summary_counts_covered_lines_without_disclosing_source_text(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        self.source.write_bytes("文 hit hit\r\nBEGIN\r\nEND\r\nsecret".encode())
+        flags = ("--grep", "hit|BEGIN\\r?\\nEND", "--multiline")
+        original = self.exported("--print-review", *flags)
+        summary = self.exported("--print-summary", *flags)
+        counts = dict(items=3, positions=3, start_lines=2, repeated_lines=1, covered_lines=3, deletion_anchors=0)
+        self.assertEqual(json.loads(summary), dict(format="jvide-summary-1", kind="search",
+                                                  totals=dict(files=1, **counts),
+                                                  files=[dict(path=self.source.name, **counts)]))
+        self.assertEqual(summary, self.exported("--review-from", "-", "--print-summary", payload=original))
+        self.assertIn(b"review", self.exported("--review-from", "-", "--print-summary", payload=summary, status=2))
+        self.assertEqual(self.exported("--print-summary", "--grep", "absent", status=1), b"")
+        self.source.write_bytes(self.source.read_bytes().replace(b"secret", b"edited"))
+        self.assertIn(b"stale", self.exported("--print-summary", "--review-from", "-", "--items", "1",
+                                              payload=original, status=2))
+
+    def test_review_summary_uses_the_final_order_and_verifies_excluded_paths(self):
+        other = self.cwd / os.fsdecode(b"a:\xff")
+        other.write_text("one\n")
+        a = self.match_event(self.source, 1, 0, 1)
+        b = self.match_event(self.source, 1, 0, 3)
+        c = self.match_event(self.source, 2, 3, 6)
+        event = json.loads(self.match_event(other, 1, 1, 2))
+        event["data"]["path"] = {"bytes": base64.b64encode(os.fsencode(other.name)).decode("ascii")}
+        d = json.dumps(event).encode("ascii") + b"\n"
+        data = b"".join([a, d, b, c, d])
+        direct = self.exported("--print-summary", "--rg-json", "-", payload=data)
+        original = self.exported("--print-review", "--rg-json", "-", payload=data)
+        self.assertEqual(direct, self.exported("--print-summary", "--review-from", "-", payload=original))
+        value = json.loads(direct)
+        self.assertEqual([row["path"] for row in value["files"]], [self.source.name, other.name])
+        self.assertEqual(value["totals"], dict(files=2, items=5, positions=3, start_lines=3,
+                                               repeated_lines=2, covered_lines=3, deletion_anchors=0))
+        saved = self.home / "review"
+        saved.write_bytes(original)
+        pair = ("--review-from", saved, "--review-from", "-", "--review-op", "intersect")
+        args = (*pair, "--unique-items", "--sort-review", "asc", "--slice-by", "file", "--slice=-2:",
+                "--limit-per-file", "1")
+        result = json.loads(self.exported("--print-summary", *args, payload=original))
+        self.assertEqual([row["path"] for row in result["files"]], [other.name, self.source.name])
+        self.assertEqual(result["totals"], dict(files=2, items=2, positions=2, start_lines=2,
+                                                repeated_lines=0, covered_lines=2, deletion_anchors=0))
+        self.assertEqual(self.exported("--print-summary", "--review-from", saved, "--slice", "6", status=1), b"")
+        other.write_text("stale\n")
+        self.assertIn(b"stale", self.exported("--print-summary", "--review-from", saved, "--items", "1", status=2))
+
+    def test_review_summary_excludes_editor_options_and_other_exports(self):
+        for extra in ((), ("--git-changes", "--print-locations"), ("--rg-json", "-", "--print-review"),
+                      ("--git-changes", "--print-paths"), ("--grep", "x", "--tui"),
+                      ("--review-from", "snapshot.json", "--doctor"), ("--git-changes", "--tabs")):
+            self.assertIn(b"--print-summary", self.exported("--print-summary", *extra, status=2))
+        self.assertIn(b"--null", self.exported("--print-summary", "--grep", "hit", "-0", status=2))
+
     def test_review_merge_remaps_files_and_exports_only_selected_items(self):
         second = self.cwd / " 文件:3"
         second.write_text("one\n")
@@ -654,6 +709,13 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertEqual([row[:5] for row in json.loads(path.read_bytes())["items"]], [[0, 1, 1, count, 0]])
 
         args = ("--review-from", wide, "--review-from", short, "--review-from", wide, "--review-from", deleted)
+        summary = json.loads(self.exported("--print-summary", *args))
+        self.assertEqual(summary["kind"], "git")
+        self.assertEqual(summary["totals"], dict(files=1, items=4, positions=1, start_lines=1,
+                                                 repeated_lines=1, covered_lines=2, deletion_anchors=1))
+        anchor = self.exported("--print-summary", "--git-changes", "--base", deleted.name)
+        self.assertEqual(anchor, self.exported("--print-summary", *args, "--slice=-1"))
+        self.assertEqual(json.loads(anchor)["totals"]["covered_lines"], 0)
         self.assertEqual(self.exported("--print-review", *args, "--slice-by", "position", "--slice=-1"),
                          deleted.read_bytes())
         self.assertEqual(self.exported("--print-review", *args, "--slice-by", "item", "--slice", "2"),
@@ -679,6 +741,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.git("add", "--all")
         self.git("commit", "-qm", "base")
         self.assertEqual(self.exported("--print-review", "--git-changes", status=1), b"")
+        self.assertEqual(self.exported("--print-summary", "--git-changes", status=1), b"")
         self.source.write_text("edit\nkeep\nlast\n")
         (self.cwd / "empty").write_text("")
         self.git("add", "--update")

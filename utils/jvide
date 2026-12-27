@@ -26,6 +26,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --print-locations > review.locations
     jvide --locations-from review.locations
     jvide --grep TODO --print-review > review.json
+    jvide --review-from review.json --repeated-by line --print-summary
+    jvide --git-changes --staged --print-summary
     jvide --review-from review.json
     jvide --review-from review.json --lines 50: --limit-per-file 10
     jvide --review-from a.json --review-from b.json --unique-by line --sort-review asc --print-review
@@ -106,7 +108,10 @@ Use odd, even, a nonzero index or FIRST:LAST[:STEP] (1-based, inclusive).
 Negative indices count from the end. Use = for negative ranges, e.g.
 --slice-by file --slice=-2: for the last two results of each file.
 Per-file paging comes last. Export with --print-review, --print-locations or
---print-paths. Combined inputs share the same size and item limits.
+--print-paths. Use --print-summary to check totals and per-file counts as
+JSON before opening. Repeated lines count distinct starting lines with at
+least two records. Covered lines count the union of the source ranges,
+excluding pure deletion anchors. Combined inputs share the same limits.
 Use --grep for a case-sensitive ripgrep regex in the current directory.
 Repeat --grep to match any pattern in one search. All search options
 apply to every pattern. With --multiline use \n for a line break or
@@ -1318,8 +1323,7 @@ class ReviewFile:
             raise stale
 
 
-def verify_review(paths, items, git, expected=None):
-    option = "--review-from" if expected is not None else "--print-review"
+def verify_review(paths, items, git, expected=None, option="--review-from"):
     reviews = {}
     for i, name in enumerate(paths):
         if (not isinstance(name, str) or len(os.fsencode(name)) > PATH_BYTES or os.fsdecode(os.fsencode(name)) != name
@@ -1353,7 +1357,7 @@ def verify_review(paths, items, git, expected=None):
     return reviews
 
 
-def write_review(files, counts, metadata):
+def write_review(files, counts, metadata, option):
     if not files:
         raise SystemExit(1)
     git = counts is not None
@@ -1369,16 +1373,44 @@ def write_review(files, counts, metadata):
             count, digest = int(token[:6], 16), token[6:]
             length = int(metadata["JVIDE_MATCH_LENGTHS"][i * 6:(i + 1) * 6], 16)
         items.append([index, line, column, count, length, digest])
-    reviews = verify_review(list(names), items, git)
+    reviews = verify_review(list(names), items, git, option=option)
     files = [[name, entry.digest.hexdigest()] for name, entry in zip(names, reviews.values())]
-    emit_review(files, items, git)
+    emit_review(files, items, git, option)
 
 
-def emit_review(files, items, git):
-    data = {"format": "jvide-review-1", "kind": "git" if git else "search", "files": files, "items": items}
+def review_summary(files, items, kind):
+    # Each key is a verified file identity. Preserve first appearance in
+    # the final selection even when several inputs interleave their rows.
+    groups = {}
+    for item in items:
+        groups.setdefault(item[0], []).append(item)
+    totals = Counter(files=len(groups))
+    paths = []
+    for index, rows in groups.items():
+        starts = Counter(row[1] for row in rows)
+        spans = [(row[1], row[1] + row[3]) for row in rows if row[3]]
+        stats = {
+            "items": len(rows),
+            "positions": len({(row[1], row[2]) for row in rows}),
+            "start_lines": len(starts),
+            "repeated_lines": sum(n > 1 for n in starts.values()),
+            "covered_lines": sum(end - start for start, end in merged_lines(spans)),
+            "deletion_anchors": len(rows) - len(spans),
+        }
+        totals.update(stats)
+        paths.append({"path": files[index][0], **stats})
+    return {"format": "jvide-summary-1", "kind": kind, "totals": totals, "files": paths}
+
+
+def emit_review(files, items, git, option):
+    kind = "git" if git else "search"
+    if option == "--print-summary":
+        data = review_summary(files, items, kind)
+    else:
+        data = {"format": "jvide-review-1", "kind": kind, "files": files, "items": items}
     encoded = json.dumps(data, separators=(",", ":")).encode("ascii") + b"\n"
     if len(encoded) > PATH_LIST_BYTES:
-        raise ValueError("--print-review exceeds 8 MiB")
+        raise ValueError(f"{option} exceeds 8 MiB")
     sys.stdout.buffer.write(encoded)
 
 
@@ -1560,7 +1592,7 @@ def select_review(args, scope, files, rows, verified):
     if scope.window is not None:
         selected = [item for item in selected if scope.window.take(verified[item[0]])]
     if not selected:
-        if args.print_paths or args.print_locations or args.print_review:
+        if args.export:
             raise SystemExit(1)
         raise ValueError("--review-from selected no locations")
     return selected
@@ -1571,7 +1603,7 @@ def export_review_subset(files, items, git):
     # a stale range a new file digest if the user edited an unrelated line.
     indices = {}
     selected = [[indices.setdefault(index, len(indices)), *rest] for index, *rest in items]
-    emit_review([files[i] for i in indices], selected, git)
+    emit_review([files[i] for i in indices], selected, git, "--print-review")
 
 
 def review_arguments(verified, items, git):
@@ -1758,7 +1790,7 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
                     continue
                 if len(hunks) >= 50000:
                     raise ValueError("--changed-lines exceeds 50000 Git hunks; narrow the paths")
-            elif args.print_paths or scope.window is not None or scope.lines is not None:
+            elif args.export == "--print-paths" or scope.window is not None or scope.lines is not None:
                 if len(hunks) >= 50000:
                     raise ValueError("--git-changes exceeds 50000 Git hunks, narrow the paths")
             elif len(hunks) >= LOCATION_COUNT:
@@ -1815,9 +1847,9 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
         hunks = list(filter(scope.lines.accepts_hunk, hunks))
     if scope.window is not None:
         hunks = [h for h in hunks if scope.window.take(h[0])]
-    if not args.print_paths and len(hunks) > LOCATION_COUNT:
+    if args.export != "--print-paths" and len(hunks) > LOCATION_COUNT:
         raise ValueError("--git-changes found more than 5000 locations")
-    if not hunks and not (args.print_paths or args.print_locations or args.print_review):
+    if not hunks and not args.export:
         kind = "text" if args.include_untracked else "tracked text"
         raise ValueError(f"--git-changes found no {kind} changes to open")
     return hunks
@@ -2086,12 +2118,12 @@ def main():
     parser.add_argument("-0", "--null", action="store_true",
                         help="separate entries in file and path lists with NUL instead of newlines")
     export = parser.add_mutually_exclusive_group()
-    export.add_argument("--print-paths", action="store_true",
-                        help="print unique paths from search results, Git changes or reviews and exit")
-    export.add_argument("--print-locations", action="store_true",
-                        help="print every PATH:LINE:BYTE from search results, Git changes or reviews and exit")
-    export.add_argument("--print-review", action="store_true",
-                        help="save search or Git ranges and worktree checksums as JSON and exit")
+    for option, help_text in (
+            ("--print-paths", "print unique paths from search results, Git changes or reviews and exit"),
+            ("--print-locations", "print every PATH:LINE:BYTE from search results, Git changes or reviews and exit"),
+            ("--print-review", "save search or Git ranges and worktree checksums as JSON and exit"),
+            ("--print-summary", "print totals and per-file counts for the verified results as JSON and exit")):
+        export.add_argument(option, dest="export", action="store_const", const=option, help=help_text)
     parser.add_argument("--lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
                         help="keep matches or Git hunks contained in these lines (repeatable)")
     parser.add_argument("--exclude-lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
@@ -2132,14 +2164,11 @@ def main():
         parser.error("--locations-from cannot be combined with --literal")
     if args.review_from is not None and args.literal:
         parser.error("--review-from reads JSON and cannot be combined with --literal")
-    if args.print_paths or args.print_locations or args.print_review:
-        option = "--print-review"
-        if not args.print_review:
-            option = "--print-paths" if args.print_paths else "--print-locations"
+    if args.export:
         if not filterable:
-            parser.error(f"{option} requires --grep, --rg-json, --git-changes or --review-from")
+            parser.error(f"{args.export} requires --grep, --rg-json, --git-changes or --review-from")
         if args.layout or args.mode or args.host or args.doctor or args.setup_debug or args.at is not None:
-            parser.error(f"{option} cannot be combined with editor or utility options")
+            parser.error(f"{args.export} cannot be combined with editor or utility options")
     if args.change_mode and not search:
         parser.error(f"{args.change_mode} requires --grep or --rg-json")
     if args.change_context is not None:
@@ -2192,7 +2221,7 @@ def main():
     if stdin_count > 1:
         parser.error("Only one input may read stdin (-)")
     if args.null and not (args.files_from is not None or args.locations_from is not None
-                          or path_lists or args.print_paths or args.print_locations):
+                          or path_lists or args.export in ("--print-paths", "--print-locations")):
         parser.error("--null needs a file, path or location list")
     if input_source is not None or filterable:
         if (args.mode not in (None, "tui") or args.host or args.paths
@@ -2202,7 +2231,7 @@ def main():
         args.mode = "tui"
         try:
             changes = matches = replay = None
-            output = PathOutput(args.null) if args.print_paths else None
+            output = PathOutput(args.null) if args.export == "--print-paths" else None
             load_path_lists(args)
             scope = FileScope(args)
             scan = GrepSearch(args, options, scope) if args.grep is not None else None
@@ -2226,7 +2255,9 @@ def main():
             elif args.review_from:
                 table, rows, git, verified = read_reviews(args.review_from)
                 items = select_review(args, scope, table, rows, verified)
-                if args.print_review:
+                if args.export == "--print-summary":
+                    return emit_review(table, items, git, args.export)
+                if args.export == "--print-review":
                     return export_review_subset(table, items, git)
                 if output is not None:
                     for item in items:
@@ -2243,10 +2274,10 @@ def main():
                         files = read_locations(stream, args.null)
                     else:
                         args.paths = read_paths(stream, args.null)
-            if args.print_locations:
+            if args.export == "--print-locations":
                 return write_locations(files, args.null)
-            if args.print_review:
-                return write_review(files, counts, metadata)
+            if args.export in ("--print-review", "--print-summary"):
+                return write_review(files, counts, metadata, args.export)
             if filterable:
                 if output is not None:
                     return output.write()
