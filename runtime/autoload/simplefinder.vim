@@ -50,6 +50,7 @@ var s_capped: bool = false
 var s_total_exact: bool = true  # false once the daemon stopped counting matches
 var s_stream_id: number = 0     # request whose partial batches are on screen
 var s_regex: bool = false
+var s_word_regexp: bool = false
 var s_case_mode: string = 'smart'   # 'smart' | 'ignore' | 'sensitive'
 var s_hidden: bool = false
 var s_no_ignore: bool = false
@@ -431,6 +432,7 @@ const CONFIG_SPEC: list<dict<any>> = [
   {name: 'hidden', type: v:t_number, flag: true},
   {name: 'no_ignore', type: v:t_number, flag: true},
   {name: 'regex', type: v:t_number, flag: true},
+  {name: 'word_regexp', type: v:t_number, flag: true},
   {name: 'ignore_case', type: v:t_number, flag: true},
   {name: 'smart_case', type: v:t_number, flag: true},
   {name: 'recent_files_max', type: v:t_number, min: 1,
@@ -1536,6 +1538,7 @@ def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = fal
   s_has_session = true
   if !keep_options && !cycling
     s_regex = ConfigFlag('regex', false)
+    s_word_regexp = ConfigFlag('word_regexp', false)
     if ConfigFlag('ignore_case', false)
       s_case_mode = 'ignore'
     elseif ConfigFlag('smart_case', true)
@@ -1664,10 +1667,8 @@ def PanelClose()
     s_debounce_timer = 0
   endif
   CancelRemoteRender()
-  if s_negotiate_timer > 0
-    timer_stop(s_negotiate_timer)
-    s_negotiate_timer = 0
-  endif
+  # Drop the panel request but keep the daemon's handshake deadline.
+  # Resume may reuse that process before it has answered the ping.
   s_deferred = false
   # Cancel running request
   if s_remote_job_id > 0
@@ -1865,6 +1866,9 @@ def PanelRender()
   # Input line and active search flags
   var flags = ''
   if s_mode ==# 'grep' || s_mode ==# 'igrep'
+    if s_word_regexp
+      flags ..= ' [word]'
+    endif
     flags ..= s_regex ? ' [.*]' : ' [txt]'
     if s_case_mode ==# 'smart'
       flags ..= ' [sC]'
@@ -1967,7 +1971,7 @@ def PanelRender()
     help = " \u23ce choose  ^f edit  ^e preview  esc"
   elseif s_mode ==# 'grep' || s_mode ==# 'igrep'
     help = (exists('*simplemulti#SelectRanges') ? ' ^b select' : '')
-      .. ' ^f edit  ^r regex  ^a case  ^o hidden  ^g ignores  ^q qf  ^l loc'
+      .. ' ^] word  ^r regex  ^a case  ^f edit  ^o hidden  ^g ignores  ^q qf  ^l loc'
   elseif s_mode ==# 'buffers'
     help = " \u23ce open  \u21e5 mark  ^f edit  ^d bdelete  ^q qf  ^l loc  esc"
   endif
@@ -3385,6 +3389,12 @@ def SetupMappings()
   nnoremap <silent><buffer> <C-u> <ScriptCmd>PanelHandleKey(0, '<lt>C-u>')<CR>
   nnoremap <silent><buffer> <C-w> <ScriptCmd>PanelHandleKey(0, '<lt>C-w>')<CR>
   nnoremap <silent><buffer> <C-r> <ScriptCmd>PanelHandleKey(0, '<lt>C-r>')<CR>
+  if s_mode ==# 'grep' || s_mode ==# 'igrep'
+    nnoremap <silent><buffer> <C-]> <ScriptCmd>PanelHandleKey(0, '<lt>C-]>')<CR>
+  elseif get(maparg('<C-]>', 'n', false, true), 'buffer', 0)
+      && stridx(maparg('<C-]>', 'n'), 'PanelHandleKey') >= 0
+    nunmap <buffer> <C-]>
+  endif
   nnoremap <silent><buffer> <C-a> <ScriptCmd>PanelHandleKey(0, '<lt>C-a>')<CR>
   nnoremap <silent><buffer> <C-o> <ScriptCmd>PanelHandleKey(0, '<lt>C-o>')<CR>
   nnoremap <silent><buffer> <C-g> <ScriptCmd>PanelHandleKey(0, '<lt>C-g>')<CR>
@@ -3482,6 +3492,7 @@ def PanelHandleKey(winid: number, key: string): bool
     '<C-u>': "\<C-u>",
     '<C-w>': "\<C-w>",
     '<C-r>': "\<C-r>",
+    '<C-]>': "\<C-]>",
     '<C-a>': "\<C-a>",
     '<C-o>': "\<C-o>",
     '<C-g>': "\<C-g>",
@@ -3574,6 +3585,11 @@ def PanelHandleKey(winid: number, key: string): bool
   endif
 
   # Search option toggles
+  if k ==# "\<C-]>" && (s_mode ==# 'grep' || s_mode ==# 'igrep')
+    s_word_regexp = !s_word_regexp
+    DispatchSearch()
+    return true
+  endif
   if k ==# "\<C-r>" && (s_mode ==# 'grep' || s_mode ==# 'igrep')
     s_regex = !s_regex
     DispatchSearch()
@@ -4211,7 +4227,17 @@ def RemoteGrepCommand(pattern: string, force_regex: bool = false,
       && (!force_regex || case_query !=# '')
       && match(force_regex ? case_query : pattern, '\u') < 0)
   add(rg, ignore_case ? '--ignore-case' : '--case-sensitive')
+  var whole_word = s_word_regexp && !force_regex
+  if whole_word
+    add(rg, '--word-regexp')
+  endif
   extend(rg, ['--', pattern, '.'])
+  var run_rg = "if command -v rg >/dev/null 2>&1; then printf '%s\\n' SIMPLEFINDER_RG_JSON; "
+    .. ShellJoin(rg) .. '; status=$?; [ "$status" -le 1 ]; '
+  if whole_word
+    # POSIX grep has no -w. A fallback must never widen an explicit filter.
+    return run_rg .. 'else echo "Whole word needs remote rg" >&2; exit 1; fi'
+  endif
 
   # The fallback cannot rely on GNU grep's -Z/-R/-H/-I: BusyBox and BSD grep
   # do not share that option set.  POSIX find passes pathnames as argv, one
@@ -4248,8 +4274,7 @@ def RemoteGrepCommand(pattern: string, force_regex: bool = false,
     '-exec', 'sh', '-c', portable_grep, 'simplefinder-grep', '{}', '+',
   ])
 
-  return "if command -v rg >/dev/null 2>&1; then printf '%s\\n' SIMPLEFINDER_RG_JSON; "
-    .. ShellJoin(rg) .. '; status=$?; [ "$status" -le 1 ]; '
+  return run_rg
     .. "else printf '%s\\n' SIMPLEFINDER_GREP_HEX; "
     .. RemoteHexStream(find_grep) .. '; fi'
 enddef
@@ -4875,6 +4900,15 @@ def SendGrepRequest(pattern: string, may_start: bool = true)
   if AwaitNegotiation()
     return
   endif
+  if s_word_regexp && !simplefinder#core#HasCap('word_regexp')
+    CancelActiveSearch()
+    s_items = []
+    s_stream_id = 0
+    s_loading = false
+    s_error = 'Whole word needs :JVideBuild'
+    PanelRender()
+    return
+  endif
   # Cancel previous
   if s_current_id > 0
     Send({type: 'cancel', id: s_current_id})
@@ -4894,6 +4928,7 @@ def SendGrepRequest(pattern: string, may_start: bool = true)
     root: s_project_root,
     pattern: pattern,
     regex: s_regex,
+    word_regexp: s_word_regexp,
     ignore_case: eff_ignore_case,
     max: ConfigNumber('max_results', 200),
     hidden: s_hidden,

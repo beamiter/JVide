@@ -13,7 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -61,6 +61,8 @@ enum Request {
         pattern: String,
         #[serde(default)]
         regex: bool,
+        #[serde(default)]
+        word_regexp: bool,
         #[serde(default)]
         ignore_case: bool,
         #[serde(default = "default_max")]
@@ -172,6 +174,7 @@ fn capabilities() -> BTreeMap<&'static str, bool> {
     BTreeMap::from([
         ("files", true),
         ("grep", true),
+        ("word_regexp", true),
         ("cancel", true),
         ("match_indices", true),
         ("path_globs", true),
@@ -633,6 +636,37 @@ fn build_path_overrides(
 /// thread setup than it saves.
 const FUZZY_CHUNK_MIN: usize = 2_000;
 
+// Keep one complete set of matching path indices per daemon, independent
+// of the visible page size. A broad query must not grow this indefinitely.
+const MAX_REFINEMENT_HITS: usize = 8192;
+
+#[derive(Default)]
+struct FileRefinement {
+    files: Weak<Vec<String>>,
+    query: String,
+    hits: Arc<Vec<usize>>,
+}
+
+impl FileRefinement {
+    // Only a single plain ASCII fuzzy atom is monotone under extension.
+    // Adding an uppercase letter can tighten smart case, but never relax
+    // it. Operators, escapes and grapheme changes need a fresh ranking.
+    fn eligible(query: &str) -> bool {
+        !query.is_empty()
+            && query.len() <= 256
+            && query
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+    }
+
+    fn candidates(&self, files: &Arc<Vec<String>>, query: &str) -> Option<Arc<Vec<usize>>> {
+        // The same root can yield a different list after an invalidation,
+        // TTL expiry or filter change. Never keep the old walk alive here.
+        (self.files.ptr_eq(&Arc::downgrade(files)) && query.starts_with(&self.query))
+            .then(|| Arc::clone(&self.hits))
+    }
+}
+
 // A literal project-relative path wins even if its name contains fuzzy
 // operators. Keep the score above every u32 score returned by Pattern.
 const EXACT_FILE_SCORE: i64 = u32::MAX as i64 + 1;
@@ -646,6 +680,7 @@ type ScoredPath<'a> = (Reverse<i64>, &'a str);
 struct FilePage<'a> {
     best: BinaryHeap<ScoredPath<'a>>,
     total: usize,
+    hits: Vec<usize>,
 }
 
 impl<'a> FilePage<'a> {
@@ -661,6 +696,9 @@ impl<'a> FilePage<'a> {
 
     fn merge(&mut self, other: Self, max: usize) {
         self.total += other.total;
+        if self.total <= MAX_REFINEMENT_HITS {
+            self.hits.extend(other.hits);
+        }
         for item in other.best {
             self.keep(item, max);
         }
@@ -700,6 +738,8 @@ fn fill_unicode_path(path: &str, buf: &mut Vec<char>) {
 /// cancelled — a superseded keystroke — and nothing downstream should run.
 fn score_range<'a>(
     files: &'a [String],
+    candidates: impl Iterator<Item = usize>,
+    track: bool,
     query: &str,
     pattern: &Pattern,
     max: usize,
@@ -708,10 +748,11 @@ fn score_range<'a>(
     let mut matcher = NucleoMatcher::new(Config::DEFAULT);
     let mut buf = Vec::new();
     let mut page = FilePage::default();
-    for (index, path) in files.iter().enumerate() {
-        if index % 1024 == 0 && token.is_cancelled() {
+    for (offset, index) in candidates.enumerate() {
+        if offset % 1024 == 0 && token.is_cancelled() {
             return None;
         }
+        let path = &files[index];
         let score = if path == query {
             EXACT_FILE_SCORE
         } else {
@@ -722,17 +763,21 @@ fn score_range<'a>(
             i64::from(score)
         };
         page.total += 1;
+        if track && page.total <= MAX_REFINEMENT_HITS {
+            page.hits.push(index);
+        }
         page.keep((Reverse(score), path), max);
     }
     Some(page)
 }
 
 fn fuzzy_filter(
-    files: &[String],
+    files: &Arc<Vec<String>>,
     query: &str,
     max: usize,
     threads: usize,
     token: &CancellationToken,
+    refinement: &Mutex<FileRefinement>,
 ) -> Option<(Vec<FileItem>, usize)> {
     if token.is_cancelled() {
         return None;
@@ -751,22 +796,33 @@ fn fuzzy_filter(
     }
 
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let track = files.len() >= FUZZY_CHUNK_MIN && FileRefinement::eligible(query);
+    let previous = if track {
+        refinement.lock().unwrap().candidates(files, query)
+    } else {
+        None
+    };
+    let count = previous.as_ref().map_or(files.len(), |hits| hits.len());
+    if count == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let score = |range: std::ops::Range<usize>| {
+        let indices = range.map(|i| previous.as_ref().map_or(i, |hits| hits[i]));
+        score_range(files, indices, track, query, &pattern, max, token)
+    };
 
     // A hit outside its worker's top max already has max better hits in
     // that slice alone. Merging only the retained pages therefore gives
     // the global top max, with the same score and path tie-breaks.
-    let workers = worker_threads(threads).min(files.len().div_ceil(FUZZY_CHUNK_MIN).max(1));
+    let workers = worker_threads(threads).min(count.div_ceil(FUZZY_CHUNK_MIN).max(1));
     let page = if workers <= 1 {
-        score_range(files, query, &pattern, max, token)?
+        score(0..count)?
     } else {
-        let chunk = files.len().div_ceil(workers);
+        let chunk = count.div_ceil(workers);
         std::thread::scope(|scope| {
-            let handles: Vec<_> = files
-                .chunks(chunk)
-                .map(|part| {
-                    let pattern = &pattern;
-                    scope.spawn(move || score_range(part, query, pattern, max, token))
-                })
+            let handles: Vec<_> = (0..count)
+                .step_by(chunk)
+                .map(|start| scope.spawn(move || score(start..(start + chunk).min(count))))
                 .collect();
             let mut merged = FilePage::default();
             for handle in handles {
@@ -812,6 +868,15 @@ fn fuzzy_filter(
             indices,
         });
     }
+    // Never use a truncated page as the next query's candidate list.
+    // Concurrent requests can only evict another valid refinement.
+    if track && page.hits.len() == page.total && !token.is_cancelled() {
+        *refinement.lock().unwrap() = FileRefinement {
+            files: Arc::downgrade(files),
+            query: query.to_owned(),
+            hits: Arc::new(page.hits),
+        };
+    }
     Some((items, page.total))
 }
 
@@ -820,6 +885,7 @@ fn fuzzy_filter(
 #[derive(Clone)]
 struct GrepOptions {
     is_regex: bool,
+    word_regexp: bool,
     ignore_case: bool,
     max: usize,
     hidden: bool,
@@ -1274,6 +1340,7 @@ fn handle_grep_at(
     let mut builder = grep_regex::RegexMatcherBuilder::new();
     builder
         .case_insensitive(options.ignore_case)
+        .word(options.word_regexp)
         // Compile line anchors for both LF and CRLF. Guarantee that the
         // matcher cannot cross LF so grep can skip non-candidate lines.
         .multi_line(true)
@@ -1578,6 +1645,7 @@ where
     let cancels: CancelMap = Arc::new(RwLock::new(HashMap::new()));
 
     let file_cache: FileCache = Arc::new(RwLock::new(CacheState::default()));
+    let refinement = Arc::new(Mutex::new(FileRefinement::default()));
 
     loop {
         if out_tx.is_stalled() {
@@ -1660,6 +1728,7 @@ where
                 threads,
             } => {
                 let tx = out_tx.clone();
+                let refinement = Arc::clone(&refinement);
                 let cancels = cancels.clone();
                 let cache = file_cache.clone();
                 let token = register_request(&cancels, id).await;
@@ -1716,7 +1785,7 @@ where
                     let max = max.min(5_000);
                     let token_clone = token.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        fuzzy_filter(&files, &query, max, threads, &token_clone)
+                        fuzzy_filter(&files, &query, max, threads, &token_clone, &refinement)
                     })
                     .await;
                     let (items, total) = match result {
@@ -1770,6 +1839,7 @@ where
                 root,
                 pattern,
                 regex,
+                word_regexp,
                 ignore_case,
                 max,
                 hidden,
@@ -1858,6 +1928,7 @@ where
                             &pattern,
                             GrepOptions {
                                 is_regex: regex,
+                                word_regexp,
                                 ignore_case,
                                 max,
                                 hidden,
@@ -2024,6 +2095,7 @@ mod tests {
         );
         assert_eq!(event["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(event["capabilities"]["extended_lines"], true);
+        assert_eq!(event["capabilities"]["word_regexp"], true);
     }
 
     #[tokio::test]
@@ -2137,11 +2209,14 @@ mod tests {
         files.extend((0..3_000).map(|n| format!("vendor/n{n:04}/e/e/d/l/e/other.rs")));
         files.extend((0..2_000).map(|n| format!("docs/unrelated{n:04}.md")));
         files.sort();
+        let files = Arc::new(files);
 
         let token = CancellationToken::new();
-        let (single, single_total) = fuzzy_filter(&files, "needle", 200, 1, &token).unwrap();
+        let (single, single_total) =
+            fuzzy_filter(&files, "needle", 200, 1, &token, &Mutex::default()).unwrap();
         for threads in [2, 4, 13] {
-            let (many, total) = fuzzy_filter(&files, "needle", 200, threads, &token).unwrap();
+            let (many, total) =
+                fuzzy_filter(&files, "needle", 200, threads, &token, &Mutex::default()).unwrap();
             assert_eq!(total, single_total, "{threads} threads changed the total");
             assert_eq!(
                 many.iter().map(|i| &i.path).collect::<Vec<_>>(),
@@ -2168,13 +2243,78 @@ mod tests {
     }
 
     #[test]
+    fn typing_rescores_all_prior_hits_even_beyond_the_visible_page() {
+        let mut paths: Vec<_> = (0..18_000)
+            .map(|i| match i % 6 {
+                0 => format!("src/pkG/{i}/abc.rs"),
+                1 => format!("文档/p-k-g/{i}/aZ.txt"),
+                _ => format!("docs/paper-{i}.txt"),
+            })
+            .collect();
+        paths.push("pkgaZ".into());
+        let files = Arc::new(paths);
+        let token = CancellationToken::new();
+        let cache = Mutex::default();
+        let run = |query, max, threads, cache: &Mutex<_>| {
+            fuzzy_filter(&files, query, max, threads, &token, cache).unwrap()
+        };
+        let (_, total) = run("p", 1, 4, &cache);
+        assert_eq!(total, files.len());
+        assert!(cache.lock().unwrap().candidates(&files, "pk").is_none());
+        let (_, total) = run("pkg", 1, 4, &cache);
+        assert_eq!(total, 6001);
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap()
+                .candidates(&files, "pkga")
+                .unwrap()
+                .len(),
+            total
+        );
+        // Compare score, order, highlights and count with a full serial scan.
+        for query in ["pkga", "pkgaZ", "pkg", "pkg$", "!abc", "!abcd", "文档", ""] {
+            let warm = run(query, 17, 4, &cache);
+            let cold = run(query, 17, 1, &Mutex::default());
+            assert_eq!(
+                serde_json::to_vec(&warm).unwrap(),
+                serde_json::to_vec(&cold).unwrap(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn refinements_are_scoped_to_one_walk_and_never_pin_it() {
+        let files = Arc::new(vec!["old".to_owned(); FUZZY_CHUNK_MIN]);
+        let token = CancellationToken::new();
+        let cache = Mutex::default();
+        let (_, total) = fuzzy_filter(&files, "new", 20, 4, &token, &cache).unwrap();
+        assert_eq!(total, 0);
+        let next = cache.lock().unwrap().candidates(&files, "newer").unwrap();
+        assert!(next.is_empty());
+        drop(files);
+        assert!(cache.lock().unwrap().files.upgrade().is_none());
+
+        let fresh = Arc::new(vec!["newer".to_owned(); FUZZY_CHUNK_MIN]);
+        assert!(cache.lock().unwrap().candidates(&fresh, "newer").is_none());
+        let (_, total) = fuzzy_filter(&fresh, "newer", 0, 1, &token, &cache).unwrap();
+        assert_eq!(total, fresh.len());
+        token.cancel();
+        assert!(fuzzy_filter(&fresh, "newest", 3, 1, &token, &cache).is_none());
+        assert_eq!(cache.lock().unwrap().query, "newer");
+    }
+
+    #[test]
     fn literal_path_outranks_fuzzy_operators_before_truncation() {
         let query = "目录:1/中 文 !ignore.rs";
         let mut files: Vec<String> = (0..5_000).map(|n| format!("目录:1/中 文{n}.rs")).collect();
         files.push(query.to_owned());
+        let files = Arc::new(files);
         for threads in [1, 4] {
             let token = CancellationToken::new();
-            let (items, total) = fuzzy_filter(&files, query, 1, threads, &token).unwrap();
+            let (items, total) =
+                fuzzy_filter(&files, query, 1, threads, &token, &Mutex::default()).unwrap();
             assert_eq!(total, files.len());
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].path, query);
@@ -2187,13 +2327,14 @@ mod tests {
 
     #[test]
     fn fuzzy_filter_is_ranked_and_deterministic() {
-        let files = vec![
+        let files = Arc::new(vec![
             "src/simple_finder.rs".to_string(),
             "docs/finder.md".to_string(),
             "src/other.rs".to_string(),
-        ];
+        ]);
         let token = CancellationToken::new();
-        let (items, total) = fuzzy_filter(&files, "finder", 10, 0, &token).unwrap();
+        let (items, total) =
+            fuzzy_filter(&files, "finder", 10, 0, &token, &Mutex::default()).unwrap();
 
         assert_eq!(total, 2);
         assert_eq!(items.len(), 2);
@@ -2243,14 +2384,18 @@ mod tests {
 
     #[test]
     fn decomposed_accents_do_not_shift_matching_or_highlights() {
-        let files = vec!["cafe\u{301}-finder.rs".into(), "café-finder.rs".into()];
+        let files = Arc::new(vec![
+            "cafe\u{301}-finder.rs".into(),
+            "café-finder.rs".into(),
+        ]);
         let token = CancellationToken::new();
-        let (items, total) = fuzzy_filter(&files, "'e-finder", 10, 1, &token).unwrap();
+        let (items, total) =
+            fuzzy_filter(&files, "'e-finder", 10, 1, &token, &Mutex::default()).unwrap();
         assert_eq!(total, 2);
         for item in items {
             assert_eq!(item.indices, (3..11).collect::<Vec<_>>(), "{}", item.path);
         }
-        let (exact, _) = fuzzy_filter(&files, &files[0], 1, 1, &token).unwrap();
+        let (exact, _) = fuzzy_filter(&files, &files[0], 1, 1, &token, &Mutex::default()).unwrap();
         assert_eq!(exact[0].path, files[0]);
         assert_eq!(exact[0].indices, (0..14).collect::<Vec<_>>());
     }
@@ -2266,15 +2411,18 @@ mod tests {
             })
             .collect();
         files.push("ab".into());
+        let files = Arc::new(files);
         let token = CancellationToken::new();
-        let (all, total) = fuzzy_filter(&files, "ab", files.len(), 1, &token).unwrap();
+        let (all, total) =
+            fuzzy_filter(&files, "ab", files.len(), 1, &token, &Mutex::default()).unwrap();
         assert_eq!(total, 5_401);
         assert_eq!(all[0].path, "ab");
         assert!(all.windows(2).all(|two| two[0].score > two[1].score
             || (two[0].score == two[1].score && two[0].path < two[1].path)));
         for max in [0, 1, 17, 200, 5_000] {
             for threads in [1, 4] {
-                let (page, count) = fuzzy_filter(&files, "ab", max, threads, &token).unwrap();
+                let (page, count) =
+                    fuzzy_filter(&files, "ab", max, threads, &token, &Mutex::default()).unwrap();
                 assert_eq!(count, total);
                 assert_eq!(
                     serde_json::to_string(&page).unwrap(),
@@ -2284,14 +2432,22 @@ mod tests {
         }
         token.cancel();
         for query in ["", "ab"] {
-            assert!(fuzzy_filter(&files, query, 1, 4, &token).is_none());
+            assert!(fuzzy_filter(&files, query, 1, 4, &token, &Mutex::default()).is_none());
         }
     }
 
     #[test]
     fn fuzzy_filter_reports_total_before_truncation() {
-        let files = vec!["a.rs".into(), "ab.rs".into(), "abc.rs".into()];
-        let (items, total) = fuzzy_filter(&files, "a", 1, 0, &CancellationToken::new()).unwrap();
+        let files = Arc::new(vec!["a.rs".into(), "ab.rs".into(), "abc.rs".into()]);
+        let (items, total) = fuzzy_filter(
+            &files,
+            "a",
+            1,
+            0,
+            &CancellationToken::new(),
+            &Mutex::default(),
+        )
+        .unwrap();
 
         assert_eq!(items.len(), 1);
         assert_eq!(total, 3);
@@ -2380,6 +2536,7 @@ mod tests {
             "[one]",
             GrepOptions {
                 is_regex: false,
+                word_regexp: false,
                 ignore_case: false,
                 max: 20,
                 hidden: false,
@@ -2400,6 +2557,7 @@ mod tests {
             "alpha",
             GrepOptions {
                 is_regex: false,
+                word_regexp: false,
                 ignore_case: true,
                 max: 20,
                 hidden: false,
@@ -2424,6 +2582,45 @@ mod tests {
     }
 
     #[test]
+    fn word_grep_preserves_unicode_boundaries_and_all_selected_byte_ranges() {
+        let root = temp_project();
+        fs::write(
+            root.join("sample.txt"),
+            "carton cart CART cart_name\r\n购物cart cart2\n-2 a-2 -23\ncafé caféine",
+        )
+        .unwrap();
+        let search = |pattern, is_regex| {
+            handle_grep_at(
+                &root,
+                pattern,
+                GrepOptions {
+                    is_regex,
+                    ignore_case: true,
+                    word_regexp: true,
+                    ..grep_options(20)
+                },
+                None,
+                None,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        };
+        let literal = search("cart", false);
+        assert_eq!(literal.total, 1);
+        assert_eq!(literal.items[0].col, 8);
+        assert_eq!(literal.items[0].spans, [[8, 12], [13, 17]]);
+        // Like rg -w, the character outside each edge must be a non-word
+        // character, even when the match itself starts with punctuation.
+        let negative = search("-2", false);
+        assert_eq!(negative.items[0].spans, [[1, 3]]);
+        let regex = search("cart|caf.", true);
+        assert_eq!(regex.total, 2);
+        assert_eq!(regex.items[0], literal.items[0]);
+        assert_eq!(regex.items[1].spans, [[1, 6]]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn grep_skips_binary_and_truncates_long_lines() {
         let root = temp_project();
         fs::write(root.join("bin.dat"), b"needle\x00binary").unwrap();
@@ -2435,6 +2632,7 @@ mod tests {
             "needle",
             GrepOptions {
                 is_regex: false,
+                word_regexp: false,
                 ignore_case: false,
                 max: 20,
                 hidden: false,
@@ -2653,6 +2851,7 @@ mod tests {
             "needle",
             GrepOptions {
                 is_regex: false,
+                word_regexp: false,
                 ignore_case: false,
                 max: 20,
                 hidden: false,
@@ -2693,6 +2892,7 @@ mod tests {
             "needle",
             GrepOptions {
                 is_regex: false,
+                word_regexp: false,
                 ignore_case: false,
                 max: 24 * 8,
                 hidden: false,
@@ -2763,6 +2963,7 @@ mod tests {
                 "needle",
                 GrepOptions {
                     is_regex: false,
+                    word_regexp: false,
                     ignore_case: false,
                     max: 20,
                     hidden: false,
@@ -2947,6 +3148,7 @@ mod tests {
     fn grep_options(max: usize) -> GrepOptions {
         GrepOptions {
             is_regex: false,
+            word_regexp: false,
             ignore_case: false,
             max,
             hidden: false,
@@ -3304,6 +3506,7 @@ mod tests {
             "needle",
             GrepOptions {
                 is_regex: false,
+                word_regexp: false,
                 ignore_case: false,
                 max: 20,
                 hidden: false,

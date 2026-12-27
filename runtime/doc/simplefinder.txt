@@ -86,6 +86,11 @@ searched against the normal file list. Existing ignore and glob filters
 still apply. Spaces need no quoting. A complete matching path ranks first,
 even when its name contains a fuzzy operator such as !.
 
+In large projects, typing more letters in a plain ASCII Files query can
+reuse the previous search's matching paths, including those beyond the
+display limit. The daemon ranks them again for the new query. A new file
+list, a wider query or a fuzzy operator triggers a full scan of the list.
+
                                                            *:SimpleFinderGrep*
 :SimpleFinderGrep [text]     Grep project text (prompts if no argument).
                              Path globs are applied before files are read.
@@ -93,6 +98,11 @@ even when its name contains a fuzzy operator such as !.
                                                           *:SimpleFinderIGrep*
 :SimpleFinderIGrep [text]    Live grep: results update as you type.
                              Uses the same path globs as regular grep.
+
+Press CTRL-] in either grep panel to toggle whole words. For example,
+searching for cart with [word] skips carton and cart_name. It matches
+cart! and the two separate words in cart/cart. The same boundary rule
+applies to regular expressions. |:SimpleFinderResume| keeps this setting.
 
                                                        *:SimpleFinderGrepWord*
 :SimpleFinderGrepWord        Live grep for the word under the cursor.
@@ -608,10 +618,19 @@ the running Vim only -- it is not written to disk and does not survive a
 restart.
 
 Search options (grep modes)~
+  <C-]>           toggle whole words              flag: [word]
   <C-r>           toggle literal text / regex     flag: [txt] / [.*]
   <C-a>           cycle case mode                 flag: [sC] / [aa] / [Aa]
                   smart: case-insensitive unless the query contains an
                   uppercase letter
+
+Whole words follow ripgrep --word-regexp. Each match must start and end
+next to a non-word character or a line boundary. This also works for
+patterns starting with punctuation such as -2. The exact byte ranges
+are used for highlighting, CTRL-B and list exports. If the local daemon
+predates this option, rebuild with :JVideBuild and restart Vim. Remote
+whole-word searches require rg on the host. Press CTRL-] again to turn
+off the filter and resume ordinary grep.
 
 All modes~
   <C-o>           toggle hidden files             flag: [hidden]
@@ -700,6 +719,7 @@ Set before the plugin loads; defaults shown. >
   g:simplefinder_hidden = 0              include hidden files
   g:simplefinder_no_ignore = 0           ignore the ignore files
   g:simplefinder_regex = 0               grep starts in regex mode
+  g:simplefinder_word_regexp = 0         grep starts with whole words only
   g:simplefinder_smart_case = 1          smart case for grep
   g:simplefinder_ignore_case = 0         force case-insensitive grep
   g:simplefinder_recent_files_max = 100  recent file list size
