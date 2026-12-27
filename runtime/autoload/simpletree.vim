@@ -191,6 +191,7 @@ var s_reveal_waiting: dict<number> = {}
 # 前端窗口生命周期。异步回调必须属于当前打开会话，关闭后的旧回调不能重建窗口。
 var s_open: bool = false
 var s_session_generation: number = 0
+var s_root_generation = 0  # A shared tree can change roots without ending its session.
 
 # =============================================================
 # 后端状态（合并）
@@ -2073,12 +2074,12 @@ def RefreshDirs(dirs: list<string>)
   if !s_open || len(dirs) == 0
     return
   endif
-  var touched = false
+  var touched: dict<bool> = {}
   for dir_path in dirs
     if !PathVisibleInTree(dir_path)
       continue
     endif
-    touched = true
+    touched[dir_path] = true
     if get(GetNodeState(dir_path), 'expanded', false)
       # 展开中的目录：保留旧缓存原地强制重扫。行数不抖动，光标不动，
       # 无需 RevealPath 拉回（旧实现先清缓存导致树身塌缩、光标来回闪）。
@@ -2100,9 +2101,10 @@ def RefreshDirs(dirs: list<string>)
       endif
     endif
   endfor
-  if !touched
+  if empty(touched)
     return
   endif
+  PruneMarks(touched)
   s_filter_memo = {}
   BumpRenderEpoch()
   UpdateDirMtimes(dirs)
@@ -2785,6 +2787,130 @@ enddef
 # 同批标记共享祖先缓存失效，全部完成后只渲染一次。
 var s_marked: dict<bool> = {}
 
+# Each user action changes a path at most once. Toggling those paths again
+# undoes the action, even if a filter now hides some of them. Store only
+# changes, never a complete copy of a large marked set on each keystroke.
+const MARK_HISTORY_STEPS = 64
+const MARK_HISTORY_BUDGET = 4 * 1024 * 1024
+var s_mark_history: list<dict<any>> = []
+var s_mark_position = 0
+var s_mark_cost = 0
+
+def ResetMarkHistory()
+  s_mark_history = []
+  s_mark_position = 0
+  s_mark_cost = 0
+enddef
+
+def MarkCost(paths: list<string>): number
+  # Include an allowance for the list entry and string allocation.
+  var cost = 64 * len(paths)
+  for path in paths
+    cost += strlen(path)
+    if cost > MARK_HISTORY_BUDGET
+      break
+    endif
+  endfor
+  return cost
+enddef
+
+def RecordMarks(paths: list<string>)
+  if empty(paths)
+    return
+  endif
+  var cost = MarkCost(paths)
+  if cost > MARK_HISTORY_BUDGET
+    # A partial step would change the meaning of all earlier toggles.
+    ResetMarkHistory()
+    return
+  endif
+  while len(s_mark_history) > s_mark_position
+    s_mark_cost -= remove(s_mark_history, -1).cost
+  endwhile
+  while len(s_mark_history) >= MARK_HISTORY_STEPS || s_mark_cost + cost > MARK_HISTORY_BUDGET
+    s_mark_cost -= remove(s_mark_history, 0).cost
+  endwhile
+  add(s_mark_history, {paths: paths, cost: cost})
+  s_mark_cost += cost
+  s_mark_position = len(s_mark_history)
+enddef
+
+export def CanUndoMarks(): bool
+  return s_mark_position > 0
+enddef
+
+export def CanRedoMarks(): bool
+  return s_mark_position < len(s_mark_history)
+enddef
+
+# Remove a vanished path from both directions, including earlier steps
+# that might otherwise restore it after a different file takes its name.
+def ForgetMarks(gone: dict<bool>)
+  if empty(gone)
+    return
+  endif
+  for path in keys(gone)
+    SetMark(path, false)
+  endfor
+  var position = 0
+  var kept: list<dict<any>> = []
+  s_mark_cost = 0
+  for i in range(len(s_mark_history))
+    var step = s_mark_history[i]
+    filter(step.paths, (_, path) => !has_key(gone, path))
+    if !empty(step.paths)
+      step.cost = MarkCost(step.paths)
+      s_mark_cost += step.cost
+      add(kept, step)
+      if i < s_mark_position
+        position += 1
+      endif
+    endif
+  endfor
+  s_mark_history = kept
+  s_mark_position = position
+enddef
+
+def ReplayMarks(redo: bool): bool
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
+  var parents: dict<bool> = {}
+  var gone: dict<bool> = {}
+  var changed = false
+  while !changed && (redo ? CanRedoMarks() : CanUndoMarks())
+    var index = redo ? s_mark_position : s_mark_position - 1
+    var paths: list<string> = s_mark_history[index].paths
+    for path in paths
+      # As with deletion, a link itself is a valid row. Never traverse
+      # a parent that has been replaced by a link out of this workspace.
+      if !ParentInTree(path, parents) || !PathExists(path)
+        gone[path] = true
+        continue
+      endif
+      SetMark(path, !IsMarked(path))
+      changed = true
+    endfor
+    s_mark_position += redo ? 1 : -1
+  endwhile
+  ForgetMarks(gone)
+  if changed || !empty(gone)
+    Render()
+  endif
+  echo changed ? printf('[SimpleTree] %d marked', len(s_marked))
+    : '[SimpleTree] no marks to ' .. (redo ? 'redo' : 'undo')
+  return changed
+enddef
+
+export def MarkUndo(): bool
+  return ReplayMarks(false)
+enddef
+
+export def MarkRedo(): bool
+  return ReplayMarks(true)
+enddef
+
 export def OnMarkNext()
   StepPaths(s_marked, 'marks', true)
 enddef
@@ -2808,29 +2934,68 @@ def MarkedPaths(): list<string>
   return sort(keys(s_marked))
 enddef
 
-# 丢掉指向已消失路径的标记。整表清空会让 H / I（它们走 Refresh()）把辛苦
-# 建起来的标记集合一起抹掉，那是比幽灵路径更烦人的行为。
-def PruneMarks()
-  for path in keys(s_marked)
-    if !PathExists(path)
-      SetMark(path, false)
+# For watcher/poll refreshes, check only immediate children of the changed
+# directories. If a whole branch disappeared, check it once for all marks
+# below it. Unrelated directories require no filesystem lookups.
+def MarkBranchGone(dir: string, touched: dict<bool>, branches: dict<bool>): bool
+  var branch = dir
+  while branch !=# s_root && !has_key(branches, branch)
+    var parent = fnamemodify(branch, ':h')
+    if parent ==# branch
+      break
     endif
-  endfor
+    if has_key(touched, parent)
+      branches[branch] = !isdirectory(branch) || !RevealPathIsContained(branch)
+      break
+    endif
+    branch = parent
+  endwhile
+  branches[dir] = get(branches, branch, false)
+  return branches[dir]
 enddef
 
-def ClearMarks(render: bool = false)
-  if empty(s_marked)
+# Include cleared and undone marks so a subsequent recreation at an
+# observed missing path cannot silently inherit the old entry's history.
+def PruneMarks(touched: dict<bool> = {})
+  if empty(s_marked) && empty(s_mark_history)
     return
   endif
-  for path in keys(s_marked)
+  var candidates = copy(s_marked)
+  for step in s_mark_history
+    for path in step.paths
+      candidates[path] = true
+    endfor
+  endfor
+  var gone: dict<bool> = {}
+  var parents: dict<bool> = {}
+  var branches: dict<bool> = {}
+  for path in keys(candidates)
+    var dir = fnamemodify(path, ':h')
+    if !empty(touched) && !has_key(touched, dir)
+      if MarkBranchGone(dir, touched, branches)
+        gone[path] = true
+      endif
+    elseif !ParentInTree(path, parents) || !PathExists(path)
+      gone[path] = true
+    endif
+  endfor
+  ForgetMarks(gone)
+enddef
+
+def ClearMarks(user_action: bool = false)
+  var paths = keys(s_marked)
+  for path in paths
     if empty(s_subtree_cache)
       break
     endif
     InvalidateDecoration(path)
   endfor
   s_marked = {}
-  if render
+  if user_action
+    RecordMarks(paths)
     Render()
+  else
+    ResetMarkHistory()
   endif
 enddef
 
@@ -2857,9 +3022,9 @@ enddef
 
 # Tree rows and imported files already have absolute paths. Every directory
 # entry is an immediate child, so only the explicit root row can be the root.
-def SetMark(path: string, marked: bool): bool
+def SetMark(path: string, marked: bool, changed: list<string> = null_list)
   if path ==# '' || path ==# s_root || IsMarked(path) == marked
-    return false
+    return
   endif
   if marked
     s_marked[path] = true
@@ -2867,7 +3032,9 @@ def SetMark(path: string, marked: bool): bool
     remove(s_marked, path)
   endif
   InvalidateDecoration(path)
-  return true
+  if changed isnot null_list
+    add(changed, path)
+  endif
 enddef
 
 export def OnMarkToggle()
@@ -2880,7 +3047,9 @@ export def OnMarkToggle()
     echo '[SimpleTree] the workspace root cannot be marked'
     return
   endif
-  SetMark(node.path, !IsMarked(node.path))
+  var changed: list<string> = []
+  SetMark(node.path, !IsMarked(node.path), changed)
+  RecordMarks(changed)
   Render()
   # 与书签一致：标记后往下走一行，连续标记不用手动移动光标。
   var lnum = CursorLine()
@@ -2915,9 +3084,11 @@ export def OnMarkRange()
     echo '[SimpleTree] nothing to mark'
     return
   endif
+  var changed: list<string> = []
   for p in paths
-    SetMark(p, !all_marked)
+    SetMark(p, !all_marked, changed)
   endfor
+  RecordMarks(changed)
   Render()
   echo printf('[SimpleTree] %d marked', len(s_marked))
 enddef
@@ -2939,20 +3110,21 @@ export def OnMarkSiblings()
   while first > 0 && s_line_index[first - 1].depth >= depth
     first -= 1
   endwhile
-  var added = 0
+  var added: list<string> = []
   for i in range(first, len(s_line_index) - 1)
     var entry = s_line_index[i]
     if entry.depth < depth
       break
     endif
-    if entry.depth == depth && IsActionableNode(entry) && SetMark(entry.path, true)
-      added += 1
+    if entry.depth == depth && IsActionableNode(entry)
+      SetMark(entry.path, true, added)
     endif
   endfor
-  if added == 0
+  if empty(added)
     echo '[SimpleTree] no new siblings to mark'
     return
   endif
+  RecordMarks(added)
   Render()
   echo printf('[SimpleTree] %d marked', len(s_marked))
 enddef
@@ -2963,21 +3135,21 @@ export def MarkVisible(invert: bool = false)
     return
   endif
   var parents: dict<bool> = {}
-  var changed = 0
+  var changed: list<string> = []
   for node in s_line_index
     if !IsActionableNode(node) || node.is_dir || get(node, 'non_utf8', false)
       continue
     endif
     var marked = IsMarked(node.path)
     if (invert || !marked) && EligibleTreePath(node.path, parents)
-        && SetMark(node.path, !marked)
-      changed += 1
+      SetMark(node.path, !marked, changed)
     endif
   endfor
-  if changed > 0
+  if !empty(changed)
+    RecordMarks(changed)
     Render()
   endif
-  echo printf('[SimpleTree] %d marks changed, %d total', changed, len(s_marked))
+  echo printf('[SimpleTree] %d marks changed, %d total', len(changed), len(s_marked))
 enddef
 
 export def InvertVisible()
@@ -3874,6 +4046,8 @@ const KEY_ACTIONS: dict<string> = {
   mark_visible: 'MarkVisible',
   invert_visible: 'InvertVisible',
   mark_clear: 'OnMarkClear',
+  mark_undo: 'MarkUndo',
+  mark_redo: 'MarkRedo',
 }
 
 # action -> 可视模式下的函数名。装在与普通模式同一个键上，所以重绑
@@ -3947,6 +4121,8 @@ const DEFAULT_KEYS: dict<string> = {
   'gA': 'mark_visible',
   'gI': 'invert_visible',
   'gM': 'mark_clear',
+  'gU': 'mark_undo',
+  'gR': 'mark_redo',
 }
 
 # g:simpletree_mappings 的值除了 KEY_ACTIONS 里的 action 名，还接受
@@ -4058,7 +4234,30 @@ enddef
 def InstallKeymaps()
   var cmds: list<string> = []
   var overrides = get(g:, 'simpletree_mappings', {})
-  for [key, action] in items(EffectiveKeymap())
+  # mapcheck('gU') also reports a shorter 'g' prefix such as SimpleWhichKey.
+  # Only an exact mapping or a longer sequence would be shadowed by <nowait>.
+  var occupied: dict<bool> = {}
+  var mapped = EffectiveKeymap()
+  for key in keys(mapped)
+    if strlen(key) > 2
+      occupied[key[: 1]] = true
+    endif
+  endfor
+  for mapping in maplist()
+    var key = mapping.lhs[: 1]
+    if (key ==# 'gU' || key ==# 'gR') && (mapping.mode ==# ' ' || stridx(mapping.mode, 'n') >= 0)
+      occupied[key] = true
+    endif
+  endfor
+  for [key, action] in items(mapped)
+    if (key ==# 'gU' || key ==# 'gR') && has_key(occupied, key)
+      # An invalid override was ignored by EffectiveKeymap(). It must
+      # not grant the fallback binding priority over an existing key.
+      var requested: any = type(overrides) == v:t_dict ? get(overrides, key, '') : ''
+      if type(requested) != v:t_string || requested !=# action
+        continue
+      endif
+    endif
     if key ==# '<2-LeftMouse>' && action ==# 'open' && TerminalUI()
         && !(type(overrides) == v:t_dict && has_key(overrides, key))
       if !empty(maparg(key, 'n')) && maparg(key, 'n') !=# 'simpletree#DoubleClick()'
@@ -4910,6 +5109,7 @@ enddef
 # (`:SimpleTree {dir}`)，两条路径必须做同样的清理，否则 c/x/D 会作用在换根后
 # 已经看不见的路径上，旧根还会一直被 watch 着。
 def DiscardRootScopedState()
+  s_root_generation += 1
   UnwatchAllDirs()
   # 提供方为旧根关掉的 watch/git 只属于旧根；SetRoot() 会紧接着按新的 opts
   # 重新赋值，其余换根入口回到默认全开。
@@ -4918,6 +5118,7 @@ def DiscardRootScopedState()
   ResetFilter()
   # 换根后旧根下的标记不再可见，留着只会让下一次批量操作作用在看不见的路径上。
   s_marked = {}
+  ResetMarkHistory()
   s_git_status = {}
   s_git_repo_root = ''
   s_git_repo_roots = []
@@ -5665,6 +5866,12 @@ def PlanPasteJob(ctx: dict<any>, src: string, reserved: dict<bool>): dict<any>
   }
 enddef
 
+# A queued transfer still finishes after changing projects. Its callbacks
+# must not clear marks or move the cursor in a replacement tree.
+def PasteOwnsTree(ctx: dict<any>): bool
+  return s_open && ctx.session == s_session_generation && ctx.root_generation == s_root_generation
+enddef
+
 # 一次搬运结束后的编辑器侧收尾。transfer 的形状对同步实现和守护进程是同一个，
 # 所以这里不需要知道是谁做的活。
 def PasteApply(ctx: dict<any>, job: dict<any>, transfer: dict<any>)
@@ -5692,11 +5899,18 @@ def PasteApply(ctx: dict<any>, job: dict<any>, transfer: dict<any>)
     endif
     if backup !=# ''
       # The failed rollback left the old destination displaced.
+      if PasteOwnsTree(ctx)
+        ResetMarkHistory()
+        PruneMarks()
+      endif
       Emit('PathsChanged', {paths: [job.dst]})
     endif
     return
   endif
 
+  if PasteOwnsTree(ctx)
+    ResetMarkHistory()
+  endif
   var source_removed = mode ==# 'cut' && get(transfer, 'source_removed', false)
   # 关闭被替换目标的未修改缓冲区，再把成功移动的源缓冲区改到新路径。
   WipeBuffersForPath(job.dst, job.destination_buffer_subtree,
@@ -5784,11 +5998,11 @@ enddef
 def PasteFinish(ctx: dict<any>)
   # 粘贴成功后标记就过期了：源路径在 cut 之后已经不存在，留着只会让下一个
   # 操作作用在一批幽灵路径上。
-  if ctx.focused !=# ''
+  if ctx.focused !=# '' && PasteOwnsTree(ctx)
     ClearMarks()
   endif
   Render()
-  if ctx.focused !=# ''
+  if ctx.focused !=# '' && PasteOwnsTree(ctx)
     RevealPath(ctx.focused)
   endif
 
@@ -5820,6 +6034,8 @@ export def OnPaste()
   endif
 
   var ctx: dict<any> = {
+    session: s_session_generation,
+    root_generation: s_root_generation,
     mode: s_clipboard.mode,
     destDir: destDir,
     jobs: [],
@@ -6007,6 +6223,14 @@ def CompleteTreeRename(src: string, dst: string, subtree: bool, source_is_link: 
     return false
   endif
   if RenamePathSafely(src, dst)
+    ResetMarkHistory()
+    # An overwritten destination can still exist but represent a different
+    # file. Do not transfer its old mark to the incoming entry.
+    for path in keys(s_marked)
+      if IsSubPath(src, path) || IsSubPath(dst, path)
+        SetMark(path, false)
+      endif
+    endfor
     echo '[SimpleTree] renamed: ' .. fnamemodify(src, ':t') .. ' -> ' .. fnamemodify(dst, ':t')
     if !PathEq(src, dst)
       WipeBuffersForPath(dst, destination_buffer_subtree,
@@ -6073,6 +6297,8 @@ def DeleteOneConfirmed(path: string, can_trash: bool): dict<any>
       return result
     endif
   endif
+  ResetMarkHistory()
+  SetMark(path, false)
   # 只关闭未修改缓冲区；modified 已在操作前硬性拒绝。
   WipeBuffersForPath(path, subtree, !path_is_link)
   Emit('FileDeleted', {path: path, trashed: trashed})
@@ -6148,7 +6374,6 @@ export def OnDelete()
       if outcome.trashed
         trashed_count += 1
       endif
-      SetMark(p, false)
       if outcome.parent !=# ''
         parents[outcome.parent] = true
       endif
@@ -6157,6 +6382,10 @@ export def OnDelete()
     endif
   endfor
 
+  if !empty(removed)
+    # Removing a marked directory may also remove marked descendants.
+    PruneMarks()
+  endif
   for parent in keys(parents)
     InvalidateAndRescan(parent)
   endfor
@@ -6237,6 +6466,7 @@ def BuildHelpLines(): list<string>
     'gA    标记当前树中全部可见的可读文件，跳过目录和符号链接',
     'gI    反选上述文件，保留其他标记',
     'gM    清除全部标记',
+    'gU / gR  撤销/重做标记操作（不更改文件）',
     '?     显示/关闭本帮助面板',
   ]
   if UseLivePrompt()
@@ -7845,14 +8075,18 @@ def CopyText(text: string): bool
   return CopyToSystemClipboard(text)
 enddef
 
-# Resolve each parent chain once per batch. Exclude symlink leaves explicitly:
-# subsequent mark operations apply to the filesystem node itself.
-def EligibleTreePath(path: string, parents: dict<bool>, include_dirs: bool = false): bool
+# Resolve each parent chain once per batch.
+def ParentInTree(path: string, parents: dict<bool>): bool
   var parent = fnamemodify(path, ':h')
   if !has_key(parents, parent)
     parents[parent] = RevealPathIsContained(parent)
   endif
-  if !parents[parent]
+  return parents[parent]
+enddef
+
+# Imports and visible-file operations exclude symlink leaves explicitly.
+def EligibleTreePath(path: string, parents: dict<bool>, include_dirs: bool = false): bool
+  if !ParentInTree(path, parents)
     return false
   endif
   var kind = getftype(path)
@@ -8141,16 +8375,15 @@ export def MarkQuickfix(location: bool = false)
     echo '[SimpleTree] open the tree in this tab first'
     return
   endif
-  var added = 0
+  var added: list<string> = []
   for path in keys(ResultFiles(location))
-    if SetMark(path, true)
-      added += 1
-    endif
+    SetMark(path, true, added)
   endfor
-  if added > 0
+  if !empty(added)
+    RecordMarks(added)
     Render()
   endif
-  echo printf('[SimpleTree] %d new marks, %d total', added, len(s_marked))
+  echo printf('[SimpleTree] %d new marks, %d total', len(added), len(s_marked))
 enddef
 
 # Only finite, ordinary local files. Take text from the exact loaded buffer

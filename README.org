@@ -530,6 +530,11 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 缺失路径和符号链接会跳过，原标记和书签保持不变。路径数量与上限在应用 Git 和
 =.ignore= 规则前计算。若只显示根目录，可按 =I= 切换忽略规则。批量操作仍使用全部标记。
 
+在文件树里按 =gU= 撤销一次标记变更，按 =gR= 重做。例如按 =gA= 标记可见文件，
+再按 =gM= 清空，按一次 =gU= 即可找回整批标记。也可从工作台执行
+=:SimpleTreeMarkUndo= 和 =:SimpleTreeMarkRedo=。历史最多保留 64 步，受内存上限约束。
+撤销标记不会改动磁盘文件。切换树根、成功粘贴、重命名或删除会清空历史。
+
 想限定查找范围时，先在文件树中标记文件，再按 =Space sM= 输入 Vim 正则。
 用 =:SimpleTreeGrepMarked! a.b= 可以按原文搜索。结果写入 quickfix，超过搜索
 上限时保留原列表。需要在诊断中继续排查时，运行 =:SimpleCCPickDiagnostics=

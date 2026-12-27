@@ -128,6 +128,11 @@ function! Watch(timer) abort
     let s.origin = win_getid()
     let s.text = getline('.')
   endif
+  if exists('g:watch_tree_marks')
+    let s.tree_marks = simpletree#ExternalMarkedPaths()
+    let s.tree_filter = simpletree#FilterSource()
+    let s.tree_redo = simpletree#CanRedoMarks()
+  endif
   if exists('g:watch_finder')
     let s.results = bufname() ==# 'SimpleFinder' ? getline(4, 5) : []
     let id = get(filter(popup_list(), {_, p -> getwinvar(p, 'simplefinder_preview_owner', 0) == win_getid()}), 0, 0)

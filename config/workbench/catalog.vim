@@ -212,6 +212,8 @@ export const ACTIONS = [
   {id: 'simple_tree_filter_bookmarks', command: 'SimpleTreeFilterBookmarks', label: '文件树只看项目书签', title: 'Filter tree to project bookmarks', scope: 'tree'},
   {id: 'simple_tree_clear_filter', command: 'SimpleTreeClearFilter', label: '清除文件树筛选', title: 'Clear project tree filter', scope: 'tree-filtered'},
   {id: 'simple_tree_mark_visible', command: 'SimpleTreeMarkVisible', label: '标记文件树中的可见文件', title: 'Mark visible files in tree', scope: 'tree'},
+  {id: 'simple_tree_mark_undo', command: 'SimpleTreeMarkUndo', label: '撤销上次文件树标记变更', title: 'Undo last tree mark change', scope: 'tree-mark-undo'},
+  {id: 'simple_tree_mark_redo', command: 'SimpleTreeMarkRedo', label: '重做文件树标记变更', title: 'Redo tree mark change', scope: 'tree-mark-redo'},
   {id: 'simple_tree_invert_visible', command: 'SimpleTreeMarkVisible', bang: '!', label: '反选文件树中的可见文件', title: 'Invert visible file marks in tree', scope: 'tree'},
   {id: 'simple_multi_loclist', command: 'SimpleMultiLoclist', label: '将多选导出到位置列表', title: 'Send selections to location list', scope: 'selection-text'},
   {id: 'simple_multi_restore', command: 'SimpleMultiFromLoclist', label: '从位置列表恢复多选', title: 'Restore selections from location list', scope: 'selection-restore'},

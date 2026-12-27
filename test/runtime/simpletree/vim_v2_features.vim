@@ -134,6 +134,19 @@ if index(caps, 'watch') >= 0
   call assert_true(WaitFor(() => len(simpletree#TestGetState().watched) > 0), 'expanded root should be watched')
   call writefile(['z'], base .. '/watched-new.txt')
   call assert_true(WaitFor(() => match(join(TreeLines()), 'watched-new') >= 0, 6000), 'external create should appear via fs_event without manual refresh')
+  # A cleared mark still has history. Observing a deletion must retire
+  # that path before another file can be created under the same name.
+  simpletree#OnRevealActive(base .. '/watched-new.txt')
+  simpletree#OnMarkToggle()
+  SimpleTreeMarkClear
+  assert_true(simpletree#CanUndoMarks())
+  assert_equal(0, delete(base .. '/watched-new.txt'))
+  assert_true(WaitFor(() => match(TreeLines(), 'watched-new') < 0, 6000))
+  assert_false(simpletree#CanUndoMarks())
+  writefile(['replacement'], base .. '/watched-new.txt')
+  assert_true(WaitFor(() => match(TreeLines(), 'watched-new') >= 0, 6000))
+  assert_false(simpletree#MarkUndo())
+  assert_equal([], simpletree#ExternalMarkedPaths())
 endif
 
 # ---------- 过滤 ----------

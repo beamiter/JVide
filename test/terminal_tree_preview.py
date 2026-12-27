@@ -68,6 +68,28 @@ class TreePreview(unittest.TestCase):
                 for field in ("origin", "windows", "peers"):
                     self.assertEqual(back[field], tree[field], field)
 
+    def test_batch_mark_history_survives_preview_and_restores_the_marked_view(self):
+        with self.pty.editor("forge", SETUP + "\nlet g:watch_tree_marks = 1\n"):
+            tree = self.open_tree()
+            self.pty.send("gA")
+            marked = self.pty.wait(lambda s: len(s["tree_marks"]) >= 3)
+            self.pty.send("gV")
+            self.pty.wait(lambda s: s["tree_filter"] == "marked")
+            self.pty.send("P")
+            self.pty.wait(lambda s: s.get("peek_title"))
+            self.pty.send("\x1b")
+            self.pty.wait(lambda s: not s["popups"] and s["mode"] == "n")
+            self.pty.send("gU")
+            undone = self.pty.wait(lambda s: not s["popups"] and not s["tree_marks"] and s["tree_redo"])
+            self.assertEqual(undone["tree_filter"], "marked")
+            self.pty.send("gR")
+            restored = self.pty.wait(lambda s: s["tree_marks"] == marked["tree_marks"] and not s["tree_redo"])
+            self.assertEqual(restored["origin"], tree["origin"])
+            self.pty.send("gMgU")
+            self.pty.wait(lambda s: s["tree_marks"] == marked["tree_marks"] and s["tree_redo"])
+            self.pty.send("gF")
+            self.pty.wait(lambda s: not s["tree_filter"] and s["tree_marks"] == marked["tree_marks"])
+
     def test_title_skips_binary_and_opens_only_selected_neighbor(self):
         with self.pty.editor("anvil", SETUP):
             (self.pty.state.parent / "src" / "cast.bin").write_bytes(b"\x00binary")

@@ -280,6 +280,20 @@ and rebuild all services together.
 :SimpleTreeMarkClear
         Clear every mark.  Same as gM in the tree.
 
+                                              *:SimpleTreeMarkUndo*
+                                              *:SimpleTreeMarkRedo*
+:SimpleTreeMarkUndo
+:SimpleTreeMarkRedo
+        Undo (gU) or redo (gR) the last change to tree marks. A Visual
+        selection, marking siblings, marking or inverting visible files,
+        importing a result list and clearing marks each count as one step.
+        Changes apply to the original paths even after you collapse a
+        directory, change filters or replace the quickfix list.
+
+        A tree must be open in this tab. These commands preserve focus,
+        the current filter and the clipboard. They never change files.
+        See |simpletree-marks| for history limits and invalidation.
+
                                             *:SimpleTreeStateClear*
 :SimpleTreeStateClear
         Delete the persisted session state (the per-root expanded sets and the
@@ -359,6 +373,8 @@ gm      Mark every visible node sharing the cursor node's parent directory.
 gA      Mark all visible files. See |:SimpleTreeMarkVisible|.
 gI      Invert visible file marks. Same as :SimpleTreeMarkVisible!.
 gM      Clear all marks.  Also available as |:SimpleTreeMarkClear|.
+gU      Undo a mark change. See |:SimpleTreeMarkUndo|.
+gR      Redo a mark change. See |:SimpleTreeMarkRedo|.
 P       Preview while keeping tree focus. In JVide's ordinary terminal
         mode, see |g:simpletree_popup_preview|.
 K       Show the full name and parent directory without opening the file
@@ -417,7 +433,11 @@ filter_quickfix, filter_marked, filter_bookmarks, filter_git, filter_staged,
 clear_filter, find, find_next, find_prev, sort_cycle, sort_reverse,
 bookmark_toggle,
 bookmark_list, bookmark_next, bookmark_prev, mark_toggle, mark_next,
-mark_prev, mark_siblings, mark_visible, invert_visible, mark_clear.
+mark_prev, mark_siblings, mark_visible, invert_visible, mark_clear, mark_undo,
+mark_redo.
+
+The default gU and gR bindings respect existing mappings. Use mark_undo
+and mark_redo in |g:simpletree_mappings| to assign them explicitly.
 
 The mark_toggle action installs a Visual-mode mapping on the same key as its
 Normal-mode one, so remapping it moves both.
@@ -1094,6 +1114,17 @@ changes — by a tree key (., d, C, root-up), by auto-follow, or by |:SimpleTree
 {dir} from any tab page — and after a successful paste; a refresh keeps them but
 drops any whose path no longer exists.
 
+Mark history is shared by tabs displaying the same tree. After gU, changing
+the marked set starts a new branch. Repeating a command that changes no
+marks keeps the redo steps. Refresh and replay discard vanished paths from
+history. Changing the root or completing a paste, rename or delete resets
+history. No mark history is saved to disk.
+
+The tree retains up to 64 changes within a 4 MiB budget, counting each
+changed path as its byte length plus 64 bytes. The oldest changes expire
+first. A single batch larger than the budget still changes all requested
+marks and resets history.
+
 ==============================================================================
 10. TAB PAGES                                       *simpletree-tabpages*
 
@@ -1218,6 +1249,14 @@ simpletree#ExternalMarkedPaths()
 simpletree#MarkedCount()
         Return the number of marked paths, including directories. This reads
         the current count without copying, sorting or checking any paths.
+
+                                        *simpletree#CanUndoMarks()*
+                                        *simpletree#CanRedoMarks()*
+simpletree#CanUndoMarks()
+simpletree#CanRedoMarks()
+        Return true if there is a stored undo or redo step. These checks
+        do not access the filesystem or check whether a tree is visible
+        in the current tab.
 
                                         *simpletree#ExternalSetRoot()*
 simpletree#ExternalSetRoot({path} [, {source} [, {opts}]])

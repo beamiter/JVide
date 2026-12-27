@@ -356,6 +356,8 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeLog	simpletree.txt	/*:SimpleTreeLog*
 :SimpleTreeMarkClear	simpletree.txt	/*:SimpleTreeMarkClear*
 :SimpleTreeMarkQuickfix	simpletree.txt	/*:SimpleTreeMarkQuickfix*
+:SimpleTreeMarkRedo	simpletree.txt	/*:SimpleTreeMarkRedo*
+:SimpleTreeMarkUndo	simpletree.txt	/*:SimpleTreeMarkUndo*
 :SimpleTreeMarkVisible	simpletree.txt	/*:SimpleTreeMarkVisible*
 :SimpleTreeMarkedQuickfix	simpletree.txt	/*:SimpleTreeMarkedQuickfix*
 :SimpleTreePickBookmark	simpletree.txt	/*:SimpleTreePickBookmark*
@@ -1114,6 +1116,8 @@ simpleterminal-remote	simpleterminal.txt	/*simpleterminal-remote*
 simpleterminal-workbench	simpleterminal.txt	/*simpleterminal-workbench*
 simpleterminal.txt	simpleterminal.txt	/*simpleterminal.txt*
 simpletree	simpletree.txt	/*simpletree*
+simpletree#CanRedoMarks()	simpletree.txt	/*simpletree#CanRedoMarks()*
+simpletree#CanUndoMarks()	simpletree.txt	/*simpletree#CanUndoMarks()*
 simpletree#ExternalDropDirectory()	simpletree.txt	/*simpletree#ExternalDropDirectory()*
 simpletree#ExternalMarkedPaths()	simpletree.txt	/*simpletree#ExternalMarkedPaths()*
 simpletree#ExternalSelectedNode()	simpletree.txt	/*simpletree#ExternalSelectedNode()*

@@ -437,6 +437,8 @@ command! SimpleTreeClearFilter call simpletree#ClearFilter()
 nnoremap <silent> <Plug>(simpletree-mark-quickfix) <Cmd>SimpleTreeMarkQuickfix<CR>
 nnoremap <silent> <Plug>(simpletree-marked-quickfix) <Cmd>SimpleTreeMarkedQuickfix<CR>
 command! SimpleTreeMarkClear     call simpletree#OnMarkClear()
+command! SimpleTreeMarkUndo      call simpletree#MarkUndo()
+command! SimpleTreeMarkRedo      call simpletree#MarkRedo()
 command! SimpleTreeStateClear    call simpletree#StateClear()
 
 nnoremap <silent> <Plug>(simpletree-toggle) <Cmd>SimpleTree<CR>
