@@ -373,15 +373,18 @@ All options must be set before the plugin is loaded.
         in the tracked window determines the match, including 'smartcase'.
         Multiline matches mark the band containing their start.
 
-        A minimap row is marked when any line in its range matches, so the
-        projection reads each row's range only until its first hit and stops
-        there; buffer size is no longer a reason to skip it.  A pattern that
-        matches nowhere in a buffer of several million lines exhausts the scan
-        budget instead: the rows decided so far are shown and the statusline
-        gains a "~" marker to say the overview is incomplete.
+        A single probe can cross several empty rows. Once it finds a hit,
+        the next probe starts after the matching row's entire range. Only
+        the lines searched count towards the 200,000 line budget. The
+        statusline shows "~" if the budget runs out before the end.
         Simple lowercase ASCII searches on large buffers scan in short
-        timer slices under all case settings. The same marker appears
-        while that projection is pending; only the current search publishes.
+        timer slices under all case settings. The same marker appears while
+        that projection is pending. Only the current search publishes.
+
+        After |:nohlsearch|, repeating the same short lowercase ASCII search
+        with |n| or |N| can reuse its last complete projection. This also
+        works for searches with no matches. Editing the buffer, changing
+        case rules or resizing the row bands invalidates the result.
 
 *g:simpleminimap_incremental*
         Boolean number, default 1.  Cache each band's sampled text and let a

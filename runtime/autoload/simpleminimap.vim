@@ -4,9 +4,8 @@ const PROTOCOL_VERSION = 3
 const MIN_RENDER_HEIGHT = 1
 const MAX_BACKEND_RESTARTS = 3
 const RESTART_WINDOW_MS = 60000.0
-# Search projection probes the source buffer one bounded sub-chunk at a time
-# and abandons a row band at its first hit, so a dense
-# pattern costs a few hundred lines per row rather than the whole buffer.
+# Search projection stops at the first hit in each row band. A timer may
+# inspect up to SEARCH_CHUNKS_PER_TICK chunks' worth of lines at a time.
 # SEARCH_MAX_SCAN_LINES caps the pathological case -- a pattern that matches
 # nowhere in a multi-million-line buffer -- and marks the projection partial.
 const SEARCH_CHUNK_LINES = 400
@@ -1747,6 +1746,7 @@ def Schedule(key: string, delay: number = -1, force: bool = false)
   var session = sessions[key]
   if force
     session.force_render = true
+    session.search_cache = {}
   endif
   if get(session, 'timer', 0) > 0
     timer_stop(session.timer)
@@ -1913,6 +1913,7 @@ def ClearMatches(key: string)
   sessions[key].search_rows = []
   sessions[key].search_partial = false
   sessions[key].search_state = []
+  sessions[key].search_cache = {}
 enddef
 
 
@@ -2391,10 +2392,15 @@ def StopSearch(session: dict<any>)
 enddef
 
 
-def PublishSearch(key: string, marked: list<number>, partial: bool)
+def PublishSearch(key: string, marked: list<number>, partial: bool, literal_bands: list<any> = [])
   var session = sessions[key]
   session.search_rows = marked
   session.search_partial = partial
+  if !partial && !empty(literal_bands)
+    # :nohlsearch hides the projection, then n/N re-enables it. Keep only
+    # the last complete literal result, including a proven absence of hits.
+    session.search_cache = {state: session.search_state, bands: literal_bands, marked: marked}
+  endif
   if !empty(marked)
     session.search_match = matchaddpos('SimpleMinimapSearch', marked,
       12, -1, {window: session.winid})
@@ -2431,7 +2437,7 @@ def SearchTick(key: string, timer: number)
   job.marked->extend(result[0])
   if empty(result[2])
     StopSearch(session)
-    PublishSearch(key, job.marked, result[1])
+    PublishSearch(key, job.marked, result[1], job.bands)
     redrawstatus
   else
     job.resume = result[2]
@@ -2464,28 +2470,39 @@ def UpdateSearch(key: string, force: bool = false)
   DeleteMatch(key, 'search_match')
   session.search_rows = []
   session.search_partial = false
+  if empty(state) || (!empty(session.search_cache) && session.search_cache.state[1] !=# @/)
+    session.search_cache = {}
+  endif
   if empty(state) || !v:hlsearch || @/ ==# ''
       || empty(session.rows)
       || !WindowExists(session.winid)
       || !bufexists(session.source_bufnr)
     return
   endif
+  var bands = SearchBands(session)
+  var cached = session.search_cache
+  if !empty(cached) && state ==# cached.state && bands ==# cached.bands
+    session.search_reuses += 1
+    PublishSearch(key, cached.marked, false)
+    return
+  endif
+  session.search_cache = {}
   # Slice short lowercase literals regardless of the user's case settings.
   # General Vim regexes can depend on mutable cursor/marks/window state across
   # callbacks. Small buffers and other patterns keep their current behavior.
-  if session.source_lines >= SEARCH_DEFER_MIN_LINES
-      && strlen(@/) <= 128 && @/ =~# '\m^[a-z0-9_-]\+$'
+  var literal = strlen(@/) <= 128 && @/ =~# '\m^[a-z0-9_-]\+$'
+  if literal && session.source_lines >= SEARCH_DEFER_MIN_LINES
     session.search_partial = true
     session.search_job = {
-      state: state, rows: session.rows, bands: SearchBands(session),
+      state: state, rows: session.rows, bands: bands,
       resume: [0, 0, SEARCH_MAX_SCAN_LINES], marked: [],
       timer: timer_start(1, function(SearchTick, [key])),
     }
     return
   endif
 
-  var projected = NativeSearch(session, SearchBands(session), [0, 0, SEARCH_MAX_SCAN_LINES])
-  PublishSearch(key, projected[0], projected[1])
+  var projected = NativeSearch(session, bands, [0, 0, SEARCH_MAX_SCAN_LINES])
+  PublishSearch(key, projected[0], projected[1], literal ? bands : [])
 enddef
 
 
@@ -2494,10 +2511,15 @@ enddef
 def NativeSearch(session: dict<any>, bands: list<any>, resume: list<number>,
     chunks: number = 0): list<any>
   var winid = get(session, 'source_winid', 0)
-  if !WindowExists(winid) || get(WindowInfo(winid), 'bufnr', -1) != session.source_bufnr
-    return [[], true, []]
-  endif
   try
+    # CursorMoved normally runs in the tracked source. Only background
+    # windows need an Ex command and a JSON round trip for each slice.
+    if win_getid() == winid && bufnr() == session.source_bufnr
+      return AdvanceNativeSearch(bands, resume, chunks)
+    endif
+    if get(WindowInfo(winid), 'bufnr', -1) != session.source_bufnr
+      return [[], true, []]
+    endif
     var raw = win_execute(winid,
       printf('echo json_encode(simpleminimap#SearchSmartcaseProbe(%s, %s, %d))',
         string(bands), string(resume), chunks))
@@ -2525,18 +2547,13 @@ def AdvanceNativeSearch(bands: list<any>, resume: list<number>, chunks: number):
   var view = winsaveview()
   var marked: list<number> = []
   var [index, line, budget] = resume
-  var last_line = line('$')
+  var last_line = empty(bands) ? 0 : min([line('$'), bands[-1][1]])
   var scanned = 0
   try
     while index < len(bands)
-      if line == 0
-        line = bands[index][0]
-      endif
-      var row_end = min([bands[index][1], last_line])
-      if line > row_end
-        index += 1
-        line = 0
-        continue
+      line = max([line, bands[index][0]])
+      if line > last_line
+        break
       endif
       if budget <= 0
         return [marked, true, []]
@@ -2544,26 +2561,35 @@ def AdvanceNativeSearch(bands: list<any>, resume: list<number>, chunks: number):
       if chunks > 0 && scanned >= chunks
         return [marked, true, [index, line, budget]]
       endif
-      var chunk_end = min([row_end, line + SEARCH_CHUNK_LINES - 1, line + budget - 1])
-      budget -= chunk_end - line + 1
-      scanned += 1
+
+      # Probe across contiguous bands in one native call. This avoids
+      # restarting Vim's matcher every 400 lines for sparse or absent hits.
+      var stop = min([last_line, line + budget - 1])
+      if chunks > 0
+        stop = min([stop, line + (chunks - scanned) * SEARCH_CHUNK_LINES - 1])
+      endif
       cursor(line, 1)
-      var found = searchpos('', 'cnW', chunk_end)[0]
-      if found >= line
-        # stopline bounds where Vim starts testing the expression. A
-        # multiline \zs can put the actual match in a later chunk or band.
-        while index < len(bands) && found > bands[index][1]
-          index += 1
-        endwhile
-        if index >= len(bands)
-          break
-        endif
+      var found = searchpos('', 'cnW', stop)[0]
+      # A multiline \zs can put the start beyond stop, even in a later
+      # band. Mark that band and never scan its remaining lines.
+      var hit = found >= line
+      var through = hit ? found : stop
+      var used = min([through, stop]) - line + 1
+      budget -= used
+      scanned += (used + SEARCH_CHUNK_LINES - 1) / SEARCH_CHUNK_LINES
+      while index < len(bands) && through > bands[index][1]
+        index += 1
+      endwhile
+      if index >= len(bands)
+        break
+      endif
+      if hit && through >= bands[index][0]
         marked->add(index + 1)
         index += 1
-        line = 0
-      else
-        line = chunk_end + 1
+      elseif through == bands[index][1]
+        index += 1
       endif
+      line = through + 1
     endwhile
   finally
     winrestview(view)
@@ -2612,12 +2638,8 @@ enddef
 
 # The minimap rows covered by the source window's visible range: the "thumb"
 # of the scrollbar.  Returns [0, 0] when there is nothing to project.
-def ViewportRows(session: dict<any>): list<number>
-  if empty(get(session, 'rows', [])) || !WindowExists(get(session, 'source_winid', 0))
-    return [0, 0]
-  endif
-  var source_info = WindowInfo(session.source_winid)
-  if empty(source_info)
+def ViewportRows(session: dict<any>, source_info: dict<any> = WindowInfo(session.source_winid)): list<number>
+  if empty(get(session, 'rows', [])) || empty(source_info)
     return [0, 0]
   endif
   var top_line = max([1, get(source_info, 'topline', 1)])
@@ -2645,7 +2667,7 @@ def UpdateViewport(key: string)
   var top_line = max([1, get(source_info, 'topline', 1)])
   var cursor_pos = getcurpos(session.source_winid)
   var cursor_line = len(cursor_pos) > 1 ? cursor_pos[1] : top_line
-  var band = ViewportRows(session)
+  var band = ViewportRows(session, source_info)
   var first_row = band[0]
   var last_row = band[1]
   var cursor_row = RowForSourceLine(session.rows, cursor_line)
@@ -2942,6 +2964,8 @@ def OpenForCurrentTab()
       search_rows: [],
       search_partial: false,
       search_state: [],
+      search_cache: {},
+      search_reuses: 0,
       preview_origin: [],
       drag_anchor: {},
       last_scroll: [],

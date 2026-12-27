@@ -81,6 +81,32 @@ if exists('*searchpos')
         \ 'a pattern matching nowhere still terminates ('
         \ .. float2nr(s:elapsed) .. 'ms)')
 
+  " A complete negative result remains useful after :nohlsearch, but
+  " edits while highlights are hidden must invalidate it.
+  let s:reuses = s:session.search_reuses
+  function! s:HideSearch() abort
+    let v:hlsearch = 0
+    call simpleminimap#OnCursorMoved(s:source_winid)
+    call assert_equal([], s:Session().search_rows)
+    call assert_equal(-1, s:Session().search_match)
+    let v:hlsearch = 1
+  endfunction
+  call s:HideSearch()
+  call simpleminimap#OnCursorMoved(s:source_winid)
+  call assert_equal(s:reuses + 1, s:Session().search_reuses)
+  call assert_equal([], s:Session().search_rows)
+  call s:HideSearch()
+  call setline(25000, @/)
+  call simpleminimap#OnCursorMoved(s:source_winid)
+  call assert_equal(s:reuses + 1, s:Session().search_reuses)
+  let s:positive = s:Session().search_rows
+  call assert_equal(1, len(s:positive))
+  call s:HideSearch()
+  call simpleminimap#OnCursorMoved(s:source_winid)
+  call assert_equal(s:reuses + 2, s:Session().search_reuses)
+  call assert_equal(s:positive, s:Session().search_rows)
+  call assert_true(s:Session().search_match > 0)
+
   " A pattern confined to one region marks only the rows covering it.
   call setline(25000, 'a unique-projection-marker here')
   let @/ = 'unique-projection-marker'
@@ -133,6 +159,12 @@ if exists('*searchpos')
   call s:CheckSearch([400, s:boundary])
   call assert_equal([[], v:true, []], simpleminimap#SearchSmartcaseProbe([[1, 500]], [0, 0, 399]),
         \ 'the final chunk stops at the remaining scan budget')
+  call assert_equal([[3], v:false, []], simpleminimap#SearchSmartcaseProbe(
+        \ [[1, 127], [128, 399], [400, 500]], [0, 0, 400]),
+        \ 'a hit on the final permitted line marks its band across several empty bands')
+  call assert_equal([[1, 2], v:false, []], simpleminimap#SearchSmartcaseProbe(
+        \ [[1, s:boundary - 1], [s:boundary, 50000]], [0, 0, 401]),
+        \ 'a sparse match skips the rest of its band without charging unrelated lines')
   let @/ = 'ABC桥\n\zs下一行'
   call s:CheckSearch([401, s:boundary + 1])
   set ignorecase
@@ -225,6 +257,12 @@ if exists('*searchpos')
   if !empty(s:initial_job)
     let s:bounded = simpleminimap#SearchSmartcaseProbe([[1, 15000]], [0, 0, 200000], 8)
     call assert_equal([[], v:true, [0, 3201, 196800]], s:bounded)
+    let s:small_bands = [[1, 400], [401, 1200], [1201, 5000], [5001, 15000]]
+    let s:across = simpleminimap#SearchSmartcaseProbe(s:small_bands, [0, 0, 200000], 3)
+    call assert_equal([[], v:true, [2, 1201, 198800]], s:across,
+          \ 'a timer stopping exactly on a band boundary resumes at the next band')
+    call assert_equal([[4], v:false, []], simpleminimap#SearchSmartcaseProbe(s:small_bands, s:across[2]),
+          \ 'a resumed sparse scan still projects the correct later band')
   endif
 
   let s:timer_observation = []
@@ -260,6 +298,25 @@ if exists('*searchpos')
   call assert_equal(s:cursor_state, [v:searchforward, winsaveview(), getjumplist(), win_getid()],
         \ 'timer slices leave the original window, view, jump list and search direction alone')
   call assert_equal({}, get(s:Session(), 'search_job', {}), 'completed job no longer owns a timer')
+  call assert_equal({}, s:Session().search_cache, 'do not cache a result truncated by the line budget')
+
+  " A common literal finishes within the budget even here. Re-enabling
+  " highlight restores all of its rows without starting another timer.
+  let @/ = 'filler'
+  call simpleminimap#OnCursorMoved(s:source_winid)
+  let s:attempt = 0
+  while !empty(s:Session().search_job) && s:attempt < 300
+    sleep 10m
+    let s:attempt += 1
+  endwhile
+  let s:finished = s:Session()
+  call assert_false(s:finished.search_partial)
+  call assert_true(len(s:finished.search_rows) > 1)
+  call s:HideSearch()
+  call simpleminimap#OnCursorMoved(s:source_winid)
+  call assert_equal({}, s:Session().search_job)
+  call assert_equal(s:finished.search_rows, s:Session().search_rows)
+  call assert_equal(s:finished.search_reuses + 1, s:Session().search_reuses)
 
   let @/ = 'retainedprobe'
   let v:hlsearch = 1
