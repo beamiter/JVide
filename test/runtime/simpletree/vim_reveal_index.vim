@@ -6,6 +6,8 @@ execute 'set runtimepath^=' .. fnameescape(RUNTIME)
 g:simpletree_daemon_path = g:jvide_daemon_path
 g:simpletree_state_file = tempname() .. '/state.json'
 g:simpletree_persist_width = 0
+g:simpletree_width = 30
+g:simpletree_responsive_width = 0
 g:simpletree_auto_refresh = 0
 g:simpletree_auto_follow = 0
 g:simpletree_use_watcher = 0
@@ -67,6 +69,40 @@ assert_equal(row, getcurpos(TREE)[1])
 win_gotoid(TREE)
 assert_equal(LAST, simpletree#ExternalSelectedPath())
 assert_equal(RENDERS, simpletree#TestGetState().render_stats.renders)
+
+# Changed preferences must refit even if the current window has not moved.
+assert_equal(30, winwidth(0))
+for responsive in [0, 1]
+  g:simpletree_responsive_width = responsive
+  g:simpletree_width = 18
+  SimpleTreeReveal head.txt
+  assert_equal(18, winwidth(0))
+  vertical resize 22
+  g:SimpleTreeCaptureWidth()
+  SimpleTreeReveal tail.txt
+  assert_equal(22, winwidth(0))
+  var fitted = simpletree#TestGetState().render_stats.renders
+  SimpleTreeReveal head.txt
+  SimpleTreeReveal tail.txt
+  assert_equal(fitted, simpletree#TestGetState().render_stats.renders)
+endfor
+
+# Turning off responsive sizing must restore the same preferred width.
+var saved_cols = &columns
+set columns=60
+g:simpletree_width = 33
+SimpleTreeReveal head.txt
+assert_equal(20, winwidth(0))
+g:simpletree_responsive_width = 0
+SimpleTreeReveal tail.txt
+assert_equal(33, winwidth(0))
+&columns = saved_cols
+g:simpletree_width = 6
+SimpleTreeReveal head.txt
+assert_equal(10, winwidth(0))
+const CLAMPED = simpletree#TestGetState().render_stats.renders
+SimpleTreeReveal tail.txt
+assert_equal(CLAMPED, simpletree#TestGetState().render_stats.renders)
 
 # A same-line-count edit invalidates both reuse and the diff baseline.
 var original = getline('.')

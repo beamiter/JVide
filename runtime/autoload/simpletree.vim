@@ -6383,7 +6383,11 @@ enddef
 def FocusRenderedFile(path: string): bool
   if s_render_cache_off || s_render_deferred || s_render_timer != 0
       || !empty(s_reveal_waiting) || !empty(s_filter_focus) || !WinValid()
-      || !RenderedBufferCurrent() || s_render_width != winwidth(s_winid)
+    return false
+  endif
+  # As in Render(), apply current sizing preferences before comparing widths.
+  EnsureWindowAndBuffer()
+  if !RenderedBufferCurrent() || s_render_width != winwidth(s_winid)
       || RenderConfigSig() !=# s_render_cfg_sig
       || !SubtreeValidPath(s_root, get(g:, 'simpletree_show_root', 1) ? 1 : 0)
       || !FocusPath(path)
