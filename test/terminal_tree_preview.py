@@ -225,6 +225,27 @@ let g:watch_excerpts = 1
                 self.assertEqual(state["tree_marks"], marked["tree_marks"])
                 self.assertEqual(state["origin"], tree["origin"])
 
+    def test_filter_combine_actions_compare_original_snapshots_and_replay(self):
+        setup = SETUP + "\nlet g:watch_tree_rows = 1\nlet g:watch_tree_marks = 1\n"
+        with self.pty.editor("forge", setup):
+            tree = self.open_tree()
+            self.pty.send(":SimpleTreeMarkPattern ^c\\(art\\|heckout\\)\r:SimpleTreeFilterMarked\r")
+            marked = self.pty.wait(lambda s: s["tree_filter"] == "marked" and len(s["tree_marks"]) == 2)
+            self.pty.send(":call setreg('a', ['checkout.txt', 'nested/other.txt'], 'V')\r:SimpleTreeFilterRegister a\r")
+            self.pty.wait(lambda s: s["tree_filter"] == "register" and "other.txt" in s["tree_rows"])
+            self.pty.send(":call setreg('a', ['cart.txt'], 'V')\r")
+            names = ("cart.txt", "checkout.txt", "other.txt")
+            for operation, expected in [("intersect", [False, True, False]), ("subtract", [True, False, False]),
+                                        ("xor", [True, False, True]), ("union", [True, True, True])]:
+                self.pty.send(f":VimrcAction simple_tree_filter_{operation}\r")
+                result = self.pty.wait(lambda s: s["tree_filter"] == operation and
+                                       [name in s["tree_rows"] for name in names] == expected)
+                self.assertEqual((result["origin"], result["tree_marks"]), (tree["origin"], marked["tree_marks"]))
+                self.pty.send("[F")
+                self.pty.wait(lambda s: s["tree_filter"] == "register" and "other.txt" in s["tree_rows"])
+            self.pty.send("]F")
+            self.pty.wait(lambda s: s["tree_filter"] == "union" and all(n in s["tree_rows"] for n in names))
+
     def test_argument_filter_uses_mark_intersection_without_changing_arguments(self):
         setup = SETUP + "\nlet g:watch_arguments = 1\nlet g:watch_tree_marks = 1\n"
         with self.pty.editor("forge", setup):
