@@ -2812,9 +2812,13 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 如需默认启用，在 =~/.vimrc.before= 加 ~let g:simplefinder_word_regexp = 1~。
 远程整词搜索需要远端安装 =rg=。本地更新旧后端后请执行 =:JVideBuild= 并重启 Vim。
 
-在大型项目的 =:SimpleFinderFiles= 中连续输入普通英文文件名时，后端会复用同一份
-文件列表上一次的全部匹配，包含没有显示在第一页的路径。文件列表更新、扩大查询范围
-或输入特殊匹配符时会重新检索完整列表。
+在 =:SimpleFinderFiles= 中退格或重新输入刚才的查询时，后端可以直接恢复排名、
+高亮和命中数，中文和特殊匹配符也适用。至少有 2,000 个文件时，后端在同一份
+文件列表上最多记住 8 个查询，每个查询限 256 字节。文件列表更新后会重新搜索。
+
+普通英文查询可以在中间插入字符。例如从 =sf= 改到 =src/foo=，只需在 =sf= 的
+全部命中中重新评分，包含未显示在第一页的路径。这项优化适用于英文字母、数字、
+=.=、=_=、=/=、=-= 组成的查询，且先前的完整命中不超过 8,192 项。
 
 使用 =:SimpleFinderIGrep= 搜索本地磁盘时，=Ctrl-B= 多选和结果导出还支持
 前 256 条长度为 513 到 4096 字节的命中行，面板外的匹配也会一并核对。
@@ -3653,6 +3657,16 @@ VIMRC_SKIP_UPDATE_CHECK=1 vim -Nu .vimrc -n -i NONE -es \
 
 #+begin_src sh
 vim -Nu NONE -n -i NONE -es -S test/navigation_benchmark.vim
+#+end_src
+
+比较文件查询时，脚本在临时目录创建 50,000 个文件，使用 4 个线程并返回前
+30 项。分别测量插入字符、退格、重复宽泛查询和新查询，每类取 41 轮的中位数。
+计时从写入请求到读完响应，单位为毫秒，不含首次扫描、JSON 解码和 Vim 绘制。
+指定 =--baseline= 时会交替测量两个版本，逐次核对返回内容，忽略耗时字段。
+
+#+begin_src sh
+python3 -B test/simplefinder_benchmark.py
+python3 -B test/simplefinder_benchmark.py --baseline /path/to/previous/jvide-daemon
 #+end_src
 
 检查内容包括：

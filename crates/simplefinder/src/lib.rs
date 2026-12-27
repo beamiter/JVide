@@ -636,34 +636,122 @@ fn build_path_overrides(
 /// thread setup than it saves.
 const FUZZY_CHUNK_MIN: usize = 2_000;
 
-// Keep one complete set of matching path indices per daemon, independent
-// of the visible page size. A broad query must not grow this indefinitely.
+// Per daemon, eight slots of at most 64 KiB of candidates (64-bit host),
+// 60 KiB of ranked rows and highlights, and 256 query bytes each. Boxed
+// slices keep the retained capacity exact. No file names or walks are copied.
+const MAX_REFINEMENTS: usize = 8;
 const MAX_REFINEMENT_HITS: usize = 8192;
+const MAX_REFINEMENT_PAGE: usize = 60 * 1024;
+const MAX_REFINEMENT_QUERY: usize = 256;
+
+struct RankedRow {
+    index: usize,
+    score: i64,
+    highlights_end: usize,
+}
+
+struct SavedQuery {
+    files: Weak<Vec<String>>,
+    query: Box<str>,
+    total: usize,
+    // Only a complete set can narrow another query. The ranked prefix
+    // remains useful for exact repeats even if the full set was too big.
+    hits: Option<Box<[usize]>>,
+    rows: Box<[RankedRow]>,
+    highlights: Box<[usize]>,
+}
+
+impl SavedQuery {
+    fn covers(&self, query: &str, max: usize) -> bool {
+        self.query.as_ref() == query && self.rows.len() >= self.total.min(max)
+    }
+
+    fn replay(
+        &self,
+        files: &[String],
+        max: usize,
+        token: &CancellationToken,
+    ) -> Option<(Vec<FileItem>, usize)> {
+        let mut start = 0;
+        let mut items = Vec::with_capacity(max.min(self.total));
+        for row in self.rows.iter().take(max) {
+            if token.is_cancelled() {
+                return None;
+            }
+            items.push(FileItem {
+                path: files[row.index].clone(),
+                score: row.score,
+                indices: self.highlights[start..row.highlights_end].to_vec(),
+            });
+            start = row.highlights_end;
+        }
+        Some((items, self.total))
+    }
+}
 
 #[derive(Default)]
 struct FileRefinement {
-    files: Weak<Vec<String>>,
-    query: String,
-    hits: Arc<Vec<usize>>,
+    recent: Vec<Arc<SavedQuery>>,
 }
 
 impl FileRefinement {
-    // Only a single plain ASCII fuzzy atom is monotone under extension.
+    // A single plain ASCII fuzzy atom is monotone under insertion.
     // Adding an uppercase letter can tighten smart case, but never relax
     // it. Operators, escapes and grapheme changes need a fresh ranking.
     fn eligible(query: &str) -> bool {
-        !query.is_empty()
-            && query.len() <= 256
-            && query
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
     }
 
-    fn candidates(&self, files: &Arc<Vec<String>>, query: &str) -> Option<Arc<Vec<usize>>> {
-        // The same root can yield a different list after an invalidation,
-        // TTL expiry or filter change. Never keep the old walk alive here.
-        (self.files.ptr_eq(&Arc::downgrade(files)) && query.starts_with(&self.query))
-            .then(|| Arc::clone(&self.hits))
+    fn lookup(
+        &mut self,
+        files: &Arc<Vec<String>>,
+        query: &str,
+        max: usize,
+        plain: bool,
+    ) -> Option<Arc<SavedQuery>> {
+        let walk = Arc::downgrade(files);
+        let mut best = None;
+        let mut count = usize::MAX;
+        for (i, saved) in self.recent.iter().enumerate().rev() {
+            // TTL expiry, changed walk options or a tree mutation can
+            // give the very same root a different set of path indices.
+            if !saved.files.ptr_eq(&walk) {
+                continue;
+            }
+            if saved.covers(query, max) {
+                best = Some(i);
+                break;
+            }
+            // The old text may be a subsequence anywhere in the new one,
+            // e.g. "sf" -> "src/foo". Prefer the smallest complete set.
+            if plain
+                && saved.hits.is_some()
+                && saved.total < count
+                && saved.query.len() <= query.len()
+            {
+                let mut bytes = query.bytes();
+                if saved.query.bytes().all(|b| bytes.any(|next| next == b)) {
+                    count = saved.total;
+                    best = Some(i);
+                }
+            }
+        }
+        let saved = self.recent.remove(best?);
+        self.recent.push(Arc::clone(&saved));
+        Some(saved)
+    }
+
+    fn remember(&mut self, saved: SavedQuery) {
+        self.recent.retain(|entry| {
+            entry.files.strong_count() > 0
+                && !(entry.files.ptr_eq(&saved.files) && entry.query == saved.query)
+        });
+        if self.recent.len() == MAX_REFINEMENTS {
+            self.recent.remove(0);
+        }
+        self.recent.push(Arc::new(saved));
     }
 }
 
@@ -674,7 +762,7 @@ const EXACT_FILE_SCORE: i64 = u32::MAX as i64 + 1;
 // The worst retained match is at the top of the heap. Borrow each path
 // from the cached list: no allocation per hit, even for a one-letter query
 // that matches every file in a large project.
-type ScoredPath<'a> = (Reverse<i64>, &'a str);
+type ScoredPath<'a> = (Reverse<i64>, &'a str, usize);
 
 #[derive(Default)]
 struct FilePage<'a> {
@@ -766,7 +854,7 @@ fn score_range<'a>(
         if track && page.total <= MAX_REFINEMENT_HITS {
             page.hits.push(index);
         }
-        page.keep((Reverse(score), path), max);
+        page.keep((Reverse(score), path, index), max);
     }
     Some(page)
 }
@@ -795,19 +883,26 @@ fn fuzzy_filter(
         return Some((items, files.len()));
     }
 
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    let track = files.len() >= FUZZY_CHUNK_MIN && FileRefinement::eligible(query);
-    let previous = if track {
-        refinement.lock().unwrap().candidates(files, query)
+    let remember = files.len() >= FUZZY_CHUNK_MIN && query.len() <= MAX_REFINEMENT_QUERY;
+    let track = remember && FileRefinement::eligible(query);
+    let saved = if remember {
+        refinement.lock().unwrap().lookup(files, query, max, track)
     } else {
         None
     };
-    let count = previous.as_ref().map_or(files.len(), |hits| hits.len());
+    if let Some(entry) = &saved
+        && entry.covers(query, max)
+    {
+        return entry.replay(files, max, token);
+    }
+    let previous = saved.as_ref().and_then(|entry| entry.hits.as_deref());
+    let count = previous.map_or(files.len(), <[usize]>::len);
     if count == 0 {
         return Some((Vec::new(), 0));
     }
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let score = |range: std::ops::Range<usize>| {
-        let indices = range.map(|i| previous.as_ref().map_or(i, |hits| hits[i]));
+        let indices = range.map(|i| previous.map_or(i, |hits| hits[i]));
         score_range(files, indices, track, query, &pattern, max, token)
     };
 
@@ -843,7 +938,9 @@ fn fuzzy_filter(
     let mut buf = Vec::new();
     let mut idx_buf: Vec<u32> = Vec::new();
     let mut items: Vec<FileItem> = Vec::with_capacity(page.best.len());
-    for (Reverse(score), path) in page.best.into_sorted_vec() {
+    let mut rows = Vec::new();
+    let mut highlights = Vec::new();
+    for (Reverse(score), path, index) in page.best.into_sorted_vec() {
         if token.is_cancelled() {
             return None;
         }
@@ -862,6 +959,21 @@ fn fuzzy_filter(
         } else {
             Vec::new()
         };
+        // Once a row exceeds the byte budget, no later row may enter
+        // this prefix. Larger page requests will simply rank again.
+        if remember
+            && rows.len() == items.len()
+            && (rows.len() + 1) * size_of::<RankedRow>()
+                + (highlights.len() + indices.len()) * size_of::<usize>()
+                <= MAX_REFINEMENT_PAGE
+        {
+            highlights.extend_from_slice(&indices);
+            rows.push(RankedRow {
+                index,
+                score,
+                highlights_end: highlights.len(),
+            });
+        }
         items.push(FileItem {
             path: path.to_owned(),
             score,
@@ -870,12 +982,16 @@ fn fuzzy_filter(
     }
     // Never use a truncated page as the next query's candidate list.
     // Concurrent requests can only evict another valid refinement.
-    if track && page.hits.len() == page.total && !token.is_cancelled() {
-        *refinement.lock().unwrap() = FileRefinement {
+    if remember && !token.is_cancelled() {
+        let saved = SavedQuery {
             files: Arc::downgrade(files),
-            query: query.to_owned(),
-            hits: Arc::new(page.hits),
+            query: query.into(),
+            total: page.total,
+            hits: (track && page.hits.len() == page.total).then(|| page.hits.into_boxed_slice()),
+            rows: rows.into_boxed_slice(),
+            highlights: highlights.into_boxed_slice(),
         };
+        refinement.lock().unwrap().remember(saved);
     }
     Some((items, page.total))
 }
@@ -2260,14 +2376,23 @@ mod tests {
         };
         let (_, total) = run("p", 1, 4, &cache);
         assert_eq!(total, files.len());
-        assert!(cache.lock().unwrap().candidates(&files, "pk").is_none());
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .lookup(&files, "pk", 1, true)
+                .is_none()
+        );
         let (_, total) = run("pkg", 1, 4, &cache);
         assert_eq!(total, 6001);
         assert_eq!(
             cache
                 .lock()
                 .unwrap()
-                .candidates(&files, "pkga")
+                .lookup(&files, "pkga", 1, true)
+                .unwrap()
+                .hits
+                .as_ref()
                 .unwrap()
                 .len(),
             total
@@ -2291,18 +2416,130 @@ mod tests {
         let cache = Mutex::default();
         let (_, total) = fuzzy_filter(&files, "new", 20, 4, &token, &cache).unwrap();
         assert_eq!(total, 0);
-        let next = cache.lock().unwrap().candidates(&files, "newer").unwrap();
-        assert!(next.is_empty());
+        let next = cache
+            .lock()
+            .unwrap()
+            .lookup(&files, "newer", 1, true)
+            .unwrap();
+        assert!(next.hits.as_ref().unwrap().is_empty());
         drop(files);
-        assert!(cache.lock().unwrap().files.upgrade().is_none());
+        assert!(next.files.upgrade().is_none());
 
         let fresh = Arc::new(vec!["newer".to_owned(); FUZZY_CHUNK_MIN]);
-        assert!(cache.lock().unwrap().candidates(&fresh, "newer").is_none());
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .lookup(&fresh, "newer", 1, true)
+                .is_none()
+        );
         let (_, total) = fuzzy_filter(&fresh, "newer", 0, 1, &token, &cache).unwrap();
         assert_eq!(total, fresh.len());
         token.cancel();
         assert!(fuzzy_filter(&fresh, "newest", 3, 1, &token, &cache).is_none());
-        assert_eq!(cache.lock().unwrap().query, "newer");
+        let state = cache.lock().unwrap();
+        assert_eq!(state.recent.len(), 1);
+        assert_eq!(state.recent[0].query.as_ref(), "newer");
+    }
+
+    #[test]
+    fn repeated_queries_replay_exact_ranked_pages_including_unicode_and_operators() {
+        let files = Arc::new(
+            (0..MAX_REFINEMENT_HITS + 1)
+                .map(|i| format!("src/{i}/文档.rs"))
+                .collect::<Vec<_>>(),
+        );
+        let token = CancellationToken::new();
+        let cache = Mutex::default();
+        let run = |query, max| fuzzy_filter(&files, query, max, 4, &token, &cache).unwrap();
+        let recent = || Arc::clone(cache.lock().unwrap().recent.last().unwrap());
+        for query in ["src", "'文档", "!missing"] {
+            let (items, total) = run(query, 17);
+            let saved = recent();
+            assert!(saved.hits.is_none());
+            assert_eq!(total, files.len());
+            run("src1", 1);
+            let (back, count) = run(query, 9);
+            assert!(
+                Arc::ptr_eq(&saved, &recent()),
+                "expected replay for {query}"
+            );
+            assert_eq!(count, total);
+            assert_eq!(
+                serde_json::to_vec(&back).unwrap(),
+                serde_json::to_vec(&items[..9]).unwrap()
+            );
+            let (more, count) = run(query, 23);
+            assert_eq!(count, total);
+            assert_eq!(more.len(), 23);
+            assert!(
+                !Arc::ptr_eq(&saved, &recent()),
+                "larger page must rank again"
+            );
+            assert_eq!(
+                serde_json::to_vec(&more[..17]).unwrap(),
+                serde_json::to_vec(&items).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn edits_choose_the_narrowest_complete_subsequence_without_relaxing_case() {
+        let mut paths: Vec<_> = (0..4_000).map(|i| format!("alpha/file{i}.rs")).collect();
+        paths.extend(["alpha/zebra.rs", "aZb", "A-z-b", "azb"].map(String::from));
+        let files = Arc::new(paths);
+        let token = CancellationToken::new();
+        let cache = Mutex::default();
+        let run = |query| fuzzy_filter(&files, query, 2, 2, &token, &cache).unwrap();
+        run("ab");
+        run("a");
+        run("e");
+        run("other");
+        let prior = cache
+            .lock()
+            .unwrap()
+            .lookup(&files, "aZb", 2, true)
+            .unwrap();
+        assert_eq!(prior.query.as_ref(), "ab");
+        assert_eq!(prior.hits.as_ref().unwrap().len(), 4);
+        assert_eq!(run("aZb").1, 1);
+        for query in ["azb", "A-z-b", "ab", "ab$", "a!b", "a文b", "a b", ""] {
+            let full = fuzzy_filter(&files, query, 2, 1, &token, &Mutex::default()).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&run(query)).unwrap(),
+                serde_json::to_vec(&full).unwrap(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn refinement_limits_ranked_bytes_and_evicts_the_least_recent_query() {
+        let files = Arc::new(vec!["xy".to_owned(); 5_000]);
+        let token = CancellationToken::new();
+        let cache = Mutex::default();
+        let run = |query: &str, max| fuzzy_filter(&files, query, max, 2, &token, &cache).unwrap();
+        let (all, total) = run("xy", 5_000);
+        let saved = Arc::clone(cache.lock().unwrap().recent.last().unwrap());
+        assert_eq!(all.len(), total);
+        assert!(saved.rows.len() < total);
+        assert_eq!(saved.hits.as_ref().unwrap().len(), total);
+        assert!(size_of_val(&*saved.rows) + size_of_val(&*saved.highlights) <= MAX_REFINEMENT_PAGE);
+        assert_eq!(
+            run("xy", saved.rows.len() + 1).0.len(),
+            saved.rows.len() + 1
+        );
+        for i in 1..MAX_REFINEMENTS {
+            run(&format!("missing{i}"), 1);
+        }
+        run("xy", 1);
+        run("new", 1);
+        run(&"x".repeat(MAX_REFINEMENT_QUERY + 1), 1);
+        let state = cache.lock().unwrap();
+        assert_eq!(state.recent.len(), MAX_REFINEMENTS);
+        assert!(state.recent.iter().any(|q| q.query.as_ref() == "xy"));
+        assert!(!state.recent.iter().any(|q| q.query.as_ref() == "missing1"));
+        assert_eq!(state.recent.last().unwrap().query.as_ref(), "new");
     }
 
     #[test]
