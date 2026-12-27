@@ -448,6 +448,8 @@ command! SimpleTreeFilterMarked call simpletree#FilterMarked()
 command! SimpleTreeFilterBookmarks call simpletree#FilterBookmarks()
 command! -bang SimpleTreeFilterGit call simpletree#FilterGit(<bang>0)
 command! SimpleTreeClearFilter call simpletree#ClearFilter()
+command! SimpleTreeFilterBack call simpletree#FilterBack()
+command! SimpleTreeFilterForward call simpletree#FilterForward()
 nnoremap <silent> <Plug>(simpletree-mark-quickfix) <Cmd>SimpleTreeMarkQuickfix<CR>
 nnoremap <silent> <Plug>(simpletree-marked-quickfix) <Cmd>SimpleTreeMarkedQuickfix<CR>
 command! SimpleTreeMarkClear     call simpletree#OnMarkClear()

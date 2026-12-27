@@ -461,6 +461,36 @@ simpletree#FilterPaths({paths} [, {marked_only}])
         count. For a snapshot, count is the number of eligible paths
         and the query is empty. For a name filter, count is zero.
 
+                                             *:SimpleTreeFilterBack*
+                                             *:SimpleTreeFilterForward*
+:SimpleTreeFilterBack
+:SimpleTreeFilterForward
+        Use [F and ]F to step through this tree's saved views. For example,
+        apply |:SimpleTreeFilterArgs|, then |:SimpleTreeFilterMarked| and
+        press gF. Press [F to review the original marked paths, [F again
+        for the original arguments and ]F to return to the marked paths.
+        The unfiltered view uses your current manual expansion.
+
+        Each view stores the original source and absolute paths. Revisiting
+        a view leaves marks and their undo history intact. It never reads
+        the source again, even for Git, quickfix or a location list. Only
+        completed Git filters enter history. Navigation cancels pending
+        Git and name searches. Name filters are temporary. You can step
+        back from one but cannot replay it with ]F.
+
+        A different filter after [F replaces the forward branch. Repeating
+        the same source and path set or failing to apply a filter preserves
+        it. A view with a missing or ineligible path or more entries than
+        |g:simpletree_filter_max_results| is discarded and skipped as a
+        whole. Current visibility and ignore settings still apply.
+
+        Tabs showing the same tree share up to 32 views, including the
+        current one, with a separate 4 MiB path budget. Older views expire
+        first. A view larger than the budget works without being saved.
+        Resetting the tree root or closing its last window clears history.
+        simpletree#CanFilterBack() and simpletree#CanFilterForward() check
+        for a candidate in this tab. Paths are checked on navigation.
+
                                                  *:SimpleTreeGrepMarked*
 :SimpleTreeGrepMarked[!] [pattern]          *<Plug>(simpletree-grep-marked)*
         Search the marked files of this tab's tree for a Vim pattern.
@@ -624,6 +654,8 @@ gQ      Show only the files in quickfix. See |:SimpleTreeFilterQuickfix|.
 gV      Review marked paths. See |:SimpleTreeFilterMarked|.
 gB      Review bookmarks in this tree. See |:SimpleTreeFilterBookmarks|.
 gF      Clear the active filter. See |:SimpleTreeClearFilter|.
+[F      Return to the previous view. See |:SimpleTreeFilterBack|.
+]F      Revisit the next view. See |:SimpleTreeFilterForward|.
 /       Prompt for a name and jump to the next matching row. See
         |g:simpletree_live_find| for live previews with / and F.
 ]f, [f  Jump to the next / previous match of the last / query.
@@ -644,13 +676,13 @@ root_cwd, root_current, toggle_root_lock, copy, cut, paste, new_file,
 new_folder, rename, delete, help, open_vsplit, open_split, open_tab,
 preview, show_path, reveal_active, yank_name, yank_path, system_open, filter,
 filter_quickfix, filter_marked, filter_bookmarks, filter_git, filter_staged,
-clear_filter, find, find_next, find_prev, sort_cycle, sort_reverse,
-bookmark_toggle,
+clear_filter, filter_back, filter_forward, find, find_next, find_prev,
+sort_cycle, sort_reverse, bookmark_toggle,
 bookmark_list, bookmark_next, bookmark_prev, mark_toggle, mark_next,
 mark_prev, mark_siblings, mark_visible, invert_visible, mark_clear, mark_undo,
 mark_redo, yank_marked, mark_register.
 
-The default gU, gR, gY and gP bindings respect existing mappings. Use
+The default gU, gR, gY, gP, [F and ]F bindings respect existing mappings. Use
 |g:simpletree_mappings| to assign their actions explicitly.
 
 The mark_toggle action installs a Visual-mode mapping on the same key as its

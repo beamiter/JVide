@@ -1878,9 +1878,10 @@ def EndFrontendSession()
     PersistSessionState()
     UnwatchAllDirs()
     if FilterActive()
-      ResetFilter()
       BumpRenderEpoch()
     endif
+    # A cleared view can still have filter history in both directions.
+    ResetFilter()
     s_open = false
     s_render_deferred = false
     s_session_generation += 1
@@ -3299,7 +3300,7 @@ def ListFilter(): bool
 enddef
 
 def ReviewingPaths(): bool
-  return s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks' || ListFilter()
+  return FilterActive() && s_filter_query ==# ''
 enddef
 
 def NameMatchesFilter(name: string): bool
@@ -3390,11 +3391,106 @@ def ClearFilterHits()
   s_filter_truncated = false
 enddef
 
+# Only committed path sets are immutable. Keep their original source and
+# paths, not the register, menu, Git query or computed ancestor index.
+# A position one past the end is a transient name search or oversized set.
+const FILTER_HISTORY_LIMIT = 32
+var s_filter_history: list<dict<any>> = []
+var s_filter_at = -1
+var s_filter_cost = 0
+
 def ResetFilter()
   ClearFilterHits()
   s_filter_query = ''
   s_filter_source = ''
   s_filter_memo = {}
+  s_filter_history = []
+  s_filter_at = -1
+  s_filter_cost = 0
+enddef
+
+def RememberFilter(query: string, source: string, paths: dict<bool>)
+  if query ==# '' && s_filter_source ==# source && s_filter_hits ==# paths
+    return
+  endif
+  while len(s_filter_history) > s_filter_at + 1
+    s_filter_cost -= remove(s_filter_history, -1).cost
+  endwhile
+  if empty(s_filter_history) && !FilterActive()
+    # The first Back returns to the user's manual expansion.
+    add(s_filter_history, {source: '', paths: s_filter_hits, cost: 0})
+  endif
+  # Use the same 4 MiB path accounting as marks, with a separate budget.
+  var cost = MarkCost(keys(paths))
+  if query !=# '' || cost > MARK_HISTORY_BUDGET
+    s_filter_at = len(s_filter_history)
+    return
+  endif
+  # A temporary name search can be followed by the previous snapshot.
+  if empty(s_filter_history) || s_filter_history[-1].source !=# source
+      || s_filter_history[-1].paths !=# paths
+    while len(s_filter_history) >= FILTER_HISTORY_LIMIT || s_filter_cost + cost > MARK_HISTORY_BUDGET
+      s_filter_cost -= remove(s_filter_history, 0).cost
+    endwhile
+    add(s_filter_history, {source: source, paths: paths, cost: cost})
+    s_filter_cost += cost
+  endif
+  s_filter_at = len(s_filter_history) - 1
+enddef
+
+export def CanFilterBack(): bool
+  return s_filter_at > 0 && s_open && s_bufnr > 0 && bufwinid(s_bufnr) > 0
+enddef
+
+export def CanFilterForward(): bool
+  return s_filter_at + 1 < len(s_filter_history) && s_open && s_bufnr > 0 && bufwinid(s_bufnr) > 0
+enddef
+
+def ValidFilterStep(step: dict<any>): bool
+  if len(step.paths) > FilterMaxResults()
+    return false
+  endif
+  var directories = index(['marked', 'bookmarks', 'file', 'register'], step.source) >= 0
+  var parents: dict<bool> = {}
+  for path in keys(step.paths)
+    if !EligibleTreePath(path, parents, directories)
+      return false
+    endif
+  endfor
+  return true
+enddef
+
+def TravelFilter(delta: number): bool
+  if !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
+  while delta < 0 ? CanFilterBack() : CanFilterForward()
+    var at = s_filter_at + delta
+    var step = s_filter_history[at]
+    if (step.source !=# s_filter_source || step.paths !=# s_filter_hits) && ValidFilterStep(step)
+      # Move before notifying listeners. A listener may immediately branch
+      # or travel again, so never overwrite the position after dispatch.
+      s_filter_at = at
+      return ApplyPathSnapshot(step.source, step.paths, false)
+    endif
+    # Skip the whole stale view, never publish a partial path set. It can
+    # also have left two identical snapshots next to one another.
+    s_filter_cost -= remove(s_filter_history, at).cost
+    if delta < 0
+      s_filter_at -= 1
+    endif
+  endwhile
+  echo '[SimpleTree] no more saved filters in this direction'
+  return false
+enddef
+
+export def FilterBack(): bool
+  return TravelFilter(-1)
+enddef
+
+export def FilterForward(): bool
+  return TravelFilter(1)
 enddef
 
 def StartFilterSearch(query: string)
@@ -3462,7 +3558,12 @@ enddef
 
 # 所有设置过滤的入口都走这里，包括测试钩子：模式判定、命中集合和渲染失效必须
 # 只有一份。
-def ApplyFilter(query: string, source: string = '', files: dict<bool> = {})
+def ApplyFilter(query: string, source: string = '', files: dict<bool> = {}, remember: bool = true)
+  if remember
+    RememberFilter(query, source, files)
+  endif
+  # A pending reveal from the previous view must not move this selection.
+  CancelReveal()
   s_filter_query = query
   s_filter_memo = {}
   s_filter_source = query ==# '' ? source : FilterMode()
@@ -3476,7 +3577,7 @@ def ApplyFilter(query: string, source: string = '', files: dict<bool> = {})
       for path in keys(files)
         RecordFilterAncestors(path)
       endfor
-      if source ==# 'git' || source ==# 'staged'
+      if remember && (source ==# 'git' || source ==# 'staged')
         # Newly created files can predate the watcher's next refresh.
         for dir in keys(s_filter_ancestors)
           if has_key(s_cache, dir) || has_key(s_loading, dir)
@@ -4125,6 +4226,8 @@ const KEY_ACTIONS: dict<string> = {
   filter_git: 'FilterGit',
   filter_staged: 'FilterStaged',
   clear_filter: 'ClearFilter',
+  filter_back: 'FilterBack',
+  filter_forward: 'FilterForward',
   find: 'OnFind',
   find_next: 'OnFindNext',
   find_prev: 'OnFindPrev',
@@ -4202,6 +4305,8 @@ const DEFAULT_KEYS: dict<string> = {
   'gG': 'filter_git',
   'gS': 'filter_staged',
   'gF': 'clear_filter',
+  '[F': 'filter_back',
+  ']F': 'filter_forward',
   '/': 'find',
   ']f': 'find_next',
   '[f': 'find_prev',
@@ -4334,7 +4439,7 @@ def InstallKeymaps()
   # mapcheck('gU') also reports a shorter 'g' prefix such as SimpleWhichKey.
   # Only an exact mapping or a longer sequence would be shadowed by <nowait>.
   var occupied: dict<bool> = {}
-  const guarded = ['gU', 'gR', 'gY', 'gP']
+  const guarded = ['gU', 'gR', 'gY', 'gP', '[F', ']F']
   var mapped = EffectiveKeymap()
   for key in keys(mapped)
     if strlen(key) > 2
@@ -6561,6 +6666,7 @@ def BuildHelpLines(): list<string>
     'gG    仅显示 Git 改动和未跟踪文件',
     'gS    仅显示已暂存的文件',
     'gF    清除过滤',
+    '[F / ]F  后退/前进到保存的筛选结果',
     '/     按名称查找并跳转；]f/[f 下一个/上一个匹配',
     '<Space> 标记/取消标记当前节点（可视模式下按整段选区标记）',
     ']m / [m  跳转到下一个/上一个可见标记，可加次数',
@@ -8430,16 +8536,14 @@ def FilterSavedPaths(bookmarks: bool)
   ApplyPathSnapshot(source, paths)
 enddef
 
-def ApplyPathSnapshot(source: string, paths: dict<bool>): bool
+def ApplyPathSnapshot(source: string, paths: dict<bool>, remember: bool = true): bool
   if s_filter_source ==# source && s_filter_hits ==# paths
     # A Git job can be pending while the previous snapshot is still visible.
     CancelGitFilter()
   else
-    # A pending reveal from the old view must not move this selection.
-    CancelReveal()
-    ApplyFilter('', source, paths)
+    ApplyFilter('', source, paths, remember)
     # A FilterChanged listener may already have replaced this snapshot.
-    if s_filter_hits isnot paths
+    if s_filter_source !=# source || (!empty(paths) && s_filter_hits isnot paths)
       return false
     endif
   endif
