@@ -10,7 +10,7 @@
 *:SimpleMultiPaste* [reg]      Apply a register in file order.
 *:SimpleMultiAbove*            Add a cursor above.
 *:SimpleMultiBelow*            Add a cursor below.
-*:SimpleMultiReplace* [text]   Replace all selections.
+*:SimpleMultiReplace* [!] [text]   Replace all selections. ! keeps case.
 *:SimpleMultiInsert* [text]    Insert before all selections/cursors.
 *:SimpleMultiAppend* [text]    Append after all selections/cursors.
 *:SimpleMultiDelete*           Delete all selections.
@@ -34,6 +34,24 @@ empty answer cancels without changing text or clearing selections. To erase
 selected text, use :SimpleMultiDelete explicitly. If the buffer, its text,
 selections or writable status change while a prompt is open, confirmation
 cancels the edit rather than applying stale selections.
+
+Use :SimpleMultiReplace! to adapt a replacement to each selection's case.
+These commands replace HTTP, http and Http with PROXY, proxy and Proxy
+in one undo step. >
+        :SimpleMultiSearch \chttp
+        :SimpleMultiReplace! proxy
+<
+An all-uppercase or all-lowercase match converts the entire replacement
+using Vim's toupper() or tolower(). A single capital counts as uppercase.
+If only the first cased letter is uppercase, the replacement starts with
+a capital and the remaining letters become lowercase. Prefixes such as
+digits or underscores are skipped when identifying the first cased letter.
+
+For mixed case (e.g. HttpClient), uncased text and insertion cursors, the
+replacement is used as typed. Omit the text to preview the substitutions
+before confirming. If all matches already have the requested spelling,
+the ! form leaves the selections active. Without ! the replacement is
+always literal.
 
 Vertical cursors retain their display column across tabs and short lines;
 edits on a line shorter than that column are clamped to its end.

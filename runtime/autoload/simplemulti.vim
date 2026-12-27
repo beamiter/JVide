@@ -1180,10 +1180,48 @@ export def RemoveCurrent()
   endif
 enddef
 
+# Capitalize the first cased letter, even after a prefix such as __ or 2.
+# The input is already lowercase. A case change can alter its byte width.
+def InitialUpper(lower: string): string
+  var offset = 0
+  for c in lower
+    var upper = toupper(c)
+    if c !=# upper
+      return strpart(lower, 0, offset) .. upper .. strpart(lower, offset + strlen(c))
+    endif
+    offset += strlen(c)
+  endfor
+  return lower
+enddef
+
+def CaseStyle(text: string): string
+  var lower = tolower(text)
+  var upper = toupper(text)
+  if lower ==# upper
+    return 'literal'
+  elseif text ==# upper
+    return 'upper'
+  elseif text ==# lower
+    return 'lower'
+  endif
+  return text ==# InitialUpper(lower) ? 'initial' : 'literal'
+enddef
+
 # Assemble each affected line once in buffer order. This also fixes the
 # order for register distribution when selection wrapped past the last line.
 def Plan(items: list<dict<any>>, kind: string, values: list<string>): list<dict<any>>
   var rows: list<dict<any>> = []
+  # The prompt preview and the final edit use the same variants. Build
+  # them once per plan, even when a line contains hundreds of matches.
+  var variants: dict<string> = {}
+  if kind ==# 'replace!'
+    var lower = tolower(values[0])
+    var upper = toupper(values[0])
+    if lower !=# upper
+      variants = {literal: values[0], lower: lower, upper: upper, initial: InitialUpper(lower)}
+    endif
+  endif
+  var keep_case = !empty(variants)
   var i = 0
   while i < len(items)
     var lnum = items[i].lnum
@@ -1216,6 +1254,8 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>): list<dict<
         add(parts, values[0])
         add(parts, strpart(text, start - base, item.length))
         add(parts, values[1])
+      elseif keep_case
+        add(parts, variants[CaseStyle(strpart(text, start - base, item.length))])
       elseif kind !=# 'delete'
         add(parts, values[len(values) == 1 ? 0 : i])
       endif
@@ -1235,7 +1275,10 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>): list<dict<
 enddef
 
 def Apply(state: dict<any>, kind: string, values: list<string>)
-  ApplyRows(Plan(FileOrder(state.items), kind, values))
+  var rows = Plan(FileOrder(state.items), kind, values)
+  if kind !=# 'replace!' || !empty(rows)
+    ApplyRows(rows)
+  endif
 enddef
 
 def ApplyRows(rows: list<dict<any>>)
@@ -1850,7 +1893,7 @@ enddef
 export def Edit(kind: string, argument: string)
   var state = ActionState()
   if !&l:modifiable || &l:readonly || empty(state.items)
-      || index(['replace', 'insert', 'append', 'delete'], kind) < 0
+      || index(['replace', 'replace!', 'insert', 'append', 'delete'], kind) < 0
     return
   endif
   var value = argument
