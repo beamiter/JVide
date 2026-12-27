@@ -743,6 +743,8 @@ if get(C, 'plugins_ready', false)
     ['x.', 'simple_multi_reselect', 'reselect-edited-text'],
     ['x=', 'simple_multi_align', 'align-selection-starts'],
     ['x>', 'simple_multi_align_end', 'align-selection-ends'],
+    ['xv', 'simple_multi_transpose', 'transpose-selected-fields'],
+    ['xV', 'simple_multi_transpose_inverse', 'inverse-transpose-selected-fields'],
     ['x[', 'simple_multi_reorder_left', 'rotate-selections-left'],
     ['x]', 'simple_multi_reorder_right', 'rotate-selections-right'],
     ['cE', 'simple_edit_align', 'align-lines'],

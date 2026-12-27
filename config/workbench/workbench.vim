@@ -362,6 +362,9 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return TreeVisible()
   elseif scope ==# 'tree-marks'
     return TreeVisible() && Count(Cached('simpletree#MarkedCount')) > 0
+  elseif scope ==# 'tree-args' || scope ==# 'tree-marked-args'
+    return argc() > 0 && TreeVisible()
+      && (scope ==# 'tree-args' || Count(Cached('simpletree#MarkedCount')) > 0)
   elseif scope ==# 'tree-mark-undo'
     return TreeVisible() && Boolean(Cached('simpletree#CanUndoMarks'))
   elseif scope ==# 'tree-mark-redo'
@@ -456,6 +459,11 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
       cache.alignable = writable && Boolean(Cached('simplemulti#CanAlign'))
     endif
     return cache.alignable
+  elseif scope ==# 'selection-transpose'
+    if !has_key(cache, 'transposable')
+      cache.transposable = writable && Boolean(Cached('simplemulti#CanTranspose'))
+    endif
+    return cache.transposable
   elseif scope ==# 'project-diagnostics'
     return g:VimrcLocalProjectSource()
   elseif scope ==# 'git-hunk-list'

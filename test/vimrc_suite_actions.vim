@@ -29,6 +29,8 @@ command! SimpleMultiNumber echo 'number'
 command! SimpleMultiTemplate g:template_prompted = true
 command! SimpleMultiReselect g:reselected = true
 command! -bang SimpleMultiAlign g:aligned_edge = <bang>0 ? 'end' : 'start'
+command! -bang SimpleMultiTranspose g:transpose = <bang>0 ? 'inverse' : 'columns'
+assert_false(Has('multi_transpose'))
 assert_false(Has('multi_align'))
 assert_false(Has('multi_reselect'))
 command! -bang -nargs=* SimpleMultiSort g:reorder = ['sort' .. '<bang>', <q-args>]
@@ -131,6 +133,8 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   "  return get(b:, 'reselectable', false)", 'enddef',
   'export def CanAlign(): bool',
   "  return get(b:, 'alignable', false)", 'enddef',
+  'export def CanTranspose(): bool',
+  "  return get(b:, 'transposable', false)", 'enddef',
   'export def CompleteTransform(lead: string, cmd: string, pos: number): list<string>',
   "  return get(g:, 'transforms', [])", 'enddef',
   'export def Filter(query: string): bool', '  g:filter_pattern = query',
@@ -213,10 +217,17 @@ VimrcAction simple_multi_align
 assert_equal('start', g:aligned_edge)
 VimrcAction simple_multi_align_end
 assert_equal('end', g:aligned_edge)
+assert_false(Has('multi_transpose'))
+b:transposable = true
+VimrcAction simple_multi_transpose
+assert_equal('columns', g:transpose)
+VimrcAction simple_multi_transpose_inverse
+assert_equal('inverse', g:transpose)
 setlocal readonly
 assert_false(Has('multi_align'))
+assert_false(Has('multi_transpose_inverse'))
 setlocal noreadonly
-unlet b:alignable
+unlet b:alignable b:transposable
 VimrcAction simple_multi_template
 assert_true(g:template_prompted)
 VimrcAction simple_multi_increment
@@ -350,6 +361,10 @@ command! -bang SimpleTreeYankMarked g:mark_action = <bang>0 ? 'absolute' : 'rela
 command! -bang SimpleTreeMarkRegister g:mark_action = <bang>0 ? 'replace' : 'register'
 command! SimpleTreeMarkIntersectRegister g:mark_action = 'intersect'
 command! SimpleTreeMarkSubtractRegister g:mark_action = 'subtract'
+command! -bang SimpleTreeMarkArgs g:mark_action = <bang>0 ? 'args-replace' : 'args-add'
+command! SimpleTreeMarkIntersectArgs g:mark_action = 'args-intersect'
+command! SimpleTreeMarkSubtractArgs g:mark_action = 'args-subtract'
+assert_false(Has('tree_mark_args'))
 assert_false(Has('tree_yank_marked'))
 assert_false(Has('tree_yank_absolute'))
 assert_false(Has('tree_mark_register'))
@@ -373,6 +388,15 @@ VimrcAction simple_tree_mark_undo
 assert_equal('undo', g:mark_action)
 g:redo_marks = true
 g:tree_marks = 0
+assert_false(Has('tree_replace_args'))
+arglocal
+argadd item.txt
+VimrcAction simple_tree_mark_args
+assert_equal('args-add', g:mark_action)
+VimrcAction simple_tree_replace_args
+assert_equal('args-replace', g:mark_action)
+assert_false(Has('tree_intersect_args'))
+assert_false(Has('tree_subtract_args'))
 assert_false(Has('tree_filter_marked'))
 assert_true(Has('tree_mark_pattern'))
 assert_false(Has('tree_unmark_pattern'))
@@ -404,6 +428,10 @@ assert_false(Has('tree_subtract_register'))
 VimrcAction simple_tree_filter_bookmarks
 assert_equal('bookmarks', g:filter_source)
 unlet g:tree_marks
+VimrcAction simple_tree_intersect_args
+assert_equal('args-intersect', g:mark_action)
+VimrcAction simple_tree_subtract_args
+assert_equal('args-subtract', g:mark_action)
 # An asynchronous Git status decoration changes text but no paths.
 autocmd CmdlineLeave * ++once call setline(1, 'M a.txt')
 feedkeys("test_\<CR>", 't')
@@ -419,6 +447,8 @@ assert_equal('git', g:filter_source)
 win_gotoid(edit_window)
 # A background refresh can change the visible files under the same root
 # without modifying the source buffer or moving focus.
+assert_false(Has('tree_mark_args'))
+assert_false(Has('tree_intersect_args'))
 autocmd CmdlineLeave * ++once g:tree_rows = {'a.txt': true, 'b.txt': true}
 feedkeys("changed\<CR>", 't')
 try
