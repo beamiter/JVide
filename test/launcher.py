@@ -275,7 +275,13 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.invoke("--files-from", paths, "-0", ok=False)
 
     def printed(self, *args, payload=b"", status=0):
-        result = subprocess.run([self.link, "--print-paths", *args], env=self.env, cwd=self.cwd,
+        return self.exported("--print-paths", *args, payload=payload, status=status)
+
+    def locations(self, *args, payload=b"", status=0):
+        return self.exported("--print-locations", *args, payload=payload, status=status)
+
+    def exported(self, *args, payload=b"", status=0):
+        result = subprocess.run([self.link, *args], env=self.env, cwd=self.cwd,
                                 input=payload, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, status, result.stderr)
         self.assertFalse((self.cwd / "BAD").exists())
@@ -284,6 +290,71 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             return result.stderr
         self.assertEqual(result.stderr, b"")
         return result.stdout
+
+    def test_locations_keep_order_and_duplicate_points_even_with_literal_name_collisions(self):
+        name = "- [项目] :3"
+        for item in [name, name + ":2", name + ":2:5"]:
+            (self.cwd / item).write_text("one\n文 xx\n")
+        def row(path):
+            return json.dumps({"type": "match", "data": {"path": {"text": str(path)}, "line_number": 2,
+                "lines": {"text": "文 xx\n"}, "submatches": [
+                    {"match": {"text": "x"}, "start": start, "end": start + 1} for start in (4, 5)]}})
+        data = "\n".join(row(p) for p in (name, self.source, self.cwd / name)).encode()
+        args = ("--rg-json", "-", "--lines", "2", "--limit-per-file", "3")
+        wanted = [(name, 5), (name, 6), (self.source.name, 5), (self.source.name, 6), (name, 5)]
+        records = [os.fsencode(f"{p}:2:{c}") for p, c in wanted]
+        self.assertEqual(self.locations(*args, payload=data), b"\n".join(records) + b"\n")
+        points = self.locations(*args, "-0", payload=data)
+        self.assertEqual(points, b"\0".join(records) + b"\0")
+        self.env.update(JVIDE_MATCH_LENGTHS="000001" * 5, JVIDE_MATCH_RANGES="0" * 110, JVIDE_HUNK_DIGESTS="0" * 80)
+        argv, _, env = json.loads(self.tty("--locations-from", "-", "-0", payload=points))
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[2,5],[2,6],[2,5],[2,6],[2,5]], 0)",
+                                    "--", *[str(self.cwd / p) for p, _ in wanted]])
+        for field in ("JVIDE_MATCH_LENGTHS", "JVIDE_MATCH_RANGES", "JVIDE_HUNK_DIGESTS"):
+            self.assertNotIn(field, env)
+        saved = self.home / "review"
+        saved.write_bytes(b"\r\n" + b"\r\n\r\n".join(records[:2]))
+        self.assertEqual(self.invoke("--tabs", "--locations-from", saved)[0][4:],
+                         ["-p", "+call JVideOpenMatches([[2,5],[2,6]], 1)", "--", str(self.cwd / name), str(self.cwd / name)])
+        self.assertIn(b"line 4", self.locations(*args, payload=data + b"\n{", status=2))
+        self.assertEqual(self.locations(*args, "--exclude-lines", "2", payload=data, status=1), b"")
+
+    def test_locations_reject_malformed_and_oversized_lists_before_launch(self):
+        saved = self.home / "review"
+        (self.cwd / "file").touch()
+        (self.cwd / "file:0:2").touch()
+        for bad in ("file", "file:2", "file:0:2", "file:1:-1", "file:2:１", "file:2:2147483648",
+                    "missing:1:1", ".:2:3", "file/:1:1", "file/.:1:1", ":1:2", "a\tb:3:2", "x" * 4097 + ":1:1"):
+            saved.write_text("file:1:1\n" + bad)
+            with self.subTest(bad=bad[:30]):
+                self.assertIn("record 2", self.invoke("--locations-from", saved, ok=False))
+        for data, reason in [(b"\n", "non-empty"), (b"file:2:3\0", "NUL"),
+                             (b"file:1:1\n" * 5001, "5000"), (b"\n" * (8 * 1024 * 1024 + 1), "8 MiB")]:
+            saved.write_bytes(data)
+            self.assertIn(reason, self.invoke("--locations-from", saved, ok=False))
+        saved.write_text("file:1:2\n")
+        for flags in (("--literal",), ("--at", "2:1"), ("--files-from", "-"), ("--rg-json", "-"),
+                      ("--grep", "x"), ("--host", "anvil"), ("--doctor",), ("--tabs",), ("file",)):
+            self.invoke("--locations-from", saved, *flags, ok=False)
+        for flags in ((), ("--git-changes", "--print-paths"), ("--grep", "x", "--tui"),
+                      ("--rg-json", "-", "--vsplit"), ("--locations-from", saved)):
+            self.assertIn(b"--print-locations", self.locations(*flags, status=2))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_locations_filter_multiline_and_validate_git_before_export(self):
+        self.init_changed_search("line\nold\nold\ntail\n")
+        self.assertEqual(self.locations("--git-changes", status=1), b"")
+        self.source.write_text("line\n文 hit\nextra hit\ntail\n")
+        self.git("add", "--", self.source)
+        self.source.write_text("prefix\n" + self.source.read_text())
+        name = os.fsencode(self.source.name)
+        self.assertEqual(self.locations("--git-changes", "--staged"), name + b":3:1\n")
+        args = ("--grep", "hit\nextra|hit", "--multiline", "--changed-lines", "--staged")
+        self.assertEqual(self.locations(*args, "-0"), name + b":3:5\0" + name + b":4:7\0")
+        self.assertEqual(self.locations(*args, "--lines", "4"), name + b":4:7\n")
+        self.assertEqual(self.locations(*args, "--lines", "3", status=1), b"")
+        self.source.write_text(self.source.read_text().replace("extra", "overlap"))
+        self.assertIn(b"cannot map", self.locations("--git-changes", "--staged", status=2))
 
     def test_line_filters_validate_ranges_before_opening_inputs(self):
         for flag in ("--lines", "--exclude-lines"):
@@ -424,6 +495,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertCountEqual(argv[6:], [str(self.cwd / name) for name in names])
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中 hit hit") * 2)
         self.assertIn("5000", self.invoke(*flags, "--limit-per-file", "2501", ok=False))
+        self.assertIn(b"5000", self.locations(*flags, "--limit-per-file", "2501", status=2))
         self.assertIn("no matches", self.invoke(*flags, "--skip-per-file", "6000", ok=False))
 
     def test_print_paths_round_trips_in_first_hit_order_without_starting_vim(self):
@@ -495,6 +567,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         name = os.fsencode("../" + self.source.name)
         args = ("--git-changes", "--include-untracked")
         self.assertEqual(self.printed(*args), name + b"\nnew file\n")
+        self.assertEqual(self.locations(*args), name + b":1:1\n" + name + b":3:1\nnew file:1:1\n")
         self.assertEqual(self.printed(*args, "--skip-per-file", "1"), name + b"\n")
         first, _, meta = self.invoke(*args, "--limit-per-file", "1")
         self.assertEqual(first[4:], ["+call JVideOpenMatches([[1,1],[1,1]], 0, [1,1])",
@@ -881,6 +954,9 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(len(argv[6:]), 5000)
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record(line) * 5000)
         self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000001" * 5000)
+        points = self.home / "points"
+        points.write_bytes(self.locations("--rg-json", paths))
+        self.assertEqual(self.invoke("--locations-from", points)[0], argv)
 
     def test_rg_json_filters_literal_names_and_aliases_from_the_search_directory(self):
         paths = self.home / "matches.jsonl"
@@ -1390,6 +1466,8 @@ os.execv({shutil.which('rg')!r}, sys.argv)
             str(source), str(source), str(source), str(empty)])
         self.assertEqual(env["JVIDE_HUNK_DIGESTS"], hashlib.sha256(b"").hexdigest()[:16] * 4)
         anchors, _, meta = self.invoke("--git-changes", "--lines", "1")
+        self.assertEqual(self.locations("--git-changes", "--lines", "1"),
+                         os.fsencode(f"{source.name}:1:1\n{empty.name}:1:1\n"))
         self.assertEqual(anchors[4:], ["+call JVideOpenMatches([[1,1],[1,1]], 0, [0,0])",
                                       "--", str(source), str(empty)])
         self.assertEqual(meta["JVIDE_HUNK_DIGESTS"], hashlib.sha256(b"").hexdigest()[:16] * 2)

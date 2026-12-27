@@ -23,6 +23,9 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --rg-json matches.jsonl --lines :30 --lines 90:
     jvide --rg-json matches.jsonl --skip-per-file 5 --limit-per-file 5
     jvide --grep FIXME --changed-lines --print-paths
+    jvide --grep TODO --print-locations > review.locations
+    jvide --locations-from review.locations
+    jvide --git-changes --staged --print-locations -0 | jvide --locations-from - -0
     jvide --git-changes --print-paths -0 | jvide --grep TODO --paths-from - -0
     git ls-files -z -- src | jvide --grep TODO --paths-from - -0
     jvide --git-changes --paths-from review.txt --exclude-paths-from skip.txt
@@ -58,6 +61,14 @@ File lists use the same locations relative to the current directory.
 Empty records are skipped. Spaces and duplicate paths are preserved.
 Use :JVideArgs to filter the list and CTRL-L to preview a location.
 Even with --null each path must fit on one line.
+Use --print-locations with --grep, --rg-json or --git-changes to save
+each jump as PATH:LINE:BYTE. Keep duplicates in result order. Reopen
+from the same directory with --locations-from FILE or - for stdin.
+Both numbers are required and always parsed from the right, even when
+a literal file with the full record name exists. Each target must be an
+existing file. These are navigation points without text or range checks.
+Limit 5000 locations, 8 MiB total, 4096 bytes per path. Use -0 for NUL
+separators. Export exits 1 on no results and 2 on invalid input.
 Use --grep for a case-sensitive ripgrep regex in the current directory.
 Repeat --grep to match any pattern in one search. All search options
 apply to every pattern. With --multiline use \n for a line break or
@@ -418,6 +429,7 @@ def input_stream(source):
 PATH_LIST_BYTES = 8 * 1024 * 1024
 PATH_LIST_COUNT = 50000
 PATH_BYTES = 4096
+LOCATION_COUNT = 5000
 
 
 def result_name(path):
@@ -427,6 +439,57 @@ def result_name(path):
     if ".." in path.parts and not path.samefile(relative):
         raise ValueError("Cannot normalize a path that crosses a symlink")
     return relative
+
+
+def write_locations(files, null):
+    """Write only after all results, including the last path, have passed."""
+    if not files:
+        raise SystemExit(1)
+    previous = None
+    data = bytearray()
+    for path, (line, column) in files:
+        if path != previous:
+            name = os.fsencode(result_name(path))
+            if len(name) > PATH_BYTES:
+                raise ValueError("--print-locations path exceeds 4096 bytes")
+            previous = path
+        data.extend(name)
+        data.extend(f":{line}:{column}".encode("ascii"))
+        data.append(0 if null else 10)
+        if len(data) > PATH_LIST_BYTES:
+            raise ValueError("--print-locations exceeds 8 MiB")
+    sys.stdout.buffer.write(data)
+
+
+def read_locations(stream, null):
+    data = stream.read(PATH_LIST_BYTES + 1)
+    if len(data) > PATH_LIST_BYTES:
+        raise ValueError("--locations-from exceeds 8 MiB")
+    files = []
+    for record in path_records(data, null):
+        if len(files) >= LOCATION_COUNT:
+            raise ValueError("--locations-from exceeds 5000 locations")
+        try:
+            # Unlike --files-from, never reinterpret a malformed point as a
+            # request to open a new file or jump to a different literal name.
+            fields = record.rsplit(":", 2)
+            if len(fields) != 3 or not fields[0]:
+                raise ValueError("expected PATH:LINE:BYTE")
+            name, line, column = fields
+            if len(os.fsencode(name)) > PATH_BYTES:
+                raise ValueError("path exceeds 4096 bytes")
+            point = position(line), position(column)
+            path, _ = location(name, literal=True)
+            # Check the literal spelling before pathlib drops a trailing
+            # slash or '/.' and turns an invalid record into a valid file.
+            if not os.path.isfile(name):
+                raise ValueError("expected an existing file")
+            files.append((path, point))
+        except (ValueError, OSError) as error:
+            raise ValueError(f"--locations-from record {len(files) + 1}: {error}") from error
+    if not files:
+        raise ValueError("--locations-from needs a non-empty list of locations")
+    return files
 
 
 class PathOutput:
@@ -662,7 +725,7 @@ def read_rg(records, scope, source, changes=None, output=None):
                 if output is not None:
                     output.add(path)
                     continue
-                if len(files) >= 5000:
+                if len(files) >= LOCATION_COUNT:
                     raise ValueError("More than 5000 locations, narrow the search or use --path")
                 files.append((path, point))
                 ranges.append(token)
@@ -1308,7 +1371,7 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
             elif args.print_paths or scope.window is not None or scope.lines is not None:
                 if len(hunks) >= 50000:
                     raise ValueError("--git-changes exceeds 50000 Git hunks, narrow the paths")
-            elif len(hunks) >= 5000:
+            elif len(hunks) >= LOCATION_COUNT:
                 raise ValueError("--git-changes found more than 5000 locations")
             hunks.append(hunk)
 
@@ -1362,9 +1425,9 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
         hunks = list(filter(scope.lines.accepts_hunk, hunks))
     if scope.window is not None:
         hunks = [h for h in hunks if scope.window.take(h[0])]
-    if not args.print_paths and len(hunks) > 5000:
+    if not args.print_paths and len(hunks) > LOCATION_COUNT:
         raise ValueError("--git-changes found more than 5000 locations")
-    if not hunks and not args.print_paths:
+    if not hunks and not (args.print_paths or args.print_locations):
         kind = "text" if args.include_untracked else "tracked text"
         raise ValueError(f"--git-changes found no {kind} changes to open")
     return hunks
@@ -1543,6 +1606,8 @@ def main():
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--files-from", metavar="FILE",
                          help="read one path or location per line, or use - for stdin (implies --tui)")
+    sources.add_argument("--locations-from", metavar="FILE",
+                         help="reopen PATH:LINE:BYTE points from a file or - for stdin (implies --tui)")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
     sources.add_argument("--grep", metavar="PATTERN", action="append",
@@ -1593,8 +1658,11 @@ def main():
                         help="read literal --exclude-path filters from a file or - for stdin (repeatable)")
     parser.add_argument("-0", "--null", action="store_true",
                         help="separate entries in file and path lists with NUL instead of newlines")
-    parser.add_argument("--print-paths", action="store_true",
+    export = parser.add_mutually_exclusive_group()
+    export.add_argument("--print-paths", action="store_true",
                         help="print unique paths from --grep, --rg-json or --git-changes and exit")
+    export.add_argument("--print-locations", action="store_true",
+                        help="print every PATH:LINE:BYTE from --grep, --rg-json or --git-changes and exit")
     parser.add_argument("--lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
                         help="keep matches or Git hunks contained in these lines (repeatable)")
     parser.add_argument("--exclude-lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
@@ -1618,11 +1686,14 @@ def main():
             parser.error("--skip-per-file expects 0 to 2147483647 locations")
         if args.limit_per_file is not None and not 1 <= args.limit_per_file <= 2147483647:
             parser.error("--limit-per-file expects 1 to 2147483647 locations")
-    if args.print_paths:
+    if args.locations_from is not None and args.literal:
+        parser.error("--locations-from cannot be combined with --literal")
+    if args.print_paths or args.print_locations:
+        option = "--print-paths" if args.print_paths else "--print-locations"
         if not (search or args.git_changes):
-            parser.error("--print-paths requires --grep, --rg-json or --git-changes")
+            parser.error(f"{option} requires --grep, --rg-json or --git-changes")
         if args.layout or args.mode or args.host or args.doctor or args.setup_debug or args.at is not None:
-            parser.error("--print-paths cannot be combined with editor or utility options")
+            parser.error(f"{option} cannot be combined with editor or utility options")
     if args.change_mode and not search:
         parser.error(f"{args.change_mode} requires --grep or --rg-json")
     if args.change_context is not None:
@@ -1664,7 +1735,7 @@ def main():
     if revision is not None and (len(args.base) != 1 or not revision or not revision.isprintable()
                                  or revision.startswith(("-", "^")) or ".." in revision or ":" in revision):
         parser.error("--base expects a single commit, branch or tag")
-    input_source = args.rg_json if args.rg_json is not None else args.files_from
+    input_source = next((s for s in (args.rg_json, args.files_from, args.locations_from) if s is not None), None)
     files = []
     counts = None
     env = os.environ.copy()
@@ -1674,12 +1745,14 @@ def main():
     stdin_count = (input_source == "-") + path_lists.count("-")
     if stdin_count > 1:
         parser.error("Only one input may read stdin (-)")
-    if args.null and args.files_from is None and not path_lists and not args.print_paths:
-        parser.error("--null needs --files-from, --paths-from, --exclude-paths-from or --print-paths")
-    if args.files_from is not None or args.git_changes or search:
+    if args.null and not (args.files_from is not None or args.locations_from is not None
+                          or path_lists or args.print_paths or args.print_locations):
+        parser.error("--null needs a file, path or location list")
+    if input_source is not None or args.git_changes or search:
         if (args.mode not in (None, "tui") or args.host or args.paths
                 or args.at is not None or args.doctor or args.setup_debug):
-            parser.error("--files-from, --rg-json, --grep and --git-changes replace paths and open in this terminal")
+            parser.error("--files-from, --locations-from, --rg-json, --grep and --git-changes "
+                         "replace paths and open in this terminal")
         args.mode = "tui"
         try:
             changes = matches = replay = None
@@ -1710,8 +1783,12 @@ def main():
                         # Keep structured positions separate from colon-suffixed path arguments.
                         records = RgInput("--rg-json").matches(stream)
                         files, metadata = read_rg(records, scope, "--rg-json", changes, output)
+                    elif args.locations_from is not None:
+                        files = read_locations(stream, args.null)
                     else:
                         args.paths = read_paths(stream, args.null)
+            if args.print_locations:
+                return write_locations(files, args.null)
             if search:
                 if output is not None:
                     return output.write()
@@ -1782,7 +1859,7 @@ def main():
         if mode in ("here", "tui"):
             if stdin_count or (args.grep is not None and sys.stdout.isatty()):
                 restore_terminal_input()
-            in_place(files, args.layout, env, search=search, counts=counts)
+            in_place(files, args.layout, env, search=search or args.locations_from is not None, counts=counts)
         # Never lend a new window the parent's screen or title ownership.
         for key in ("JTERM_JVIDE_TUI", "JTERM_JVIDE_BACKGROUND", "VIM_TERMINAL", "VIM_SERVERNAME", "NVIM",
                     "TMUX", "TMUX_PANE", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME"):
