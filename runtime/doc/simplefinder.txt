@@ -249,6 +249,17 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                                                        *:SimpleFinderMarkRedo*
 :SimpleFinderMarkRedo        Reapply the last undone grep mark change.
 
+                                                     *:SimpleFinderFilterTree*
+:SimpleFinderFilterTree      Filter the open tree to files with marked
+                             grep rows, preserving all tree marks.
+                             See |simplefinder-tree-filter|.
+
+                                                 *:SimpleFinderMarkFromFilter*
+:SimpleFinderMarkFromFilter[!]
+                             Mark search results in files included in the
+                             current tree filter. Use ! to unmark them.
+                             See |simplefinder-tree-filter|.
+
                                                        *:SimpleFinderMarkTree*
 :SimpleFinderMarkTree[!]     Add files from marked grep rows to SimpleTree.
                              With ! replace the tree marks. The tree must
@@ -595,12 +606,15 @@ Multi-select and quickfix/location lists~
   <S-F3>          in review, keep marks on lines marked just once
   <S-F4>          sort marks in review, descending if already ascending
   <S-F6>          in review, keep the first mark on each line
+  <F2>            filter the open tree to files with marked grep rows
   <F5>            add marked grep files to the open tree
   <S-F5>          replace the tree marks with those files
   <F9>            mark matching lines in the focused file or buffer
   <F10>           mark matching lines across all current results
   <F11>           mark results in files marked in SimpleTree
   <S-F11>         unmark those results
+  <F12>           mark results in files from the current tree filter
+  <S-F12>         unmark just those filtered results
   <S-F9>          undo one grep mark change
   <S-F10>         redo one grep mark change
   <C-q>           send marked results (or all, when none are marked) to the
@@ -875,12 +889,50 @@ focused grep panel, simplefinder#MarkFromTree() adds marks and
 simplefinder#MarkFromTree(1) removes them. Both return true only when
 the selection changes.
 
+                                                    *simplefinder-tree-filter*
+Using the SimpleTree filter with grep marks~
+With SimpleTree open in the same tab, press <F2> in a local Grep,
+IGrep or GrepBuffers panel to filter the tree to files with marked
+rows. Each file is included once, even if several queries marked it.
+The filter is a snapshot. Changing Finder marks does not update it.
+Use |:SimpleTreeFilterBack| to restore the previous tree view.
+
+To work in the other direction, press <F12> to mark current results
+in files from the tree's saved path filter. Shift-F12 unmarks only
+those results. For example, mark an error in each file of interest,
+press <F2>, search for a second pattern, then press <F12>. This appends
+the new matches in search order and keeps the original marks.
+
+All three keys work in |simplefinder-review|. There, <F2> sends every
+marked file, while <F12> and Shift-F12 use the search you were reviewing.
+Both directions keep the panel focused and leave the query, quickfix,
+registers and tree marks intact. Shift-F9 undoes one Finder mark change.
+
+The same local file checks as |simplefinder-tree-marks| apply to <F2>.
+An empty selection, hidden dotfile or filter limit violation leaves
+the existing filter in place. Press H in the tree to show dotfiles.
+Ignore rules may still hide rows on screen. See |simpletree#FilterAllPaths()|.
+
+<F12> and Shift-F12 require a complete search and a saved path filter.
+They match exact file paths, including files now hidden or collapsed.
+Directories never select their contents. A stale entry anywhere in the
+filter cancels the entire operation. The selection and history limits
+in |simplefinder-from-tree| also apply.
+See |simpletree#ExternalFilteredPaths()|.
+
+Existing mappings take precedence, including <F24> for Shift-F12.
+Use |:SimpleFinderFilterTree| and |:SimpleFinderMarkFromFilter| from
+a mapping or the command line in review. simplefinder#FilterTree()
+returns true when the tree accepts the filter. simplefinder#MarkFromFilter()
+adds matching marks and simplefinder#MarkFromFilter(v:true) removes them.
+Both return true only when Finder marks change.
+
                                                    *simplefinder-mark-history*
 Undoing grep marks~
 Press Shift-F9 to undo a mark change in Grep, IGrep or GrepBuffers.
 Shift-F10 redoes it. Each change with <Tab>, <S-Tab>, <F9>, <F10>,
-<F11>, <S-F11>, <S-Up>, <S-Down>, <S-F2>, <S-F3>, <S-F4> or <S-F6>
-counts as one step.
+<F11>, <S-F11>, <F12>, <S-F12>, <S-Up>, <S-Down>, <S-F2>, <S-F3>,
+<S-F4> or <S-F6> counts as one step.
 If you marked two lines before <F10>, Shift-F9 leaves those two marks in place.
 In |simplefinder-review| you can undo even after removing the last mark.
 

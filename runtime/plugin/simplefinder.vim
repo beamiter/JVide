@@ -84,6 +84,8 @@ command! -bang -nargs=? -complete=customlist,simplefinder#CompleteMarkScope Simp
 command! -bang -nargs=+ -complete=customlist,simplefinder#CompleteMarkSlice SimpleFinderMarkSlice simplefinder#SliceMarks(<q-args>, <bang>0)
 command! SimpleFinderMarkUndo       simplefinder#MarkHistory(false)
 command! SimpleFinderMarkRedo       simplefinder#MarkHistory(true)
+command! SimpleFinderFilterTree     simplefinder#FilterTree()
+command! -bang SimpleFinderMarkFromFilter simplefinder#MarkFromFilter(<bang>0)
 command! -bang SimpleFinderMarkTree simplefinder#MarkTree(<bang>0)
 command! -bang SimpleFinderMarkFromTree simplefinder#MarkFromTree(<bang>0)
 command! SimpleFinderLines          simplefinder#Lines()

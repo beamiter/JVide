@@ -75,6 +75,8 @@ var s_mark_undo_key = false
 var s_mark_redo_key = false
 var s_mark_tree_hint = ''
 var s_from_tree_hint = ''
+var s_filter_tree_hint = ''
+var s_from_filter_hint = ''
 var s_panel_globs: list<string> = []  # newest first, signed +include or !exclude
 var s_files_globs: list<any> = []     # snapshot while cycling through other lists
 
@@ -2121,6 +2123,13 @@ def PanelRender()
     if s_mark_tree_hint !=# '' && !empty(s_mark_order) && exists('*simpletree#MarkPaths')
       help = s_mark_tree_hint .. help
     endif
+    if s_from_filter_hint !=# '' && exists('*simpletree#ExternalFilteredPaths')
+        && exists('*simpletree#CanMarkFilter') && call('simpletree#CanMarkFilter', [])
+      help = s_from_filter_hint .. help
+    endif
+    if s_filter_tree_hint !=# '' && !empty(s_mark_order) && exists('*simpletree#FilterAllPaths')
+      help = s_filter_tree_hint .. help
+    endif
   endif
   add(lines, TruncDisplay(help, width))
 
@@ -3467,20 +3476,39 @@ def SetupGrepMarkKeys()
   # Some terminals report shifted function keys as F21/F22.
   s_mark_undo_key = SetupMarkKey('<S-F9>', '<Cmd>SimpleFinderMarkUndo<CR>', grep, '<F21>')
   s_mark_redo_key = SetupMarkKey('<S-F10>', '<Cmd>SimpleFinderMarkRedo<CR>', grep, '<F22>')
+  s_filter_tree_hint = ''
+  if SetupMarkKey('<F2>', '<Cmd>SimpleFinderFilterTree<CR>', grep)
+    s_filter_tree_hint = terminal ? ' F2 筛树' : ' F2 filter'
+  endif
   s_mark_tree_hint = ''
   if SetupMarkKey('<F5>', '<Cmd>SimpleFinderMarkTree<CR>', grep)
-    s_mark_tree_hint = terminal ? ' F5 树追加 ' : ' F5 tree+ '
+    s_mark_tree_hint = terminal ? ' F5 树追加' : ' F5 tree+'
   endif
   if SetupMarkKey('<S-F5>', '<Cmd>SimpleFinderMarkTree!<CR>', grep, '<F17>')
-    s_mark_tree_hint ..= terminal ? ' Shift-F5 树替换 ' : ' Shift-F5 replace '
+    s_mark_tree_hint ..= terminal ? ' Shift-F5 树替换' : ' Shift-F5 replace'
   endif
   s_from_tree_hint = ''
   if SetupMarkKey('<F11>', '<Cmd>SimpleFinderMarkFromTree<CR>', grep)
-    s_from_tree_hint = terminal ? ' F11 按树加选 ' : ' F11 rows+ '
+    s_from_tree_hint = terminal ? ' F11 按树加选' : ' F11 rows+'
   endif
   if SetupMarkKey('<S-F11>', '<Cmd>SimpleFinderMarkFromTree!<CR>', grep, '<F23>')
-    s_from_tree_hint ..= terminal ? ' Shift-F11 按树减选 ' : ' Shift-F11 rows- '
+    s_from_tree_hint ..= terminal ? ' Shift-F11 按树减选' : ' Shift-F11 rows-'
   endif
+  s_from_filter_hint = ''
+  if SetupMarkKey('<F12>', '<Cmd>SimpleFinderMarkFromFilter<CR>', grep)
+    s_from_filter_hint = terminal ? ' F12 按筛选加选' : ' F12 filter+'
+  endif
+  if SetupMarkKey('<S-F12>', '<Cmd>SimpleFinderMarkFromFilter!<CR>', grep, '<F24>')
+    s_from_filter_hint ..= terminal ? ' Shift-F12 按筛选减选' : ' Shift-F12 filter-'
+  endif
+enddef
+
+export def FilterTree(): bool
+  return FocusedPanel() && GrepPanel() && PanelHandleKey(0, "\<F2>")
+enddef
+
+export def MarkFromFilter(unmark: bool = false): bool
+  return FocusedPanel() && GrepPanel() && PanelHandleKey(0, unmark ? "\<S-F12>" : "\<F12>")
 enddef
 
 export def MarkTree(replace: bool = false): bool
@@ -4062,15 +4090,17 @@ def PanelHandleKey(winid: number, key: string, literal: bool = false): bool
     return true
   endif
 
-  if k ==# "\<F5>" || k ==# "\<S-F5>"
-    var sent = SendMarksToTree(k ==# "\<S-F5>")
-    if sent && had_notice
+  if k ==# "\<F2>" || k ==# "\<F5>" || k ==# "\<S-F5>"
+    var action = k ==# "\<F2>" ? 'filter' : k ==# "\<S-F5>" ? 'replace' : 'add'
+    var sent = SendMarksToTree(action)
+    if sent && (had_notice || action ==# 'filter') && FocusedPanel()
       PanelRender()
     endif
     return sent
   endif
-  if k ==# "\<F11>" || k ==# "\<S-F11>"
-    var changed = MarkRowsFromTree(k ==# "\<S-F11>")
+  if k ==# "\<F11>" || k ==# "\<S-F11>" || k ==# "\<F12>" || k ==# "\<S-F12>"
+    var changed = MarkRowsFromTree(k ==# "\<S-F11>" || k ==# "\<S-F12>",
+      k ==# "\<F12>" || k ==# "\<S-F12>")
     PanelRender()
     return changed
   endif
@@ -6010,18 +6040,29 @@ def MarkedFiles(rows: list<dict<any>>): list<string>
   return paths
 enddef
 
-def SendMarksToTree(replace: bool): bool
+def TreeInTab(): bool
+  return indexof(tabpagebuflist(), (_, id) => getbufvar(id, '&filetype') ==# 'simpletree') >= 0
+enddef
+
+def GrepRootCurrent(): bool
+  return s_mode ==# 'list' || (isdirectory(s_project_root) && resolve(s_project_root) ==# s_local_search_root)
+enddef
+
+def SendMarksToTree(action: string): bool
+  var filtering = action ==# 'filter'
   if s_error !=# ''
     return false
   elseif GrepBusy()
-    s_notice = 'Wait for the search before marking tree files.'
+    s_notice = 'Wait for the search before sending files to the tree.'
   elseif empty(s_mark_order)
     s_notice = 'Mark rows with Tab before sending files to the tree.'
   elseif !empty(s_remote_workspace) || !LocalProject()
     s_notice = 'Tree marks require a local workspace.'
-  elseif !exists('*simpletree#MarkPaths')
+  elseif !TreeInTab() || !exists(filtering ? '*simpletree#FilterAllPaths' : '*simpletree#MarkPaths')
     # Never load or open a tree to satisfy this action.
     s_notice = 'Open a current version of SimpleTree in this tab.'
+  elseif !GrepRootCurrent()
+    s_notice = 'Search root changed. Repeat the search.'
   else
     var rows = SelectedRows()
     if !ValidGrepBuffers(rows, 'tree')
@@ -6030,8 +6071,13 @@ def SendMarksToTree(replace: bool): bool
     var paths = MarkedFiles(rows)
     if empty(paths) || len(rows) != len(s_mark_order)
       s_notice = 'Expected named, unchanged local files. Search again.'
-    elseif call('simpletree#MarkPaths', [paths, replace ? 'replace' : 'add'])
-      # Only SimpleTree changed. Leave the panel and its preview untouched.
+    elseif filtering
+      # FilterAllPaths rejects the entire batch if the tree hides a path.
+      if call('simpletree#FilterAllPaths', [paths])
+        return true
+      endif
+      s_notice = 'Check the SimpleTree root, hidden paths and filter limit.'
+    elseif call('simpletree#MarkPaths', [paths, action])
       return true
     else
       s_notice = 'Check the open SimpleTree root and mark limits.'
@@ -6042,17 +6088,22 @@ def SendMarksToTree(replace: bool): bool
 enddef
 
 # In review, the parked search still defines the target rows and limits.
-def MarkRowsFromTree(unmark: bool): bool
+def MarkRowsFromTree(unmark: bool, filtered: bool): bool
   if s_error !=# ''
     return false
   elseif GrepBusy()
-    s_notice = 'Wait for the search before using tree marks.'
+    s_notice = 'Wait for the search before selecting tree files.'
     return false
   elseif !empty(s_remote_workspace) || !LocalProject()
     s_notice = 'Tree marks require a local workspace.'
     return false
-  elseif !exists('*simpletree#ExternalMarkedPaths') || !exists('*simpletree#ValidateMarkedFiles')
+  elseif !TreeInTab() || (filtered
+      ? !exists('*simpletree#ExternalFilteredPaths') || !exists('*simpletree#CanMarkFilter')
+      : !exists('*simpletree#ExternalMarkedPaths') || !exists('*simpletree#ValidateMarkedFiles'))
     s_notice = 'Open a current version of SimpleTree in this tab.'
+    return false
+  elseif filtered && !call('simpletree#CanMarkFilter', [])
+    s_notice = 'Apply a path filter in SimpleTree first.'
     return false
   endif
 
@@ -6062,34 +6113,38 @@ def MarkRowsFromTree(unmark: bool): bool
     s_notice = 'Incomplete results. Narrow the search or mark rows with Tab.'
     return false
   endif
+  # A filter snapshot is validated as a whole by SimpleTree. For tree
+  # marks, only participating files need validation below.
   var files: dict<bool> = {}
-  for path in call('simpletree#ExternalMarkedPaths', [])
+  var paths = filtered ? call('simpletree#ExternalFilteredPaths', [true])
+    : call('simpletree#ExternalMarkedPaths', [])
+  for path in paths
     files[path] = true
   endfor
   if empty(files)
-    s_notice = 'Mark files in SimpleTree first.'
+    s_notice = filtered ? 'Refresh the SimpleTree filter with readable files.' : 'Mark files in SimpleTree first.'
     return false
   endif
 
-  # Exact membership only. Do not recurse through marked directories or
-  # probe unrelated paths. Validate all matched files before any edit.
+  # Exact membership only. A directory never selects its contents.
   var matched: dict<bool> = {}
   var rows: list<dict<any>> = []
   for row in source.items
     var path = GrepRowPath(row)
     if has_key(files, path)
-      matched[path] = true
+      if !filtered
+        matched[path] = true
+      endif
       add(rows, row)
     endif
   endfor
   if empty(rows)
-    s_notice = 'No matching rows for marked tree files.'
+    s_notice = filtered ? 'No matching rows for filtered files.' : 'No matching rows for marked tree files.'
     return false
   elseif !ValidGrepBuffers(rows, 'tree')
     return false
-  elseif (s_mode !=# 'list' && (!isdirectory(s_project_root) || resolve(s_project_root) !=# s_local_search_root))
-      || !call('simpletree#ValidateMarkedFiles', [keys(matched)])
-    s_notice = 'Check the open SimpleTree and its marked files.'
+  elseif !GrepRootCurrent() || (!filtered && !call('simpletree#ValidateMarkedFiles', [keys(matched)]))
+    s_notice = 'Check the open SimpleTree and search root.'
     return false
   endif
 
