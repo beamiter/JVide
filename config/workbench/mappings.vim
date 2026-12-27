@@ -747,6 +747,8 @@ if get(C, 'plugins_ready', false)
     ['xV', 'simple_multi_transpose_inverse', 'inverse-transpose-selected-fields'],
     ['xb', 'simple_multi_sort_rows', 'sort-selected-rows-by-column'],
     ['xB', 'simple_multi_sort_rows_desc', 'sort-selected-rows-by-column-descending'],
+    ['xz', 'simple_multi_unique_column', 'keep-first-row-by-column'],
+    ['xZ', 'simple_multi_unique_column_last', 'keep-last-row-by-column'],
     ['x[', 'simple_multi_reorder_left', 'rotate-selections-left'],
     ['x]', 'simple_multi_reorder_right', 'rotate-selections-right'],
     ['cE', 'simple_edit_align', 'align-lines'],

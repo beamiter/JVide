@@ -1,5 +1,7 @@
 vim9script
 
+import '../config/buffers/arguments.vim' as Args
+
 set nomore
 const TMP = tempname()
 mkdir(TMP .. '/autoload', 'p')
@@ -31,6 +33,8 @@ command! SimpleMultiReselect g:reselected = true
 command! -bang SimpleMultiAlign g:aligned_edge = <bang>0 ? 'end' : 'start'
 command! -bang SimpleMultiTranspose g:transpose = <bang>0 ? 'inverse' : 'columns'
 command! -bang -nargs=* SimpleMultiSortRows echo 'sort rows'
+command! -bang -nargs=? SimpleMultiUniqueRows g:unique_rows = [<q-args>, <bang>0 ? true : false]
+assert_false(Has('multi_unique_rows'))
 assert_false(Has('multi_sort_rows'))
 assert_false(Has('multi_transpose'))
 assert_false(Has('multi_align'))
@@ -138,6 +142,9 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   'export def CanTranspose(): bool',
   "  return get(b:, 'transposable', false)", 'enddef',
   'export def CanSortRows(): bool', '  return CanTranspose()', 'enddef',
+  'export def CanUniqueRows(): bool', '  return CanTranspose()', 'enddef',
+  "export def UniqueRows(args: string = '', last: bool = false): bool",
+  '  g:unique_rows = [args, last]', '  return true', 'enddef',
   "export def SortRows(args: string = '', descending: bool = false): bool",
   '  g:row_sort = [args, descending]', '  return true', 'enddef',
   'export def CompleteTransform(lead: string, cmd: string, pos: number): list<string>',
@@ -157,6 +164,10 @@ writefile(['vim9script', 'export def MarkedCount(): number',
   "  return get(g:, 'tree_rows', {'a.txt': true})", 'enddef',
   'export def MarkPattern(pattern: string, unmark: bool = false): bool',
   '  g:mark_pattern = [pattern, unmark]', '  return true', 'enddef',
+  'export def FilterFile(path: string, marked: bool = false): bool',
+  '  g:tree_file = [path, marked]', '  return true', 'enddef',
+  'export def FilterPaths(paths: list<string>): bool',
+  '  g:tree_paths = paths', '  return true', 'enddef',
   'export def CanUndoMarks(): bool', "  return get(g:, 'undo_marks', false)", 'enddef',
   'export def CanRedoMarks(): bool', "  return get(g:, 'redo_marks', false)", 'enddef',
   'export def FilterSource(): string',
@@ -232,8 +243,17 @@ feedkeys(":VimrcAction simple_multi_sort_rows\<CR>2 natural\<CR>", 'xt')
 assert_equal(['2 natural', false], g:row_sort)
 feedkeys(":VimrcAction simple_multi_sort_rows_desc\<CR>-1|let g:injected=1\<CR>", 'xt')
 assert_equal(['-1|let g:injected=1', true], g:row_sort)
+VimrcAction simple_multi_unique_rows
+assert_equal(['', false], g:unique_rows)
+VimrcAction simple_multi_unique_rows_last
+assert_equal(['', true], g:unique_rows)
+feedkeys(":VimrcAction simple_multi_unique_column\<CR>2\<CR>", 'xt')
+assert_equal(['2', false], g:unique_rows)
+feedkeys(":VimrcAction simple_multi_unique_column_last\<CR>-2|let g:injected=1\<CR>", 'xt')
+assert_equal(['-2|let g:injected=1', true], g:unique_rows)
 assert_false(exists('g:injected'))
 setlocal readonly
+assert_false(Has('multi_unique_column'))
 assert_false(Has('multi_sort_rows'))
 assert_false(Has('multi_align'))
 assert_false(Has('multi_transpose_inverse'))
@@ -326,6 +346,7 @@ enddef
 cnoremap <expr> <F6> <SID>ChangeSelections()
 b:transposable = true
 for action in ['simple_multi_filter', 'simple_multi_split', 'simple_multi_extract',
+    'simple_multi_unique_column', 'simple_multi_unique_column_last',
     'simple_multi_slice', 'simple_multi_exclude', 'simple_multi_sort_rows', 'simple_multi_sort_rows_desc']
   feedkeys("\<F6>\<CR>", 't')
   try
@@ -377,6 +398,10 @@ command! SimpleTreeMarkIntersectRegister g:mark_action = 'intersect'
 command! SimpleTreeMarkSubtractRegister g:mark_action = 'subtract'
 command! -bang SimpleTreeMarkArgs g:mark_action = <bang>0 ? 'args-replace' : 'args-add'
 command! -bang SimpleTreeFilterArgs g:filter_source = <bang>0 ? 'args-marked' : 'args'
+command! -bang -nargs=1 SimpleTreeFilterFile echo 'file'
+command! -bang SimpleTreeFilterRegister g:filter_source = <bang>0 ? 'register-marked' : 'register'
+assert_false(Has('tree_filter_register'))
+assert_false(Has('tree_filter_file'))
 command! SimpleTreeMarkIntersectArgs g:mark_action = 'args-intersect'
 command! SimpleTreeMarkSubtractArgs g:mark_action = 'args-subtract'
 assert_false(Has('tree_mark_args'))
@@ -410,6 +435,13 @@ argadd item.txt
 VimrcAction simple_tree_filter_args
 assert_equal('args', g:filter_source)
 assert_false(Has('tree_filter_marked_args'))
+assert_false(Has('tree_filter_marked_register'))
+assert_false(Has('tree_filter_marked_file'))
+VimrcAction simple_tree_filter_register
+assert_equal('register', g:filter_source)
+feedkeys(":VimrcAction simple_tree_filter_file\<CR>my list|let g:injected=1\<CR>", 'xt')
+assert_equal(['my list|let g:injected=1', false], g:tree_file)
+assert_false(exists('g:injected'))
 VimrcAction simple_tree_mark_args
 assert_equal('args-add', g:mark_action)
 VimrcAction simple_tree_replace_args
@@ -447,6 +479,10 @@ assert_false(Has('tree_subtract_register'))
 VimrcAction simple_tree_filter_bookmarks
 assert_equal('bookmarks', g:filter_source)
 unlet g:tree_marks
+VimrcAction simple_tree_filter_marked_register
+assert_equal('register-marked', g:filter_source)
+feedkeys(":VimrcAction simple_tree_filter_marked_file\<CR>my list\<CR>", 'xt')
+assert_equal(['my list', true], g:tree_file)
 VimrcAction simple_tree_filter_marked_args
 assert_equal('args-marked', g:filter_source)
 VimrcAction simple_tree_intersect_args
@@ -526,7 +562,19 @@ VimrcAction simple_tree_filter_locations
 assert_equal('location', get(g:, 'filter_source', ''))
 VimrcAction simple_tree_clear_filter
 assert_equal('', g:filter_source)
+# The tree buffer can survive a close/reopen when another view displays
+# it. A picker opened for the previous window must not filter the new one.
+var picker = {tree: Args.TreeTarget(), rows: [{name: '/project/a'}], marked: 0}
+assert_false(empty(picker.tree))
+var tree_buffer = winbufnr(tree_window)
+win_execute(tree_window, 'split')
 win_execute(tree_window, 'close')
+assert_match('文件树已变化', Args.FilterTree(picker))
+assert_false(exists('g:tree_paths'))
+picker.tree = Args.TreeTarget()
+assert_match('已按', Args.FilterTree(picker))
+assert_equal(['/project/a'], g:tree_paths)
+win_execute(bufwinid(tree_buffer), 'close')
 assert_false(Has('tree_yank_marked'))
 assert_false(Has('tree_yank_absolute'))
 assert_false(Has('tree_mark_register'))

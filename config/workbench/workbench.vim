@@ -84,7 +84,7 @@ def TreePromptTarget(): list<any>
   if buf <= 0 || type(root) != v:t_string || empty(root)
     return []
   endif
-  return [buf, root, call('simpletree#MarkPatternView', [])]
+  return [buf, bufwinid(buf), root, getcwd(), call('simpletree#MarkPatternView', [])]
 enddef
 
 def PromptOrigin(tree_prompt: bool): list<any>
@@ -459,12 +459,12 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
       cache.alignable = writable && Boolean(Cached('simplemulti#CanAlign'))
     endif
     return cache.alignable
-  elseif scope ==# 'selection-transpose' || scope ==# 'selection-sort-rows'
-    # Both commands require a rectangular group. Check the shape once
+  elseif index(['selection-transpose', 'selection-sort-rows', 'selection-unique-rows'], scope) >= 0
+    # Grid operations require a rectangular group. Check the shape once
     # per action catalog, even with thousands of selections.
     if !has_key(cache, 'rectangular')
-      cache.rectangular = writable && Boolean(Cached(
-        scope ==# 'selection-transpose' ? 'simplemulti#CanTranspose' : 'simplemulti#CanSortRows'))
+      var operation = strpart(entry.command, strlen('SimpleMulti'))
+      cache.rectangular = writable && Boolean(Cached('simplemulti#Can' .. operation))
     endif
     return cache.rectangular
   elseif scope ==# 'project-diagnostics'
@@ -849,11 +849,11 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
       elseif has_key(entry, 'prompt')
         # Prompt values are data. In particular a Vim pattern can contain
         # quotes, command separators and backslashes. Never :execute it.
-        var tree_prompt = entry.handler ==# 'simpletree#MarkPattern'
+        var tree_prompt = stridx(entry.handler, 'simpletree#') == 0
         var origin = PromptOrigin(tree_prompt)
         # A selection can change without changing text. SimpleMulti increments
         # the revision even if the user restores the same spans before Enter.
-        var selection_prompt = entry.scope ==# 'selection-edit-text' || entry.scope ==# 'selection-sort-rows'
+        var selection_prompt = stridx(entry.handler, 'simplemulti#') == 0
         var revision = get(b:, 'simplemulti_revision', 0)
         var tree_target = tree_prompt ? TreePromptTarget() : []
         var value = input(entry.prompt .. ' ')

@@ -137,6 +137,8 @@ assert_equal('<Cmd>VimrcAction simple_multi_transpose<CR>', maparg('<Space>xv', 
 assert_equal('<Cmd>VimrcAction simple_multi_transpose_inverse<CR>', maparg('<Space>xV', 'n'))
 assert_equal('<Cmd>VimrcAction simple_multi_sort_rows<CR>', maparg('<Space>xb', 'n'))
 assert_equal('<Cmd>VimrcAction simple_multi_sort_rows_desc<CR>', maparg('<Space>xB', 'n'))
+assert_equal('<Cmd>VimrcAction simple_multi_unique_column<CR>', maparg('<Space>xz', 'n'))
+assert_equal('<Cmd>VimrcAction simple_multi_unique_column_last<CR>', maparg('<Space>xZ', 'n'))
 assert_equal('idle', simplepreview#Status().state)
 assert_equal('<Cmd>VimrcActions<CR>', maparg('<Space>vA', 'n'))
 assert_equal('<Cmd>VimrcAction simple_finder_lines<CR>', maparg('<Space>fl', 'n'))
