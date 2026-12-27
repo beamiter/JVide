@@ -154,6 +154,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderLines	simplefinder.txt	/*:SimpleFinderLines*
 :SimpleFinderLoclist	simplefinder.txt	/*:SimpleFinderLoclist*
 :SimpleFinderLog	simplefinder.txt	/*:SimpleFinderLog*
+:SimpleFinderMarkFromTree	simplefinder.txt	/*:SimpleFinderMarkFromTree*
 :SimpleFinderMarkRedo	simplefinder.txt	/*:SimpleFinderMarkRedo*
 :SimpleFinderMarkTree	simplefinder.txt	/*:SimpleFinderMarkTree*
 :SimpleFinderMarkUndo	simplefinder.txt	/*:SimpleFinderMarkUndo*
@@ -299,6 +300,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiSubstitute	simplemulti.txt	/*:SimpleMultiSubstitute*
 :SimpleMultiTemplate	simplemulti.txt	/*:SimpleMultiTemplate*
 :SimpleMultiTransform	simplemulti.txt	/*:SimpleMultiTransform*
+:SimpleMultiTranspose	simplemulti.txt	/*:SimpleMultiTranspose*
 :SimpleMultiUndo	simplemulti.txt	/*:SimpleMultiUndo*
 :SimpleMultiUnique	simplemulti.txt	/*:SimpleMultiUnique*
 :SimpleMultiYank	simplemulti.txt	/*:SimpleMultiYank*
@@ -360,14 +362,17 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeGrepMarked	simpletree.txt	/*:SimpleTreeGrepMarked*
 :SimpleTreeHealth	simpletree.txt	/*:SimpleTreeHealth*
 :SimpleTreeLog	simpletree.txt	/*:SimpleTreeLog*
+:SimpleTreeMarkArgs	simpletree.txt	/*:SimpleTreeMarkArgs*
 :SimpleTreeMarkClear	simpletree.txt	/*:SimpleTreeMarkClear*
 :SimpleTreeMarkFile	simpletree.txt	/*:SimpleTreeMarkFile*
+:SimpleTreeMarkIntersectArgs	simpletree.txt	/*:SimpleTreeMarkIntersectArgs*
 :SimpleTreeMarkIntersectFile	simpletree.txt	/*:SimpleTreeMarkIntersectFile*
 :SimpleTreeMarkIntersectRegister	simpletree.txt	/*:SimpleTreeMarkIntersectRegister*
 :SimpleTreeMarkPattern	simpletree.txt	/*:SimpleTreeMarkPattern*
 :SimpleTreeMarkQuickfix	simpletree.txt	/*:SimpleTreeMarkQuickfix*
 :SimpleTreeMarkRedo	simpletree.txt	/*:SimpleTreeMarkRedo*
 :SimpleTreeMarkRegister	simpletree.txt	/*:SimpleTreeMarkRegister*
+:SimpleTreeMarkSubtractArgs	simpletree.txt	/*:SimpleTreeMarkSubtractArgs*
 :SimpleTreeMarkSubtractFile	simpletree.txt	/*:SimpleTreeMarkSubtractFile*
 :SimpleTreeMarkSubtractRegister	simpletree.txt	/*:SimpleTreeMarkSubtractRegister*
 :SimpleTreeMarkUndo	simpletree.txt	/*:SimpleTreeMarkUndo*
@@ -862,6 +867,7 @@ jvide-excerpts	jvide.txt	/*jvide-excerpts*
 jvide-git-batch	jvide.txt	/*jvide-git-batch*
 jvide-git-changes	jvide.txt	/*jvide-git-changes*
 jvide-lines	jvide.txt	/*jvide-lines*
+jvide-locations	jvide.txt	/*jvide-locations*
 jvide-per-file	jvide.txt	/*jvide-per-file*
 jvide-print-paths	jvide.txt	/*jvide-print-paths*
 jvide-search	jvide.txt	/*jvide-search*
@@ -950,6 +956,7 @@ simplefinder-contents	simplefinder.txt	/*simplefinder-contents*
 simplefinder-daemon	simplefinder.txt	/*simplefinder-daemon*
 simplefinder-daemon-cli	simplefinder.txt	/*simplefinder-daemon-cli*
 simplefinder-extending	simplefinder.txt	/*simplefinder-extending*
+simplefinder-from-tree	simplefinder.txt	/*simplefinder-from-tree*
 simplefinder-highlights	simplefinder.txt	/*simplefinder-highlights*
 simplefinder-intro	simplefinder.txt	/*simplefinder-intro*
 simplefinder-keys	simplefinder.txt	/*simplefinder-keys*
@@ -1143,10 +1150,12 @@ simpletree#ExternalMarkedPaths()	simpletree.txt	/*simpletree#ExternalMarkedPaths
 simpletree#ExternalSelectedNode()	simpletree.txt	/*simpletree#ExternalSelectedNode()*
 simpletree#ExternalSelectedPath()	simpletree.txt	/*simpletree#ExternalSelectedPath()*
 simpletree#ExternalSetRoot()	simpletree.txt	/*simpletree#ExternalSetRoot()*
+simpletree#MarkArgs()	simpletree.txt	/*simpletree#MarkArgs()*
 simpletree#MarkPaths()	simpletree.txt	/*simpletree#MarkPaths()*
 simpletree#MarkPattern()	simpletree.txt	/*simpletree#MarkPattern()*
 simpletree#MarkPatternView()	simpletree.txt	/*simpletree#MarkPatternView()*
 simpletree#MarkedCount()	simpletree.txt	/*simpletree#MarkedCount()*
+simpletree#ValidateMarkedFiles()	simpletree.txt	/*simpletree#ValidateMarkedFiles()*
 simpletree-backend	simpletree.txt	/*simpletree-backend*
 simpletree-commands	simpletree.txt	/*simpletree-commands*
 simpletree-contents	simpletree.txt	/*simpletree-contents*

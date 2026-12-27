@@ -217,6 +217,30 @@ positional paths and implies --tui. Layout options still work. Directories
 and control characters in names are unsupported. Split very large lists
 into batches to stay within the system command-line limit.
 
+                                                    *jvide-locations*
+To save jump positions, add --print-locations to --grep, --rg-json or
+--git-changes. Reopen the list from the same directory. For example >
+    jvide --grep TODO --lines 20:80 --print-locations > review.locations
+    jvide --locations-from review.locations
+    jvide --git-changes --staged --print-locations -0 |
+      jvide --locations-from - -0
+<
+Each retained match or hunk produces one PATH:LINE:BYTE record. Line
+numbers and UTF-8 byte columns start at 1. A deletion uses its jump line.
+Order and duplicates are preserved. For unique paths see |jvide-print-paths|.
+
+--locations-from always reads both numbers from the right. For example,
+file:7:12:4 visits line 12, byte 4 of file:7 even if file:7:12:4 exists.
+Each path must name an existing file. Use - to read stdin, -0 for NUL
+separators on import and export. LF and CRLF work by default. Empty
+records are ignored. Limits are 5000 positions, 4096 bytes per path and
+8 MiB per list. Export exits 1 on no results or 2 on invalid input.
+Split the list if the absolute paths exceed the system command-line limit.
+
+Press Space ba to review the positions. No match text, length or digest
+is saved. After editing a file, search again for up-to-date ranges.
+The list supports terminal layouts and |:SimpleTreeMarkArgs|.
+
                                                        *jvide-search*
 Search the current directory or import an existing ripgrep result in
 terminal Vim. For example >
@@ -307,6 +331,11 @@ paths relative to the root and gP marks paths from a register. See
 Use |:SimpleTreeMarkFile|! to replace marks, |:SimpleTreeMarkIntersectFile|
 to keep only shared paths and |:SimpleTreeMarkSubtractFile| to remove
 listed paths. gU and gR undo and redo a whole set change.
+To use the current window's argument list, choose |:SimpleTreeMarkArgs|
+to add files, its ! form to replace marks, |:SimpleTreeMarkIntersectArgs|
+to retain shared files or |:SimpleTreeMarkSubtractArgs| to remove them.
+Multiple locations in the same file produce just one tree mark.
+
 To mark visible files by root-relative path, use |:SimpleTreeMarkPattern|
 with a Vim pattern. Add ! to remove matching marks. For example >
     :SimpleTreeMarkPattern ^src/.*\.rs$
@@ -373,6 +402,9 @@ Shift-F10 redoes it. See |:SimpleFinderMarkUndo| and |:SimpleFinderMarkRedo|.
 With SimpleTree open in the same tab, F5 adds the marked local files to
 the tree and Shift-F5 replaces the tree marks. The review stays open.
 See |:SimpleFinderMarkTree| for alternative bindings and restrictions.
+To go the other way, F11 marks the current search rows for files marked
+in the tree. Shift-F11 removes those rows from Finder marks. Directory
+marks never imply their children. See |:SimpleFinderMarkFromTree|.
 
 To reorder selections press Space xo.
 Use |:SimpleMultiSort| with line natural to keep the rows independent.
@@ -381,6 +413,9 @@ To line up fields across multiple rows, press Space x= for their starts
 or Space x> for their ends. Each row's first selection forms the first
 column, its second selection the next, and so on. One u removes all
 padding. Reselecting skips the added spaces. See |:SimpleMultiAlign|.
+If each row has the same number of fields, Space xv reads the columns
+in turn and fills the same slots in row order. Press Space x. followed
+by Space xV to reverse the permutation. See |:SimpleMultiTranspose|.
 Before saving or editing again, press Space x. to select the resulting
 text, even when byte lengths changed. See |:SimpleMultiReselect|.
 
