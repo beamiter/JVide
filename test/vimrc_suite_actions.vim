@@ -246,17 +246,24 @@ unlet b:vimrc_large_file
 command! -bang SimpleTreeFilterQuickfix g:filter_source = <bang>0 ? 'location' : 'quickfix'
 command! SimpleTreeClearFilter g:filter_source = ''
 command! -bang SimpleTreeFilterGit g:filter_source = <bang>0 ? 'staged' : 'git'
+command! -bang SimpleTreeMarkVisible g:mark_action = <bang>0 ? 'invert' : 'mark'
+assert_false(Has('tree_mark_visible'))
+assert_false(Has('tree_invert_visible'))
 assert_false(Has('tree_filter_quickfix'))
 assert_false(Has('tree_filter_git'))
 var edit_window = win_getid()
 new
 setlocal buftype=nofile filetype=simpletree
 var tree_window = win_getid()
+VimrcAction simple_tree_mark_visible
+assert_equal('mark', g:mark_action)
 # Both a local source and the tree itself can request a Git filter.
 assert_true(Has('tree_filter_git'))
 VimrcAction simple_tree_filter_git
 assert_equal('git', g:filter_source)
 win_gotoid(edit_window)
+VimrcAction simple_tree_invert_visible
+assert_equal('invert', g:mark_action)
 VimrcAction simple_tree_filter_staged
 assert_equal('staged', g:filter_source)
 VimrcAction simple_tree_clear_filter

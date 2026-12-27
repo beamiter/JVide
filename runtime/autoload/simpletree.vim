@@ -2782,7 +2782,7 @@ enddef
 # 剪贴板本来就是 {mode, items: [...]}，OnPaste() 也早就在 items 上循环，只是
 # 一直只放一个元素——标记只是把那条已有的路径喂满。
 #
-# 单个标记的渲染缓存失效规则与书签相同。
+# 同批标记共享祖先缓存失效，全部完成后只渲染一次。
 var s_marked: dict<bool> = {}
 
 export def OnMarkNext()
@@ -2811,24 +2811,24 @@ enddef
 # 丢掉指向已消失路径的标记。整表清空会让 H / I（它们走 Refresh()）把辛苦
 # 建起来的标记集合一起抹掉，那是比幽灵路径更烦人的行为。
 def PruneMarks()
-  var dropped = 0
   for path in keys(s_marked)
     if !PathExists(path)
-      remove(s_marked, path)
-      dropped += 1
+      SetMark(path, false)
     endif
   endfor
-  if dropped > 0
-    BumpRenderEpoch()
-  endif
 enddef
 
 def ClearMarks(render: bool = false)
   if empty(s_marked)
     return
   endif
+  for path in keys(s_marked)
+    if empty(s_subtree_cache)
+      break
+    endif
+    InvalidateDecoration(path)
+  endfor
   s_marked = {}
-  BumpRenderEpoch()
   if render
     Render()
   endif
@@ -2855,11 +2855,18 @@ def SummarizePaths(paths: list<string>, maximum: number = 5): string
     .. printf(' (and %d more)', len(names) - maximum)
 enddef
 
-def MarkPath(path: string): bool
-  if path ==# '' || PathEq(path, s_root)
+# Tree rows and imported files already have absolute paths. Every directory
+# entry is an immediate child, so only the explicit root row can be the root.
+def SetMark(path: string, marked: bool): bool
+  if path ==# '' || path ==# s_root || IsMarked(path) == marked
     return false
   endif
-  s_marked[path] = true
+  if marked
+    s_marked[path] = true
+  else
+    remove(s_marked, path)
+  endif
+  InvalidateDecoration(path)
   return true
 enddef
 
@@ -2873,12 +2880,7 @@ export def OnMarkToggle()
     echo '[SimpleTree] the workspace root cannot be marked'
     return
   endif
-  if has_key(s_marked, node.path)
-    remove(s_marked, node.path)
-  else
-    s_marked[node.path] = true
-  endif
-  InvalidateDecoration(node.path)
+  SetMark(node.path, !IsMarked(node.path))
   Render()
   # 与书签一致：标记后往下走一行，连续标记不用手动移动光标。
   var lnum = CursorLine()
@@ -2900,28 +2902,22 @@ export def OnMarkRange()
     return
   endif
   var paths: list<string> = []
+  var all_marked = true
   for lnum in range(max([1, first]), min([last, len(s_line_index)]))
     var node = s_line_index[lnum - 1]
-    if !IsActionableNode(node) || PathEq(get(node, 'path', ''), s_root)
+    if !IsActionableNode(node) || get(node, 'is_root', false)
       continue
     endif
     paths->add(node.path)
+    all_marked = all_marked && IsMarked(node.path)
   endfor
   if empty(paths)
     echo '[SimpleTree] nothing to mark'
     return
   endif
-  var all_marked = paths->copy()->filter((_, p) => !IsMarked(p))->empty()
   for p in paths
-    if all_marked
-      if has_key(s_marked, p)
-        remove(s_marked, p)
-      endif
-    else
-      MarkPath(p)
-    endif
+    SetMark(p, !all_marked)
   endfor
-  BumpRenderEpoch()
   Render()
   echo printf('[SimpleTree] %d marked', len(s_marked))
 enddef
@@ -2936,17 +2932,20 @@ export def OnMarkSiblings()
     echo '[SimpleTree] nothing to mark'
     return
   endif
-  var parent = fnamemodify(RStripSlash(node.path), ':h')
   var depth = get(node, 'depth', -1)
+  # Subtrees are contiguous in display order. Stop at the first shallower
+  # row on either side and skip descendants of expanded siblings.
+  var first = CursorLine() - 1
+  while first > 0 && s_line_index[first - 1].depth >= depth
+    first -= 1
+  endwhile
   var added = 0
-  for entry in s_line_index
-    if !IsActionableNode(entry) || get(entry, 'depth', -2) != depth
-      continue
+  for i in range(first, len(s_line_index) - 1)
+    var entry = s_line_index[i]
+    if entry.depth < depth
+      break
     endif
-    if fnamemodify(RStripSlash(entry.path), ':h') !=# parent
-      continue
-    endif
-    if !IsMarked(entry.path) && MarkPath(entry.path)
+    if entry.depth == depth && IsActionableNode(entry) && SetMark(entry.path, true)
       added += 1
     endif
   endfor
@@ -2954,9 +2953,35 @@ export def OnMarkSiblings()
     echo '[SimpleTree] no new siblings to mark'
     return
   endif
-  BumpRenderEpoch()
   Render()
   echo printf('[SimpleTree] %d marked', len(s_marked))
+enddef
+
+export def MarkVisible(invert: bool = false)
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return
+  endif
+  var parents: dict<bool> = {}
+  var changed = 0
+  for node in s_line_index
+    if !IsActionableNode(node) || node.is_dir || get(node, 'non_utf8', false)
+      continue
+    endif
+    var marked = IsMarked(node.path)
+    if (invert || !marked) && ReadableTreeFile(node.path, parents)
+        && SetMark(node.path, !marked)
+      changed += 1
+    endif
+  endfor
+  if changed > 0
+    Render()
+  endif
+  echo printf('[SimpleTree] %d marks changed, %d total', changed, len(s_marked))
+enddef
+
+export def InvertVisible()
+  MarkVisible(true)
 enddef
 
 export def OnMarkClear()
@@ -3844,6 +3869,8 @@ const KEY_ACTIONS: dict<string> = {
   mark_next: 'OnMarkNext',
   mark_prev: 'OnMarkPrev',
   mark_siblings: 'OnMarkSiblings',
+  mark_visible: 'MarkVisible',
+  invert_visible: 'InvertVisible',
   mark_clear: 'OnMarkClear',
 }
 
@@ -3913,6 +3940,8 @@ const DEFAULT_KEYS: dict<string> = {
   ']m': 'mark_next',
   '[m': 'mark_prev',
   'gm': 'mark_siblings',
+  'gA': 'mark_visible',
+  'gI': 'invert_visible',
   'gM': 'mark_clear',
 }
 
@@ -4223,6 +4252,9 @@ enddef
 # itself. A single badge changes the parent's slice and each copy up to the
 # root. Keep sibling and descendant slices, even in a collapsed branch.
 def InvalidateDecoration(path: string)
+  if empty(s_subtree_cache)
+    return
+  endif
   if WINDOWS_PATHS
     # Scanner paths and workspace keys may use different separators.
     BumpRenderEpoch()
@@ -4441,6 +4473,9 @@ def BuildSubtree(path: string, depth: number): dict<any>
     var entry = {path: e.path, is_dir: e.is_dir, name: e.name, depth: depth,
       modified: modified, git: git_code, bookmarked: bookmarked, marked: marked,
       clipped: label !=# e.name}
+    if get(e, 'non_utf8', false)
+      entry.non_utf8 = true
+    endif
     if e.is_dir && !empty(icon)
       entry.disclosure_col = strlen(prefix) - strlen(icon)
     endif
@@ -4878,7 +4913,7 @@ def DiscardRootScopedState()
   # 命中集合是按根算出来的：换根之后它们指向的是一批屏幕上看不见的路径。
   ResetFilter()
   # 换根后旧根下的标记不再可见，留着只会让下一次批量操作作用在看不见的路径上。
-  ClearMarks()
+  s_marked = {}
   s_git_status = {}
   s_git_repo_root = ''
   s_git_repo_roots = []
@@ -5535,7 +5570,7 @@ export def OnCut()
     echo '[SimpleTree] nothing to cut'
     return
   endif
-  # 标记集合里根目录已经被 MarkPath() 挡住了，这里挡的是光标落在根节点上。
+  # 标记集合里根目录已经被 SetMark() 挡住了，这里挡的是光标落在根节点上。
   if targets->copy()->filter((_, p) => PathEq(p, s_root))->len() > 0
     echo '[SimpleTree] workspace root cannot be moved'
     return
@@ -6109,10 +6144,7 @@ export def OnDelete()
       if outcome.trashed
         trashed_count += 1
       endif
-      if has_key(s_marked, p)
-        remove(s_marked, p)
-        BumpRenderEpoch()
-      endif
+      SetMark(p, false)
       if outcome.parent !=# ''
         parents[outcome.parent] = true
       endif
@@ -6196,6 +6228,8 @@ def BuildHelpLines(): list<string>
     ']m / [m  跳转到下一个/上一个可见标记，可加次数',
     'm     切换书签；]b / [b 跳转到下一个/上一个可见书签',
     'gm    标记当前节点的全部可见同级节点',
+    'gA    标记当前树中全部可见的可读文件，跳过目录和符号链接',
+    'gI    反选上述文件，保留其他标记',
     'gM    清除全部标记',
     '?     显示/关闭本帮助面板',
   ]
@@ -7796,6 +7830,16 @@ def CopyText(text: string): bool
   return CopyToSystemClipboard(text)
 enddef
 
+# Resolve each parent chain once per batch. Exclude symlink leaves explicitly:
+# subsequent mark operations apply to the filesystem node itself.
+def ReadableTreeFile(path: string, parents: dict<bool>): bool
+  var parent = fnamemodify(path, ':h')
+  if !has_key(parents, parent)
+    parents[parent] = RevealPathIsContained(parent)
+  endif
+  return parents[parent] && getftype(path) ==# 'file' && filereadable(path)
+enddef
+
 # Import paths only. Never jump, load a buffer or change the workspace to
 # satisfy an entry. A file may have thousands of matching lines in the list.
 def ResultFiles(location: bool, limit: number = 0): dict<bool>
@@ -7813,13 +7857,7 @@ def ResultFiles(location: bool, limit: number = 0): dict<bool>
       continue
     endif
     path = NormPath(path)
-    # Resolve each parent chain once. Exclude symlink leaves explicitly:
-    # subsequent mark operations apply to the filesystem node itself.
-    var parent = fnamemodify(path, ':h')
-    if !has_key(parents, parent)
-      parents[parent] = RevealPathIsContained(parent)
-    endif
-    if parents[parent] && getftype(path) ==# 'file' && filereadable(path)
+    if ReadableTreeFile(path, parents)
       paths[path] = true
       if limit > 0 && len(paths) > limit
         break
@@ -7921,11 +7959,7 @@ def FinishGitFilter(request: dict<any>)
   var parents: dict<bool> = {}
   var paths: dict<bool> = {}
   for path in keys(request.files)
-    var parent = fnamemodify(path, ':h')
-    if !has_key(parents, parent)
-      parents[parent] = RevealPathIsContained(parent)
-    endif
-    if parents[parent] && getftype(path) ==# 'file' && filereadable(path)
+    if ReadableTreeFile(path, parents)
       paths[path] = true
     endif
   endfor
@@ -8015,12 +8049,11 @@ export def MarkQuickfix(location: bool = false)
   endif
   var added = 0
   for path in keys(ResultFiles(location))
-    if !IsMarked(path) && MarkPath(path)
+    if SetMark(path, true)
       added += 1
     endif
   endfor
   if added > 0
-    BumpRenderEpoch()
     Render()
   endif
   echo printf('[SimpleTree] %d new marks, %d total', added, len(s_marked))

@@ -349,6 +349,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeLog	simpletree.txt	/*:SimpleTreeLog*
 :SimpleTreeMarkClear	simpletree.txt	/*:SimpleTreeMarkClear*
 :SimpleTreeMarkQuickfix	simpletree.txt	/*:SimpleTreeMarkQuickfix*
+:SimpleTreeMarkVisible	simpletree.txt	/*:SimpleTreeMarkVisible*
 :SimpleTreeMarkedQuickfix	simpletree.txt	/*:SimpleTreeMarkedQuickfix*
 :SimpleTreePickBookmark	simpletree.txt	/*:SimpleTreePickBookmark*
 :SimpleTreeRefresh	simpletree.txt	/*:SimpleTreeRefresh*

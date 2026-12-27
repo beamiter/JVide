@@ -170,6 +170,20 @@ and rebuild all services together.
         symlinks and paths outside the root are skipped. Existing marks
         survive. Importing does not open files, move focus or edit the list.
 
+                                              *:SimpleTreeMarkVisible*
+:SimpleTreeMarkVisible[!]
+        Mark every readable regular file in the current tab's tree view,
+        including rows above and below the window. With !, invert marks
+        on those files. Both forms skip directories, symbolic links,
+        missing files and paths outside the workspace. They preserve all
+        other marks, including files hidden by a filter or a collapsed
+        directory. Neither form expands directories or moves the cursor.
+
+        For example, filter with F, then press gA to mark the matching
+        files and gF to return to the full tree. The command acts on
+        the rows already displayed. Wait for a pending search or scan
+        to finish if you want to include its remaining results.
+
                                              *:SimpleTreeFilterQuickfix*
 :SimpleTreeFilterQuickfix[!]
         With a tree open in this tab, show just the files from quickfix and
@@ -316,6 +330,8 @@ D       Delete, preferring the system trash when available.  With marks set,
         Collapsed and filtered-out marks stay in the batch but are skipped
         when jumping. No directories are opened or closed.
 gm      Mark every visible node sharing the cursor node's parent directory.
+gA      Mark all visible files. See |:SimpleTreeMarkVisible|.
+gI      Invert visible file marks. Same as :SimpleTreeMarkVisible!.
 gM      Clear all marks.  Also available as |:SimpleTreeMarkClear|.
 P       Preview while keeping tree focus. In JVide's ordinary terminal
         mode, see |g:simpletree_popup_preview|.
@@ -373,7 +389,7 @@ filter_quickfix, filter_git, filter_staged, clear_filter, find, find_next,
 find_prev, sort_cycle,
 sort_reverse, bookmark_toggle,
 bookmark_list, bookmark_next, bookmark_prev, mark_toggle, mark_next,
-mark_prev, mark_siblings, mark_clear.
+mark_prev, mark_siblings, mark_visible, invert_visible, mark_clear.
 
 The mark_toggle action installs a Visual-mode mapping on the same key as its
 Normal-mode one, so remapping it moves both.
@@ -1033,8 +1049,9 @@ Marks are a transient "the next operation applies to these" set, unlike
 bookmarks, which are a persistent "I care about this path" set.  <Space> marks
 the node under the cursor and moves down a line; in Visual mode the same key
 marks the whole selection (and unmarks it when it is already fully marked).
-gm marks every visible node sharing the cursor node's parent directory, and gM
-clears the set.  The count appears in the tree's statusline as marked:N and
+gm marks every visible node sharing the cursor node's parent directory. Use
+gA to add visible files or gI to invert their marks across directories.
+Use gM to clear the set. The count appears in the statusline as marked:N and
 each marked line ends with |g:simpletree_mark_symbol|.
 
 While anything is marked, c, x and D act on the whole marked set instead of the

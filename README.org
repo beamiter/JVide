@@ -489,6 +489,12 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 折叠或被过滤的标记仍保留在批量操作中。用 =m= 切换书签，按 =]b= 或 =[b= 跳转。
 这四个跳转键都接受次数，例如 =3]m= 前进三个标记。
 
+按 =gm= 标记当前节点的可见同级项，=gM= 清空所有标记。要把一组搜索结果变成
+文件清单，先按 =Space qv= 让树只显示 quickfix 中的路径，再到树里按 =gA= 标记
+所有展开的可读文件，或按 =gI= 反选。两键也处理滚动区域外的行，跳过目录、
+符号链接和工作区外的文件。折叠和被筛掉的标记保持原样。也可在动作面板中搜索
+「可见文件」，或执行 =:SimpleTreeMarkVisible= 和 =:SimpleTreeMarkVisible!=。
+
 想限定查找范围时，先在文件树中标记文件，再按 =Space sM= 输入 Vim 正则。
 用 =:SimpleTreeGrepMarked! a.b= 可以按原文搜索。结果写入 quickfix，超过搜索
 上限时保留原列表。需要在诊断中继续排查时，运行 =:SimpleCCPickDiagnostics=
@@ -3652,7 +3658,8 @@ VIMRC_SKIP_UPDATE_CHECK=1 vim -Nu .vimrc -n -i NONE -es \
 
 单独测量文件树和长行多选时，从已构建的仓库根目录运行以下命令。
 脚本在临时目录创建 8 个目录和 4,000 个文件，输出标记 12 次和跳书签 100 次的
-单次平均毫秒数，以及标记期间复用和重建的子树数。=selection_texts_ms= 是读取
+单次平均毫秒数，以及标记期间复用和重建的子树数。=mark_batch_ms= 是连续 6 轮
+用 =gm= 标记 500 个同级节点再用 =gM= 清空的单轮平均耗时。=selection_texts_ms= 是读取
 3 MB 中文前缀后 1,000 个选区原文的 11 次中位耗时，不含创建选区和绘制时间。
 
 #+begin_src sh

@@ -61,8 +61,21 @@ def MeasureTree(): dict<any>
   endfor
   var jump = reltimefloat(reltime(started)) * 1000.0 / 100
   assert_equal(leaves[0], simpletree#ExternalSelectedPath())
+  # Measure a complete gm / gM pair on a clean set of 500 siblings.
+  simpletree#OnMarkClear()
+  SimpleTreeStats!
+  started = reltime()
+  for i in range(6)
+    simpletree#OnMarkSiblings()
+    assert_equal(500, simpletree#MarkedCount())
+    simpletree#OnMarkClear()
+    assert_equal(0, simpletree#MarkedCount())
+  endfor
+  var batch = reltimefloat(reltime(started)) * 1000.0 / 6
+  var batch_stats = simpletree#TestGetState().render_stats
   SimpleTreeClose
-  return {mark_ms: mark, bookmark_ms: jump, reused: stats.cache_hits, rebuilt: stats.cache_misses}
+  return {mark_ms: mark, bookmark_ms: jump, reused: stats.cache_hits, rebuilt: stats.cache_misses,
+    mark_batch_ms: batch, batch_reused: batch_stats.cache_hits, batch_rebuilt: batch_stats.cache_misses}
 enddef
 
 def MeasureSelections(): float

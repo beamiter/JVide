@@ -209,6 +209,8 @@ export const ACTIONS = [
   {id: 'simple_tree_filter_quickfix', command: 'SimpleTreeFilterQuickfix', label: '文件树只看快速修复结果', title: 'Filter tree to quickfix files', scope: 'tree-quickfix'},
   {id: 'simple_tree_filter_locations', command: 'SimpleTreeFilterQuickfix', bang: '!', label: '文件树只看位置列表结果', title: 'Filter tree to location list files', scope: 'tree-locations'},
   {id: 'simple_tree_clear_filter', command: 'SimpleTreeClearFilter', label: '清除文件树筛选', title: 'Clear project tree filter', scope: 'tree-filtered'},
+  {id: 'simple_tree_mark_visible', command: 'SimpleTreeMarkVisible', label: '标记文件树中的可见文件', title: 'Mark visible files in tree', scope: 'tree'},
+  {id: 'simple_tree_invert_visible', command: 'SimpleTreeMarkVisible', bang: '!', label: '反选文件树中的可见文件', title: 'Invert visible file marks in tree', scope: 'tree'},
   {id: 'simple_multi_loclist', command: 'SimpleMultiLoclist', label: '将多选导出到位置列表', title: 'Send selections to location list', scope: 'selection-text'},
   {id: 'simple_multi_restore', command: 'SimpleMultiFromLoclist', label: '从位置列表恢复多选', title: 'Restore selections from location list', scope: 'selection-restore'},
   {id: 'simple_multi_upper', command: 'SimpleMultiTransform', label: '多选文本转大写', title: 'Uppercase selected text', scope: 'selection-edit-text', argument: 'upper'},
