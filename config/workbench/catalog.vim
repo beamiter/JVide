@@ -208,6 +208,8 @@ export const ACTIONS = [
   {id: 'simple_tree_mark_quickfix', command: 'SimpleTreeMarkQuickfix', label: '在文件树标记快速修复列表的文件', title: 'Mark quickfix files in tree', scope: 'tree-quickfix'},
   {id: 'simple_tree_filter_quickfix', command: 'SimpleTreeFilterQuickfix', label: '文件树只看快速修复结果', title: 'Filter tree to quickfix files', scope: 'tree-quickfix'},
   {id: 'simple_tree_filter_locations', command: 'SimpleTreeFilterQuickfix', bang: '!', label: '文件树只看位置列表结果', title: 'Filter tree to location list files', scope: 'tree-locations'},
+  {id: 'simple_tree_filter_marked', command: 'SimpleTreeFilterMarked', label: '文件树只看已标记项', title: 'Filter tree to marked paths', scope: 'tree-marks'},
+  {id: 'simple_tree_filter_bookmarks', command: 'SimpleTreeFilterBookmarks', label: '文件树只看项目书签', title: 'Filter tree to project bookmarks', scope: 'tree'},
   {id: 'simple_tree_clear_filter', command: 'SimpleTreeClearFilter', label: '清除文件树筛选', title: 'Clear project tree filter', scope: 'tree-filtered'},
   {id: 'simple_tree_mark_visible', command: 'SimpleTreeMarkVisible', label: '标记文件树中的可见文件', title: 'Mark visible files in tree', scope: 'tree'},
   {id: 'simple_tree_invert_visible', command: 'SimpleTreeMarkVisible', bang: '!', label: '反选文件树中的可见文件', title: 'Invert visible file marks in tree', scope: 'tree'},

@@ -227,7 +227,7 @@ var s_git_last_ok: number = 0
 # 按名称或结果列表过滤树，目录展开状态单独维护。
 var s_filter_query: string = ''
 var s_filter_memo: dict<bool> = {}       # dir -> 已加载后代中是否有匹配（'loaded' 模式）
-var s_filter_source = ''                # loaded / daemon / quickfix / location / git / staged
+var s_filter_source = ''                # loaded / daemon / quickfix / location / git / staged / marked / bookmarks
 var s_git_filter: dict<any> = {}
 var s_filter_hits: dict<bool> = {}       # 匹配到的路径
 var s_filter_ancestors: dict<bool> = {}  # 匹配路径到根之间的每一级目录
@@ -2969,7 +2969,7 @@ export def MarkVisible(invert: bool = false)
       continue
     endif
     var marked = IsMarked(node.path)
-    if (invert || !marked) && ReadableTreeFile(node.path, parents)
+    if (invert || !marked) && EligibleTreePath(node.path, parents)
         && SetMark(node.path, !marked)
       changed += 1
     endif
@@ -3070,7 +3070,7 @@ def FilterAllowsEntry(e: dict<any>): bool
     return true
   endif
   if s_filter_source !=# 'loaded'
-    # Daemon searches, result lists and Git snapshots provide explicit paths.
+    # Daemon searches and snapshots provide explicit paths.
     return has_key(s_filter_hits, e.path)
       || (e.is_dir && has_key(s_filter_ancestors, e.path))
   endif
@@ -3853,6 +3853,8 @@ const KEY_ACTIONS: dict<string> = {
   system_open: 'OnSystemOpen',
   filter: 'OnFilter',
   filter_quickfix: 'FilterQuickfix',
+  filter_marked: 'FilterMarked',
+  filter_bookmarks: 'FilterBookmarks',
   filter_git: 'FilterGit',
   filter_staged: 'FilterStaged',
   clear_filter: 'ClearFilter',
@@ -3924,6 +3926,8 @@ const DEFAULT_KEYS: dict<string> = {
   'gx': 'system_open',
   'F': 'filter',
   'gQ': 'filter_quickfix',
+  'gV': 'filter_marked',
+  'gB': 'filter_bookmarks',
   'gG': 'filter_git',
   'gS': 'filter_staged',
   'gF': 'clear_filter',
@@ -6220,6 +6224,8 @@ def BuildHelpLines(): list<string>
     ca_key .. '     一键折叠根下所有目录',
     'F     按名称过滤文件树（空串清除）',
     'gQ    仅显示 quickfix 文件及上级目录',
+    'gV    仅显示已标记的项目及上级目录，再按更新',
+    'gB    仅显示本项目书签及上级目录，再按更新',
     'gG    仅显示 Git 改动和未跟踪文件',
     'gS    仅显示已暂存的文件',
     'gF    清除过滤',
@@ -6501,6 +6507,13 @@ def RevealPath(path: string, restoring: bool = false)
     Log('RevealPath: target outside root; skipped: ' .. ap, 'WarningMsg')
     return
   endif
+  # Following the editor while reviewing a snapshot must not persist the
+  # temporary expansion or unhide other paths behind the filter.
+  var reviewing = s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks'
+  if reviewing && !has_key(s_filter_hits, ap) && !FilterForcesExpand(ap)
+    UpdateActiveHighlight()
+    return
+  endif
   s_reveal_generation += 1
   var reveal_generation = s_reveal_generation
   s_reveal_target = ap
@@ -6546,13 +6559,13 @@ def RevealPath(path: string, restoring: bool = false)
   # Restoring a selection on refresh must not persist expansion that came
   # solely from a temporary filter.
   for d in chain
-    if !restoring || !FilterForcesExpand(d)
+    if !reviewing && (!restoring || !FilterForcesExpand(d))
       var d_state = GetNodeState(d)
       d_state.expanded = true
     endif
     AttachRevealScan(d, reveal_generation)
   endfor
-  if !restoring || !FilterForcesExpand(r)
+  if !reviewing && (!restoring || !FilterForcesExpand(r))
     var r_state = GetNodeState(r)
     r_state.expanded = true
   endif
@@ -7832,12 +7845,16 @@ enddef
 
 # Resolve each parent chain once per batch. Exclude symlink leaves explicitly:
 # subsequent mark operations apply to the filesystem node itself.
-def ReadableTreeFile(path: string, parents: dict<bool>): bool
+def EligibleTreePath(path: string, parents: dict<bool>, include_dirs: bool = false): bool
   var parent = fnamemodify(path, ':h')
   if !has_key(parents, parent)
     parents[parent] = RevealPathIsContained(parent)
   endif
-  return parents[parent] && getftype(path) ==# 'file' && filereadable(path)
+  if !parents[parent]
+    return false
+  endif
+  var kind = getftype(path)
+  return kind ==# 'file' ? filereadable(path) : include_dirs && kind ==# 'dir'
 enddef
 
 # Import paths only. Never jump, load a buffer or change the workspace to
@@ -7857,7 +7874,7 @@ def ResultFiles(location: bool, limit: number = 0): dict<bool>
       continue
     endif
     path = NormPath(path)
-    if ReadableTreeFile(path, parents)
+    if EligibleTreePath(path, parents)
       paths[path] = true
       if limit > 0 && len(paths) > limit
         break
@@ -7959,7 +7976,7 @@ def FinishGitFilter(request: dict<any>)
   var parents: dict<bool> = {}
   var paths: dict<bool> = {}
   for path in keys(request.files)
-    if ReadableTreeFile(path, parents)
+    if EligibleTreePath(path, parents)
       paths[path] = true
     endif
   endfor
@@ -8022,6 +8039,78 @@ enddef
 
 export def FilterStaged()
   FilterGit(true)
+enddef
+
+# Bookmarks span projects, and both sets may include rows hidden by an
+# earlier filter. Validate their paths independently of the visible index.
+def FilterSavedPaths(bookmarks: bool)
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return
+  endif
+  if bookmarks
+    LoadBookmarks()
+  endif
+  var source = bookmarks ? 'bookmarks' : 'marked'
+  var label = bookmarks ? 'bookmarked' : 'marked'
+  var limit = FilterMaxResults()
+  var parents: dict<bool> = {}
+  var paths: dict<bool> = {}
+  var prefix = WINDOWS_PATHS ? substitute(s_root, '\\', '/', 'g') : s_root
+  if prefix[-1 :] !=# '/'
+    prefix ..= '/'
+  endif
+  for path in keys(bookmarks ? s_bookmarks : s_marked)
+    # Reject unrelated bookmarks before any filesystem lookup. Only canonical
+    # descendants can correspond to a row returned by the scanner.
+    var key = WINDOWS_PATHS ? substitute(path, '\\', '/', 'g') : path
+    if stridx(key, prefix) != 0
+      continue
+    endif
+    var relative = strpart(key, strlen(prefix))
+    if relative ==# '' || relative =~# '^/\|//\|/$\|\%(^\|/\)\.\.\=\%(/\|$\)'
+        || (s_hide_dotfiles && relative =~# '\%(^\|/\)\.')
+        || !EligibleTreePath(path, parents, true)
+      continue
+    endif
+    paths[path] = true
+    if len(paths) > limit
+      echo printf('[SimpleTree] more than %d %s paths in this tree', limit, label)
+      return
+    endif
+  endfor
+  if empty(paths)
+    echo printf('[SimpleTree] no eligible %s paths in this tree', label)
+    return
+  endif
+  if s_filter_source ==# source && s_filter_hits ==# paths
+    # A Git job can be pending while the previous snapshot is still visible.
+    CancelGitFilter()
+    return
+  endif
+  ApplyFilter('', source, paths)
+  # A file imported from quickfix can be newer than the cached directory
+  # listing. Refresh only cached parents missing a row, never every branch.
+  # A FilterChanged listener may already have replaced this snapshot.
+  if s_filter_hits isnot paths || s_render_deferred
+    return
+  endif
+  for path in keys(s_filter_ancestors) + keys(paths)
+    if path !=# s_root && PathLine(path) == 0
+      var parent = fnamemodify(path, ':h')
+      if has_key(s_cache, parent) && !has_key(s_loading, parent)
+        ScanDirAsync(parent, true)
+      endif
+    endif
+  endfor
+enddef
+
+export def FilterMarked()
+  FilterSavedPaths(false)
+enddef
+
+export def FilterBookmarks()
+  FilterSavedPaths(true)
 enddef
 
 export def FilterQuickfix(location: bool = false)

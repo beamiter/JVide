@@ -336,6 +336,8 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return get(getloclist(0, {size: 0}), 'size', 0) > 0
   elseif scope ==# 'tree'
     return TreeVisible()
+  elseif scope ==# 'tree-marks'
+    return TreeVisible() && Count(Cached('simpletree#MarkedCount')) > 0
   elseif scope ==# 'tree-quickfix' || scope ==# 'tree-locations'
     return get(scope ==# 'tree-quickfix' ? getqflist({size: 0}) : getloclist(0, {size: 0}), 'size', 0) > 0 && TreeVisible()
   elseif scope ==# 'tree-git'

@@ -128,7 +128,7 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   '  g:slice = [query, invert]',
   '  return true', 'enddef'], TMP .. '/autoload/simplemulti.vim')
 writefile(['vim9script', 'export def MarkedCount(): number',
-  '  return 1', 'enddef', 'export def FilterSource(): string',
+  "  return get(g:, 'tree_marks', 1)", 'enddef', 'export def FilterSource(): string',
   "  return get(g:, 'filter_source', '')", 'enddef'], TMP .. '/autoload/simpletree.vim')
 for provider in ['simplecc', 'simplemulti', 'simpletree']
   execute 'source ' .. fnameescape(TMP .. '/autoload/' .. provider .. '.vim')
@@ -258,6 +258,10 @@ command! -bang SimpleTreeFilterQuickfix g:filter_source = <bang>0 ? 'location' :
 command! SimpleTreeClearFilter g:filter_source = ''
 command! -bang SimpleTreeFilterGit g:filter_source = <bang>0 ? 'staged' : 'git'
 command! -bang SimpleTreeMarkVisible g:mark_action = <bang>0 ? 'invert' : 'mark'
+command! SimpleTreeFilterMarked g:filter_source = 'marked'
+command! SimpleTreeFilterBookmarks g:filter_source = 'bookmarks'
+assert_false(Has('tree_filter_marked'))
+assert_false(Has('tree_filter_bookmarks'))
 assert_false(Has('tree_mark_visible'))
 assert_false(Has('tree_invert_visible'))
 assert_false(Has('tree_filter_quickfix'))
@@ -266,6 +270,11 @@ var edit_window = win_getid()
 new
 setlocal buftype=nofile filetype=simpletree
 var tree_window = win_getid()
+g:tree_marks = 0
+assert_false(Has('tree_filter_marked'))
+VimrcAction simple_tree_filter_bookmarks
+assert_equal('bookmarks', g:filter_source)
+unlet g:tree_marks
 VimrcAction simple_tree_mark_visible
 assert_equal('mark', g:mark_action)
 # Both a local source and the tree itself can request a Git filter.
@@ -273,6 +282,9 @@ assert_true(Has('tree_filter_git'))
 VimrcAction simple_tree_filter_git
 assert_equal('git', g:filter_source)
 win_gotoid(edit_window)
+VimrcAction simple_tree_filter_marked
+assert_equal('marked', g:filter_source)
+assert_true(Has('tree_clear_filter'))
 VimrcAction simple_tree_invert_visible
 assert_equal('invert', g:mark_action)
 VimrcAction simple_tree_filter_staged
@@ -306,6 +318,8 @@ assert_equal('location', get(g:, 'filter_source', ''))
 VimrcAction simple_tree_clear_filter
 assert_equal('', g:filter_source)
 win_execute(tree_window, 'close')
+assert_false(Has('tree_filter_marked'))
+assert_false(Has('tree_filter_bookmarks'))
 assert_false(Has('tree_filter_locations'))
 assert_false(Has('tree_filter_quickfix'))
 assert_false(Has('tree_filter_staged'))

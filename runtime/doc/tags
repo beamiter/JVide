@@ -343,7 +343,9 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeClose	simpletree.txt	/*:SimpleTreeClose*
 :SimpleTreeColumns	simpletree.txt	/*:SimpleTreeColumns*
 :SimpleTreeDebug	simpletree.txt	/*:SimpleTreeDebug*
+:SimpleTreeFilterBookmarks	simpletree.txt	/*:SimpleTreeFilterBookmarks*
 :SimpleTreeFilterGit	simpletree.txt	/*:SimpleTreeFilterGit*
+:SimpleTreeFilterMarked	simpletree.txt	/*:SimpleTreeFilterMarked*
 :SimpleTreeFilterQuickfix	simpletree.txt	/*:SimpleTreeFilterQuickfix*
 :SimpleTreeGrepMarked	simpletree.txt	/*:SimpleTreeGrepMarked*
 :SimpleTreeHealth	simpletree.txt	/*:SimpleTreeHealth*

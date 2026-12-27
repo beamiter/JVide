@@ -430,6 +430,8 @@ command! SimpleTreeMarkedQuickfix call simpletree#MarkedQuickfix()
 command! -bang SimpleTreeMarkQuickfix call simpletree#MarkQuickfix(<bang>0)
 command! -bang SimpleTreeMarkVisible call simpletree#MarkVisible(<bang>0)
 command! -bang SimpleTreeFilterQuickfix call simpletree#FilterQuickfix(<bang>0)
+command! SimpleTreeFilterMarked call simpletree#FilterMarked()
+command! SimpleTreeFilterBookmarks call simpletree#FilterBookmarks()
 command! -bang SimpleTreeFilterGit call simpletree#FilterGit(<bang>0)
 command! SimpleTreeClearFilter call simpletree#ClearFilter()
 nnoremap <silent> <Plug>(simpletree-mark-quickfix) <Cmd>SimpleTreeMarkQuickfix<CR>
