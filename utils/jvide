@@ -11,6 +11,7 @@
     jvide --tabs --files-from locations.txt
     git diff --name-only --diff-filter=ACMR -z | jvide -0 --files-from -
     rg --json 'TODO|FIXME' src | jvide --rg-json -
+    jvide --rg-json matches.jsonl --path src --exclude-path src/generated
     jvide --git-changes
     jvide --git-changes --include-untracked --path src
     jvide --git-changes --unstaged --path src --exclude-path src/generated
@@ -34,9 +35,11 @@ Empty records are skipped. Spaces and duplicate paths are preserved.
 Use :JVideArgs to filter the list and CTRL-L to preview a location.
 Even with --null each path must fit on one line.
 Ripgrep JSON opens one argument per match, including repeats on a line.
-Paths are literal and must exist. Keep the search and Vim in the same
-directory. Use UTF-8 text, with line numbers enabled.
-Limit JSON to 1 MiB per event, 64 MiB total and 5000 locations.
+Run in the search directory. Use UTF-8 text, with line numbers enabled.
+Filter names with --path and --exclude-path. Relative and absolute paths
+are compared after normalizing . and .., without resolving symlinks.
+Only selected files must exist. All match ranges are still checked.
+Limit JSON to 1 MiB per event, 64 MiB total and 5000 selected locations.
 Git changes use worktree line numbers across the whole repository,
 including staged edits. Deletions point to a surviving adjacent line.
 The default base is HEAD, or the empty tree before the first commit.
@@ -47,18 +50,18 @@ conflicts. Omit --base and --merge-base in this mode.
 Add --include-untracked to any comparison to append non-ignored new
 UTF-8 text files as whole-file hunks. Empty files and symlinks are
 skipped. The untracked scan has a separate 64 MiB read limit.
-Repeat --path to include literal files or directories and --exclude-path
-to omit them. Exclusions win, even when the same path is included.
-Paths are relative to the current directory or absolute inside the
-worktree. Use --path=-name or --exclude-path=-name for a leading dash.
-Both options match the new names after rename detection.
+For both Git and ripgrep, repeat --path to include literal files or
+directories and --exclude-path to omit them. Exclusions win. Use
+--path=-name or --exclude-path=-name for a leading dash. Git requires
+paths inside the worktree and matches new names after rename detection.
 Limit Git diffs to 64 MiB and 20 seconds, with 5000 selected locations.
 In terminal Vim, ]a and [a revisit imported positions. Use ]A and [A
 to move between groups of consecutive arguments for the same file.
 In supported local previews, use H to select a Git hunk or the lines
 of a ripgrep match, V to select lines and M to copy Markdown. CTRL-L
-returns the range to :JVideArgs. There, CTRL-S selects filtered hunks
-or matches and CTRL-O includes three lines of context on either side.
+returns the range to :JVideArgs. There, CTRL-J searches code within the
+filtered results, CTRL-S selects hunks or matches and CTRL-O includes
+three lines of context on either side.
 CTRL-Y copies marked excerpts in argument order, combining overlapping
 batch selections.
 """
@@ -205,9 +208,18 @@ def rg_positions(data):
         previous, previous_end = start, end
 
 
-def read_rg(stream):
+def rg_path_key(path):
+    # Match path components (src/ never covers src2/). Keep aliases distinct
+    # and avoid consulting the filesystem even when a parent has disappeared.
+    return os.path.join(os.path.abspath(path), "")
+
+
+def read_rg(stream, paths, exclude_paths):
+    included = tuple(rg_path_key(location(value, literal=True)[0]) for value in paths)
+    excluded = tuple(rg_path_key(location(value, literal=True)[0]) for value in exclude_paths)
     # Bound verbose context separately from the arguments retained for Vim.
     files, ranges = [], []
+    previous = path = None
     remaining = 64 * 1024 * 1024
     record_limit = 1024 * 1024
     for number, record in enumerate(iter(lambda: stream.readline(record_limit + 1), b""), 1):
@@ -223,12 +235,24 @@ def read_rg(stream):
                 raise ValueError("Expected an rg --json event")
             if kind != "match":
                 continue
-            path, _ = location(os.fsdecode(rg_bytes(data["path"])), literal=True)
-            if not path.is_file():
-                raise ValueError("Match requires an existing file relative to the working directory")
+            # Ripgrep groups hits by file. Cache just the last lexical decision,
+            # including rejected paths, without retaining all the skipped names.
+            name = rg_bytes(data["path"])
+            if name != previous:
+                previous = name
+                path, _ = location(os.fsdecode(name), literal=True)
+                if included or excluded:
+                    key = rg_path_key(path)
+                    if key.startswith(excluded) or (included and not key.startswith(included)):
+                        path = None
+                if path is not None and not path.is_file():
+                    raise ValueError("Match requires an existing file relative to the working directory")
+            # Filtering should not hide malformed events elsewhere in a saved search.
             for point, token in rg_positions(data):
+                if path is None:
+                    continue
                 if len(files) >= 5000:
-                    raise ValueError("More than 5000 locations, narrow the search")
+                    raise ValueError("More than 5000 locations, narrow the search or use --path")
                 files.append((path, point))
                 ranges.append(token)
         except (KeyError, TypeError, RecursionError) as error:
@@ -662,10 +686,10 @@ def main():
                         help="compare --git-changes against one commit, branch or tag")
     parser.add_argument("--merge-base", action="store_true",
                         help="compare --git-changes against the common ancestor of HEAD and --base REV")
-    parser.add_argument("--path", dest="git_paths", action="append", default=[], metavar="PATH",
-                        help="limit --git-changes to a literal file or directory (repeatable)")
+    parser.add_argument("--path", dest="include_path", action="append", default=[], metavar="PATH",
+                        help="limit --git-changes or --rg-json to a literal file or directory (repeatable)")
     parser.add_argument("--exclude-path", action="append", default=[], metavar="PATH",
-                        help="omit a literal file or directory from --git-changes (repeatable, overrides --path)")
+                        help="omit a file or directory from --git-changes or --rg-json (repeatable, overrides --path)")
     parser.add_argument("-0", "--null", action="store_true",
                         help="separate --files-from entries with NUL instead of newlines")
     utilities = parser.add_mutually_exclusive_group()
@@ -673,10 +697,10 @@ def main():
     utilities.add_argument("--setup-debug", action="store_true", help="install debugpy in JVide's target directory")
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
-    if (args.unstaged or args.include_untracked or args.base or args.merge_base
-            or args.git_paths or args.exclude_path) and not args.git_changes:
-        parser.error("--unstaged, --include-untracked, --base, --merge-base, --path and --exclude-path "
-                     "require --git-changes")
+    if (args.unstaged or args.include_untracked or args.base or args.merge_base) and not args.git_changes:
+        parser.error("--unstaged, --include-untracked, --base and --merge-base require --git-changes")
+    if (args.include_path or args.exclude_path) and not args.git_changes and args.rg_json is None:
+        parser.error("--path and --exclude-path require --git-changes or --rg-json")
     if args.unstaged and (args.base or args.merge_base):
         parser.error("--unstaged cannot be combined with --base or --merge-base")
     if args.merge_base and not args.base:
@@ -701,12 +725,12 @@ def main():
         try:
             if args.git_changes:
                 files, counts, env["JVIDE_HUNK_DIGESTS"] = git_changes(
-                    revision, args.merge_base, args.git_paths, args.exclude_path, args.unstaged, args.include_untracked)
+                    revision, args.merge_base, args.include_path, args.exclude_path, args.unstaged, args.include_untracked)
             else:
                 with nullcontext(sys.stdin.buffer) if input_source == "-" else open(input_source, "rb") as stream:
                     if args.rg_json is not None:
                         # Keep structured positions separate from colon-suffixed path arguments.
-                        files, env["JVIDE_MATCH_RANGES"] = read_rg(stream)
+                        files, env["JVIDE_MATCH_RANGES"] = read_rg(stream, args.include_path, args.exclude_path)
                     else:
                         args.paths = read_paths(stream, args.null)
         except (OSError, ValueError) as error:

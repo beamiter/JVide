@@ -314,6 +314,73 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(len(argv[6:]), 5000)
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record(line) * 5000)
 
+    def test_rg_json_filters_literal_names_and_aliases_from_the_search_directory(self):
+        paths = self.home / "matches.jsonl"
+        src = self.cwd / "src"
+        literal = src / "新 [1]*:3"
+        generated = src / "generated/file"
+        sibling = self.cwd / "src2/other"
+        outside = self.home / "external"
+        alias = self.cwd / "-alias"
+        for file in (literal, generated, sibling, outside):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("one\n")
+        alias.symlink_to(literal)
+        names = [str(sibling), "./src/" + literal.name, "src/generated/file",
+                 alias.name, str(literal), str(outside)]
+        with paths.open("w") as stream:
+            for name in names:
+                data = {"path": {"bytes": base64.b64encode(os.fsencode(name)).decode()},
+                        "line_number": 1, "lines": {"text": "one\n"}, "submatches": []}
+                print(json.dumps({"type": "match", "data": data}), file=stream)
+        flags = ("--rg-json", paths)
+        argv, cwd, env = self.invoke(*flags, "--path", "../home", "--path", "src", "--path", literal,
+                                     "--path", generated, "--exclude-path", src / "generated",
+                                     "--exclude-path", "absent", "--tabs")
+        self.assertEqual(cwd, str(self.cwd))
+        self.assertEqual(argv[4:], ["-p", "+call JVideOpenMatches([[1,1],[1,1],[1,1]], 1)",
+                                    "--", str(literal), str(literal), str(outside)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("one") * 3)
+        self.assertEqual(self.invoke(*flags, "--path", ".", "--exclude-path", "src")[0][6:],
+                         [str(sibling), str(alias)])
+        self.assertEqual(self.invoke(*flags, "--path=-alias", "--exclude-path", literal)[0][6:], [str(alias)])
+        self.assertEqual(self.invoke(*flags, "--path", "src/generated/../" + literal.name)[0][6:],
+                         [str(literal), str(literal)])
+        for name in ("src/*", "missing", "src/新 1*:3"):
+            self.assertIn("no matches", self.invoke(*flags, "--path", name, ok=False))
+
+    def test_rg_json_filters_before_stat_and_location_limit_but_validates_the_input(self):
+        paths = self.home / "matches.jsonl"
+        flags = ("--rg-json", paths)
+        span = {"start": 0, "end": 3, "match": {"text": "one"}}
+        data = {"path": {"text": self.source.name}, "line_number": 1, "lines": {"text": "one\n"},
+                "submatches": [span]}
+        good = json.dumps({"type": "match", "data": data}) + "\n"
+        gone = dict(data, path={"text": "generated/missing"})
+        dropped = json.dumps({"type": "match", "data": gone}) + "\n"
+        paths.write_text(dropped * 5001 + good)
+        self.assertIn("existing file", self.invoke(*flags, ok=False))
+        argv, _, env = self.invoke(*flags, "--exclude-path", "generated")
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0)", "--", str(self.source)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("one"))
+        self.assertEqual(self.invoke(*flags, "--path", self.source)[0], argv)
+        # Excluded matches still consume the original input budget.
+        event = dropped.encode().rjust(1024 * 1024)
+        with paths.open("wb") as output:
+            for _ in range(64):
+                output.write(event)
+            output.write(good.encode())
+        self.assertIn("64 MiB", self.invoke(*flags, "--path", self.source, ok=False))
+        for invalid in ("{", json.dumps({"type": "match", "data": dict(gone, line_number=0)}),
+                        json.dumps({"type": "match", "data": dict(gone, submatches=[dict(span, end=8)])})):
+            paths.write_text(good + invalid)
+            self.assertIn("line 2", self.invoke(*flags, "--exclude-path", "generated", ok=False))
+        for option in ("--path", "--exclude-path"):
+            for value in ("", "bad\nname"):
+                self.assertIn("path", self.invoke(*flags, option, value, ok=False))
+        for extra in (("--unstaged",), ("--include-untracked",), ("--base", "HEAD"), ("--merge-base",)):
+            self.assertIn("require --git-changes", self.invoke(*flags, "--path", ".", *extra, ok=False))
+
     def test_rg_json_checks_every_event_before_launching(self):
         paths = self.cwd / "matches.jsonl"
         paths.write_text('{"type":"summary","data":{}}\n')
@@ -830,8 +897,11 @@ autocmd VimEnter * ++nested call Record()
     def test_rg_json_pipe_restores_keyboard_and_opens_each_multiline_hit_in_real_vim(self):
         result, other = self.real_vim()
         other.write_text("context\r\n编 A汉\r\n文 x汉 x汉\r\nlast\r\nend\r\n")
+        self.source.write_text("end\n")
         payload = subprocess.check_output(["rg", "--no-config", "--json", "-U", "-C1",
-                                           r"A汉\r\n文|x汉(?:\r\nlast\r\n)?|end", other.name], cwd=self.cwd, timeout=10)
+                                           r"A汉\r\n文|x汉(?:\r\nlast\r\n)?|end", self.source.name, other.name],
+                                          cwd=self.cwd, timeout=10)
+        self.source.unlink()
         (self.home / ".vimrc.local").write_text(r"""
 set noswapfile viminfo=
 function! Record() abort
@@ -846,7 +916,7 @@ function! Record() abort
 endfunction
 autocmd VimEnter * ++nested call Record()
 """)
-        self.tty("--rg-json", "-", payload=payload)
+        self.tty("--rg-json", "-", "--path", ".", "--exclude-path", self.source, payload=payload)
         # The third match ends at CRLF. The following line belongs only to the fourth.
         ranges = (match_record("编 A汉", "文 x汉 x汉") + match_record("文 x汉 x汉")
                   + match_record("文 x汉 x汉", "last") + match_record("end"))
