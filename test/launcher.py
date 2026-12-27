@@ -1027,6 +1027,19 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(self.git("show", ":" + self.source.name), staged.strip().encode())
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_change_context_zero_preserves_separate_runs_after_an_unstaged_deletion(self):
+        self.init_changed_search("first\ngap\nlast\n")
+        self.source.write_text("start\ngap\nfinish\n")
+        self.git("add", "--", self.source.name)
+        self.source.write_text("start\nfinish\n")
+        flags = ("--grep", r"start\nfinish", "--multiline", "--changed-lines", "--staged")
+        for context in ((), ("--change-context", "0")):
+            self.assertIn("no matches", self.invoke(*flags, *context, ok=False))
+        argv, _, env = self.invoke(*flags, "--change-context", "1")
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[1,1]], 0)")
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("start", "finish"))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_change_context_rechecks_each_contributing_run_after_search(self):
         self.init_changed_search("old\nhit\nold2\n")
         self.source.write_text("new\nhit\nnew2\n")

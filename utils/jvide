@@ -80,8 +80,8 @@ file names from the index, but the text always comes from the worktree.
 Up to 50000 changed paths. Selected hits are verified on disk (64 MiB).
 Add --changed-lines to --grep or --rg-json to keep matches entirely
 inside added or edited Git lines. Use --change-context N to also search
-N worktree lines on either side of each such run. Touching windows
-merge. A pure deletion does not start a window. With --staged, context
+N worktree lines on either side of each such run. For N > 0, touching
+windows merge. Pure deletions start no window. With --staged, context
 can include unstaged text beside the mapped lines. The options below also
 apply here. Direct search reads only changed files eligible for rg.
 Limit Git input to 50000 added runs. Direct search also limits

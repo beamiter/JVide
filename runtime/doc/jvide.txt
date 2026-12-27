@@ -261,10 +261,11 @@ See |jvide-git-changes| for --base, --merge-base and index options.
 
 With --changed-lines, add --change-context N to include N worktree
 lines before and after each added or edited run. The default is 0.
-Overlapping or adjacent windows merge. The entire match must fit
-inside one window. Pure deletions do not start windows. With --staged,
-the launcher maps the runs to the worktree before extending them,
-so nearby unstaged text can match. This also works with --rg-json.
+When N is positive, overlapping or adjacent windows merge. The entire
+match must fit inside one window. Pure deletions do not start windows.
+With --staged, the launcher maps the runs to the worktree before
+extending them, so nearby unstaged text can match. This also works
+with --rg-json.
 
 Both modes check the selected lines on disk before opening Vim, with a
 64 MiB verification limit. Add --include-untracked to search new files
