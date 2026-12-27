@@ -255,7 +255,7 @@ var s_modified_paths: dict<bool> = {}
 # ─────────────────── 书签 ───────────────────
 #
 # path -> true。持久化到 g:simpletree_bookmarks_file,重启后仍在。
-# 书签会改变行内容(行尾多一个标记),所以每次增删都必须 BumpRenderEpoch()。
+# 单个书签变更只影响该行及包含它的祖先切片。
 var s_bookmarks: dict<bool> = {}
 var s_bookmarks_loaded: bool = false
 
@@ -2602,8 +2602,7 @@ export def OnBookmarkToggle()
     added = true
   endif
   SaveBookmarks()
-  # 行尾的书签标记属于行内容,缓存必须整体失效。
-  BumpRenderEpoch()
+  InvalidateDecoration(path)
   Render()
   Emit('BookmarkChanged', {path: path, bookmarked: added})
   echo printf('[SimpleTree] %s bookmark: %s',
@@ -2705,52 +2704,66 @@ export def PickBookmark(query: string = '')
   simplefinder#Pick({title: 'Bookmarks', query: query, items: rows, Accept: AcceptBookmark})
 enddef
 
-# 在当前树里循环跳到下一个/上一个书签。
-def BookmarkStep(forward: bool)
-  LoadBookmarks()
-  if empty(s_bookmarks)
-    echo '[SimpleTree] no bookmarks'
-    return
-  endif
-  var lines: list<number> = []
-  for i in range(len(s_line_index))
-    if IsBookmarked(get(s_line_index[i], 'path', ''))
-      add(lines, i + 1)
-    endif
-  endfor
-  if empty(lines)
-    echo '[SimpleTree] no bookmarks in the visible tree'
+# Mark sets can include collapsed, filtered or out-of-root paths. Look those
+# up directly in the displayed index, without normalizing them on disk or
+# expanding a directory. For dense sets the rows are already in tree order.
+def StepPaths(paths: dict<bool>, label: string, forward: bool)
+  if empty(paths)
+    echo '[SimpleTree] no ' .. label
     return
   endif
   var cur = CursorLine()
-  var target = forward ? lines[0] : lines[-1]
-  if forward
-    for l in lines
-      if l > cur
-        target = l
-        break
+  if cur <= 0
+    return
+  endif
+  var lines: list<number> = []
+  if WINDOWS_PATHS || len(paths) * 4 < len(s_line_index)
+    for path in keys(paths)
+      var key = WINDOWS_PATHS ? substitute(path, '\\', '/', 'g') : path
+      var row = IndexedPathLine(key)
+      if row > 0
+        add(lines, row)
       endif
     endfor
+    sort(lines, 'n')
+    if WINDOWS_PATHS
+      # A mark imported from a list can use different separators.
+      uniq(lines)
+    endif
   else
-    for l in reverse(copy(lines))
-      if l < cur
-        target = l
-        break
+    for i in range(len(s_line_index))
+      if has_key(paths, get(s_line_index[i], 'path', ''))
+        add(lines, i + 1)
       endif
     endfor
   endif
-  if WinValid()
-    win_execute(s_winid, 'call cursor(' .. target .. ', 1)')
-    UpdateActiveHighlight()
+  var n = len(lines)
+  if n == 0
+    echo '[SimpleTree] no ' .. label .. ' in the visible tree'
+    return
   endif
+  # Forward starts strictly after the cursor, backward strictly before it.
+  var at = 0
+  for row in lines
+    if row > cur || (!forward && row == cur)
+      break
+    endif
+    at += 1
+  endfor
+  var delta = forward ? v:count1 - 1 : -v:count1
+  var target = lines[(at + n + delta % n) % n]
+  win_execute(s_winid, 'call cursor(' .. target .. ', 1)')
+  UpdateActiveHighlight()
 enddef
 
 export def OnBookmarkNext()
-  BookmarkStep(true)
+  LoadBookmarks()
+  StepPaths(s_bookmarks, 'bookmarks', true)
 enddef
 
 export def OnBookmarkPrev()
-  BookmarkStep(false)
+  LoadBookmarks()
+  StepPaths(s_bookmarks, 'bookmarks', false)
 enddef
 
 export def BookmarkClear()
@@ -2769,9 +2782,16 @@ enddef
 # 剪贴板本来就是 {mode, items: [...]}，OnPaste() 也早就在 items 上循环，只是
 # 一直只放一个元素——标记只是把那条已有的路径喂满。
 #
-# 标记会改变行内容（行尾多一个符号），所以每次增删都必须 BumpRenderEpoch()，
-# 规则与书签相同；tests/vim_render_cache.vim 会在忘记时失败。
+# 单个标记的渲染缓存失效规则与书签相同。
 var s_marked: dict<bool> = {}
+
+export def OnMarkNext()
+  StepPaths(s_marked, 'marks', true)
+enddef
+
+export def OnMarkPrev()
+  StepPaths(s_marked, 'marks', false)
+enddef
 
 def MarkSymbol(): string
   var sym = get(g:, 'simpletree_mark_symbol', '✓')
@@ -2858,7 +2878,7 @@ export def OnMarkToggle()
   else
     s_marked[node.path] = true
   endif
-  BumpRenderEpoch()
+  InvalidateDecoration(node.path)
   Render()
   # 与书签一致：标记后往下走一行，连续标记不用手动移动光标。
   var lnum = CursorLine()
@@ -3821,6 +3841,8 @@ const KEY_ACTIONS: dict<string> = {
   sort_cycle: 'OnSortCycle',
   sort_reverse: 'ToggleSortReverse',
   mark_toggle: 'OnMarkToggle',
+  mark_next: 'OnMarkNext',
+  mark_prev: 'OnMarkPrev',
   mark_siblings: 'OnMarkSiblings',
   mark_clear: 'OnMarkClear',
 }
@@ -3888,6 +3910,8 @@ const DEFAULT_KEYS: dict<string> = {
   's': 'sort_cycle',
   'gs': 'sort_reverse',
   '<Space>': 'mark_toggle',
+  ']m': 'mark_next',
+  '[m': 'mark_prev',
   'gm': 'mark_siblings',
   'gM': 'mark_clear',
 }
@@ -4122,9 +4146,7 @@ enddef
 # 渲染好的切片,只重建真正变化的那部分,其余用 extend() 拼接。
 #
 # 正确性只依赖一条规则:BuildLines 读到的每一样状态,要么进入下面的
-# SubtreeValid() 校验,要么调用 BumpRenderEpoch()。
-# tests/vim_render_cache.vim 通过对比 "走缓存" 与 "禁用缓存" 两种渲染结果来
-# 钉死这条规则。
+# SubtreeValid() 校验,要么淘汰对应的缓存切片或调用 BumpRenderEpoch()。
 #
 # path -> {depth, epoch, entries, count, dirs, lines, idx}
 # 明细列和缩略文件名依赖窗口宽度。拖动分隔线时只在宽度稳定后重新排版。
@@ -4187,8 +4209,7 @@ def RenderStatsSnapshot(): dict<any>
   return snapshot
 enddef
 
-# 任何不由 SubtreeValid() 覆盖的状态变化都必须走这里:git 状态、未保存标记、
-# 过滤条件、根目录切换、整表重置。
+# 全局状态变化：git 状态、过滤条件、根目录切换、整表重置。
 def BumpRenderEpoch()
   var invalidations: number = get(s_render_stats, 'invalidations', 0)
   var invalidated_subtrees: number = get(s_render_stats, 'invalidated_subtrees', 0)
@@ -4196,6 +4217,28 @@ def BumpRenderEpoch()
   s_render_stats.invalidated_subtrees = invalidated_subtrees + len(s_subtree_cache)
   s_render_epoch += 1
   s_subtree_cache = {}
+enddef
+
+# Each subtree stores the rows below its directory, excluding the directory
+# itself. A single badge changes the parent's slice and each copy up to the
+# root. Keep sibling and descendant slices, even in a collapsed branch.
+def InvalidateDecoration(path: string)
+  if WINDOWS_PATHS
+    # Scanner paths and workspace keys may use different separators.
+    BumpRenderEpoch()
+    return
+  endif
+  var dir = fnamemodify(path, ':h')
+  var dropped = 0
+  while has_key(s_subtree_cache, dir)
+    remove(s_subtree_cache, dir)
+    dropped += 1
+    if dir ==# s_root
+      break
+    endif
+    dir = fnamemodify(dir, ':h')
+  endwhile
+  s_render_stats.invalidated_subtrees += dropped
 enddef
 
 # 影响行内容的配置项。每次 Render() 比对一次,变了就整体失效——O(1) 且不会
@@ -4212,7 +4255,6 @@ def RenderConfigSig(): string
     !!get(g:, 'simpletree_show_bookmarks', 1),
     get(g:, 'simpletree_bookmark_symbol', '★'),
     MarkSymbol(),
-    len(s_marked),
     ColumnList(),
     !!get(g:, 'simpletree_fit_names', 0),
     !empty(ColumnList()) || get(g:, 'simpletree_fit_names', 0) ? s_render_width : 0,
@@ -4501,14 +4543,27 @@ def EnsurePathLines()
   s_path_lines_gen = s_line_index_gen
 enddef
 
+def IndexedPathLine(path: string): number
+  var lnum = get(s_path_lines, path, 0)
+  if s_path_lines_gen != s_line_index_gen
+    # A badge change often leaves every row in place. A stale index is
+    # only a hint: verify the complete path against the new visible row.
+    if lnum > 0 && get(get(s_line_index, lnum - 1, {}), 'path', '') ==# path
+      return lnum
+    endif
+    EnsurePathLines()
+    lnum = get(s_path_lines, path, 0)
+  endif
+  return lnum
+enddef
+
 # Normalize a missing query once. A filtered, collapsed or out-of-root
 # file must not trigger a filesystem lookup for every visible entry.
 def PathLine(path: string): number
   if path ==# ''
     return 0
   endif
-  EnsurePathLines()
-  var lnum = get(s_path_lines, path, 0)
+  var lnum = IndexedPathLine(path)
   if lnum > 0
     return lnum
   endif
@@ -4527,16 +4582,18 @@ def ApplyGitHighlights(out: list<string>)
   endtry
   # 明细列和 git 标记共用这一次属性重建：prop_clear() 已经把整块清掉了，分两处
   # 加就会互相抹掉对方。
-  for i in range(len(s_line_index))
-    var column_col = get(s_line_index[i], 'column_col', 0)
-    if column_col > 0
-      try
-        call prop_add(i + 1, column_col, {bufnr: s_bufnr, type: 'SimpleTreeColumn',
-          end_col: get(s_line_index[i], 'column_end', column_col)})
-      catch
-      endtry
-    endif
-  endfor
+  if !empty(ColumnList())
+    for i in range(len(s_line_index))
+      var column_col = get(s_line_index[i], 'column_col', 0)
+      if column_col > 0
+        try
+          call prop_add(i + 1, column_col, {bufnr: s_bufnr, type: 'SimpleTreeColumn',
+            end_col: get(s_line_index[i], 'column_end', column_col)})
+        catch
+        endtry
+      endif
+    endfor
+  endif
   if empty(s_git_status) || !GitStatusEnabled()
     return
   endif
@@ -6136,6 +6193,8 @@ def BuildHelpLines(): list<string>
     'gF    清除过滤',
     '/     按名称查找并跳转；]f/[f 下一个/上一个匹配',
     '<Space> 标记/取消标记当前节点（可视模式下按整段选区标记）',
+    ']m / [m  跳转到下一个/上一个可见标记，可加次数',
+    'm     切换书签；]b / [b 跳转到下一个/上一个可见书签',
     'gm    标记当前节点的全部可见同级节点',
     'gM    清除全部标记',
     '?     显示/关闭本帮助面板',
@@ -7128,13 +7187,12 @@ export def UpdateDecorations()
   endif
   if modified
     s_modified_paths[path] = true
-    BumpRenderEpoch()
   elseif has_key(s_modified_paths, path)
     call remove(s_modified_paths, path)
-    BumpRenderEpoch()
     # modified -> saved 意味着磁盘内容变化；无 watch 时也让 git 装饰跟上。
     GitStatusRefresh()
   endif
+  InvalidateDecoration(path)
   ScheduleRender()
 enddef
 

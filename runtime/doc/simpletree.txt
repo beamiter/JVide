@@ -311,6 +311,10 @@ D       Delete, preferring the system trash when available.  With marks set,
 <Space> Mark or unmark the node under the cursor, then move down one line.
         In Visual mode the same key marks every node in the selection, or
         unmarks them when the selection is already fully marked.
+]m, [m  Jump to the next or previous visible mark in tree order, wrapping
+        at either end. Use a count such as 3]m to advance three marks.
+        Collapsed and filtered-out marks stay in the batch but are skipped
+        when jumping. No directories are opened or closed.
 gm      Mark every visible node sharing the cursor node's parent directory.
 gM      Clear all marks.  Also available as |:SimpleTreeMarkClear|.
 P       Preview while keeping tree focus. In JVide's ordinary terminal
@@ -335,7 +339,7 @@ m       Toggle a bookmark on the node under the cursor.  Bookmarked entries
 '       List all bookmarks in the quickfix window.  Bookmarks pointing at
         paths that no longer exist are dropped here.
 ]b, [b  Jump to the next or previous bookmark visible in the tree, wrapping
-        around.
+        around. Both accept a count, just like ]m and [m.
 z       Collapse all directories below the root.  Configure with
         |g:simpletree_collapse_all_key|.
 F       Filter the tree by name; matching entries and the directories leading
@@ -368,8 +372,8 @@ preview, show_path, reveal_active, yank_name, yank_path, system_open, filter,
 filter_quickfix, filter_git, filter_staged, clear_filter, find, find_next,
 find_prev, sort_cycle,
 sort_reverse, bookmark_toggle,
-bookmark_list, bookmark_next, bookmark_prev, mark_toggle, mark_siblings,
-mark_clear.
+bookmark_list, bookmark_next, bookmark_prev, mark_toggle, mark_next,
+mark_prev, mark_siblings, mark_clear.
 
 The mark_toggle action installs a Visual-mode mapping on the same key as its
 Normal-mode one, so remapping it moves both.
