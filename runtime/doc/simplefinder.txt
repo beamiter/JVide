@@ -235,6 +235,13 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                              to keep only groups with one mark.
                              See |simplefinder-mark-repeated|.
 
+                                                      *:SimpleFinderMarkSlice*
+:SimpleFinderMarkSlice[!] [scope] {spec}
+                             In review, keep marks by position within each
+                             file (default), line or starting byte position.
+                             Use all to count across the list. Add ! to drop
+                             those marks. See |simplefinder-mark-slice|.
+
                                                        *:SimpleFinderMarkUndo*
 :SimpleFinderMarkUndo        Undo one grep mark change in the focused panel.
                              See |simplefinder-mark-history|.
@@ -648,6 +655,11 @@ and <F10> clears all marks, including those hidden in the search. Use
 matches in one file. An empty review stays open, so these keys cannot
 act on the entire search by accident.
 
+In review, type : to enter a Vim command such as
+|:SimpleFinderMarkSlice|. Press <Esc> on the command line to cancel it.
+Use <C-f> to put a literal colon in your query, or return to the search
+first. A colon pasted from a register stays part of the query.
+
 Press <F4> or <Esc> to return to your original result and scroll position.
 Removed marks stay removed. Editing the query or changing search options
 returns to the normal search automatically. Changing a path glob clears
@@ -690,7 +702,7 @@ simplefinder#MoveMark(1) for down. The function returns true only when
 the focused mark moves.
 
 Shift-F4 is also local to review. Existing mappings for <S-F4> or <F16>
-take precedence. To pick a fixed direction, map |:SimpleFinderMarkSort|
+take precedence. To pick a fixed direction, use |:SimpleFinderMarkSort|
 or its ! form. simplefinder#SortMarks() sorts in ascending order and
 simplefinder#SortMarks(v:true) sorts in descending order. Both return
 true only if the order changed.
@@ -703,7 +715,7 @@ to keep the first mark on each line in the current export order. The
 terminal hint is "Shift-F6 去重". This key is local to review. Existing
 mappings for <S-F6> and its terminal alias <F18> take precedence.
 
-Use |:SimpleFinderMarkUnique| from a mapping to choose a grouping.
+Use |:SimpleFinderMarkUnique| to choose a grouping.
 Examples for the focused review window follow. >
     :SimpleFinderMarkUnique file
     :SimpleFinderMarkUnique! line
@@ -761,6 +773,50 @@ aliases <F14> and <F15> take precedence.
 simplefinder#RepeatedMarks() works like Shift-F2. To run Shift-F3 use
 simplefinder#RepeatedMarks('line', v:true). The function returns true
 only if marks were removed.
+
+                                                     *simplefinder-mark-slice*
+Keeping grep marks by position~
+Press <F4> to review all marks. Type :SimpleFinderMarkSlice 2 and
+press <CR> to keep just the second mark in each file. A file with
+only one mark contributes none. If no file has a second mark, the
+whole selection stays intact.
+
+Counting starts at 1 in the current export order, including marks
+hidden by the search. Marks from the same group can be interleaved
+with other files. Move or sort marks before slicing to change which
+ones you keep. Each snapshot counts once and keeps all match ranges.
+
+Scope       Counting group ~
+file        File path or unnamed buffer (default)
+line        File and line number
+position    File, line number and starting byte column
+all         One group containing all marks
+
+Use odd, even, a nonzero index or start:end[:step]. Negative indices
+count from the end of each group. Endpoints are inclusive and default
+to the first and last mark. A range is clipped to the group before
+applying the positive step. Tab completes scopes, odd and even.
+
+Examples for the focused review window follow. >
+    :SimpleFinderMarkSlice file -2:
+    :SimpleFinderMarkSlice! line 1
+    :SimpleFinderMarkSlice position odd
+    :SimpleFinderMarkSlice all 2:8:3
+<
+These keep the last two marks per file, remove the first per line,
+keep odd occurrences of each starting position, or keep marks 2, 5
+and 8 across the entire list, respectively.
+
+If the focused mark disappears, focus moves to the first survivor
+in its group. If that group disappears, focus moves to the next mark
+or the last one if none follows. Shift-F9 undoes the entire change.
+Invalid input, an empty result or removing more than 8,192 marks
+leaves marks, focus and history unchanged. A stale GrepBuffers source
+blocks the operation and its replay.
+
+simplefinder#SliceMarks('file -2:') keeps the last two marks per file.
+Pass v:true as the second argument to discard those marks instead.
+The function returns true only when the selection changes.
 
                                                       *simplefinder-tree-marks*
 Sending grep marks to SimpleTree~
@@ -844,8 +900,8 @@ step retains only the rows it changed. The oldest steps expire first.
 A change to more than 8,192 rows with <F9> or <F10> takes effect in
 full and clears the history. The panel reports that it cannot undo this
 change. Tree imports, sorting and filtering by group reject a change
-this large. Sorting counts only marks that move. Shift-F2, Shift-F3 and
-Shift-F6 count only marks that would be discarded.
+this large. Sorting counts only marks that move. Shift-F2, Shift-F3,
+Shift-F6 and |:SimpleFinderMarkSlice| count only discarded marks.
 
 Existing mappings take precedence, including <F21> and <F22> on terminals
 that use those codes for shifted function keys. If the keys are unavailable,
@@ -922,7 +978,8 @@ The panel accepts printable ASCII directly. When the panel opens, it
 reads global Normal mappings made entirely of printable ASCII as text.
 For example, typing "hit end" inserts the space and the e even if
 <Space>e opens the tree elsewhere. Existing buffer-local shortcuts
-take precedence. The panel leaves global mappings unchanged.
+take precedence. The panel leaves global mappings unchanged. In
+|simplefinder-review| a typed colon starts a Vim command.
 
 For other characters, press <C-y> followed by a register name to insert
 its text at the cursor. Multiple lines are joined with spaces. Press

@@ -122,6 +122,8 @@ try
   " Reject an edit too large to undo without discarding earlier history.
   call assert_false(simplefinder#UniqueMarks('file'))
   call assert_match('Too many rows for one undo step', getline('$'))
+  call assert_false(simplefinder#SliceMarks('all 1'))
+  call assert_match('Too many rows for one undo step', getline('$'))
   call assert_false(simplefinder#RepeatedMarks('line', 1))
   call assert_match('Too many rows for one undo step', getline('$'))
   call s:Marks(8196)
@@ -130,7 +132,13 @@ try
   call assert_match('large.txt:1:', getline(4))
   call feedkeys("\<S-F9>", 'xt')
   call s:Marks(4099)
-  call feedkeys("\<S-F10>\<F10>", 'xt')
+  call feedkeys("\<S-F10>", 'xt')
+  " A slice dropping exactly 8,192 rows remains one reversible step.
+  call assert_true(simplefinder#SliceMarks('all :4'))
+  call s:Marks(4)
+  SimpleFinderMarkUndo
+  call s:Marks(8196)
+  call feedkeys("\<F10>", 'xt')
   call s:Review([])
   call assert_match('Too many rows to undo', getline('$'))
   SimpleFinderMarkUndo

@@ -3520,9 +3520,51 @@ export def SortMarks(descending: bool = false): bool
 enddef
 
 const MARK_SCOPES = ['file', 'line', 'position']
+const SLICE_SCOPES = MARK_SCOPES + ['all']
 
 export def CompleteMarkScope(prefix: string, _line: string, _pos: number): list<string>
   return filter(copy(MARK_SCOPES), (_, scope) => stridx(scope, prefix) == 0)
+enddef
+
+export def CompleteMarkSlice(prefix: string, cmdline: string, pos: number): list<string>
+  var choices = ['odd', 'even']
+  if strpart(cmdline, 0, pos) !~# '\m\s\%(file\|line\|position\|all\)\s'
+    choices = SLICE_SCOPES + choices
+  endif
+  return filter(choices, (_, name) => stridx(name, prefix) == 0)
+enddef
+
+export def SliceMarks(args: string, invert: bool = false): bool
+  if !BeginMarkFilter()
+    return false
+  endif
+  var fields = split(args, '\m[ \t]\+')
+  var scope = len(fields) == 2 ? fields[0] : 'file'
+  var bounds = len(fields) == 1 || len(fields) == 2 ? simpleslice#Parse(fields[-1]) : []
+  if empty(bounds) || index(SLICE_SCOPES, scope) < 0
+    s_notice = ConfigFlag('terminal_ui', false) ? '请输入范围和序号、odd、even 或 起点:终点:步长'
+      : 'Expected [scope] odd, even, index or start:end[:step].'
+    PanelRender()
+    return false
+  endif
+  # Review order can interleave files and several snapshots of one line.
+  var groups: list<string> = mapnew(s_items, (_, row) => MarkGroup(row, scope))
+  var keep = simpleslice#Select(groups, bounds, invert)
+  if index(keep, true) < 0
+    s_notice = ConfigFlag('terminal_ui', false) ? '没有符合位置的标记' : 'No marks at those positions.'
+    PanelRender()
+    return false
+  endif
+  var removed: list<dict<any>> = []
+  for i in range(len(keep))
+    if !keep[i]
+      add(removed, s_items[i])
+      if len(removed) > MARK_ROWS
+        break
+      endif
+    endif
+  endfor
+  return ApplyMarkFilter(removed, scope)
 enddef
 
 export def UniqueMarks(scope: string = 'line', last: bool = false): bool
@@ -4135,6 +4177,13 @@ def PanelHandleKey(winid: number, key: string, literal: bool = false): bool
   endif
   if k ==# "\<C-y>"
     PasteRegister()
+    return true
+  endif
+
+  # Only typed text in mark review can start an Ex command. Put the
+  # entire mapped sequence before queued keys, without mapping it again.
+  if literal && !empty(s_review) && k[0] ==# ':'
+    feedkeys(k, 'in')
     return true
   endif
 
@@ -5600,24 +5649,30 @@ enddef
 # Group by the exported address, without including the query, the matched
 # text or its end column. A buffer number distinguishes unnamed buffers.
 def MarkGroup(row: dict<any>, scope: string): string
+  if scope ==# 'all'
+    return 'all'
+  endif
   var path = has_key(row, '_simplefinder_live_path') ? row._simplefinder_live_path : row.path
   return string([path, path ==# '' ? row.bufnr : 0, scope ==# 'file' ? 0 : row.lnum,
     scope ==# 'position' ? max([1, row.col]) : 0])
 enddef
 
-def FilterReviewMarks(requested: string, action: string): bool
+def BeginMarkFilter(): bool
   if !FocusedPanel() || empty(s_review)
     return false
   endif
   BeginPanelAction(0)
-  var scope = requested ==# '' ? 'line' : requested
-  if s_error !=# '' || GrepBusy() || empty(s_review)
+  return s_error ==# '' && !GrepBusy() && !empty(s_review) && ValidGrepBuffers(s_items, 'review')
+enddef
+
+def FilterReviewMarks(requested: string, action: string): bool
+  if !BeginMarkFilter()
     return false
-  elseif index(MARK_SCOPES, scope) < 0
+  endif
+  var scope = requested ==# '' ? 'line' : requested
+  if index(MARK_SCOPES, scope) < 0
     s_notice = 'Choose file, line or position.'
     PanelRender()
-    return false
-  elseif !ValidGrepBuffers(s_items, 'review')
     return false
   endif
   var terminal = ConfigFlag('terminal_ui', false)
@@ -5650,14 +5705,21 @@ def FilterReviewMarks(requested: string, action: string): bool
     elseif !unique && (groups[group] == 1) == singles
       continue
     endif
-    if len(removed) == MARK_ROWS
-      s_notice = 'Too many rows for one undo step. Reduce the selection.'
-      PanelRender()
-      return false
-    endif
     add(removed, row)
+    if len(removed) > MARK_ROWS
+      break
+    endif
   endfor
-  if empty(removed)
+  return ApplyMarkFilter(removed, scope, unique)
+enddef
+
+def ApplyMarkFilter(removed: list<dict<any>>, scope: string, unique: bool = false): bool
+  if len(removed) > MARK_ROWS
+    s_notice = 'Too many rows for one undo step. Reduce the selection.'
+    PanelRender()
+    return false
+  elseif empty(removed)
+    var terminal = ConfigFlag('terminal_ui', false)
     s_notice = unique ? (terminal ? '没有重复标记' : 'No duplicate marks.')
       : (terminal ? '全部标记均符合条件' : 'All marks already match.')
     PanelRender()
