@@ -233,6 +233,20 @@ Patterns with a slash start at the launch directory. Use ** as a full
 path component to match zero or more directories. Exclusions win.
 Direct searches apply the filters before reading file contents.
 
+Use --paths-from and --exclude-paths-from to read lists of literal
+--path and --exclude-path values. For example >
+    git ls-files -z -- src | jvide --grep TODO --paths-from - -0
+    jvide --git-changes --paths-from review.txt --exclude-paths-from skip.txt
+<
+Repeat either option to combine lists. Includes are alternatives and
+exclusions win. Paths are relative to the launch directory. A suffix
+such as :12 is part of the name. Lists do not change result order.
+Use LF or CRLF, or add -0 for NUL separators in every path list.
+Only one input may be stdin (-), including --rg-json. Empty records
+are skipped. Each list must supply at least one path. Control characters
+are invalid. All lists together can contain up to 50000 paths and 8 MiB,
+with at most 4096 bytes per path. Git path checks have a 20-second limit.
+
 To limit a search or import to Git changes, choose one of the following.
 See |jvide-git-changes| for --base, --merge-base and index options.
 

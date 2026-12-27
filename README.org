@@ -46,6 +46,8 @@ jvide --split src/app.py:10 src/app.py:120
 jvide --tabs README.org src/app.py
 jvide --files-from locations.txt
 git diff --name-only --diff-filter=ACMR -z | jvide --files-from - -0
+git ls-files -z -- src | jvide --grep TODO --paths-from - -0
+jvide --git-changes --paths-from review.txt --exclude-paths-from skip.txt
 jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
 jvide --grep 'client.send(' --fixed-strings --ignore-case
 jvide --grep TODO --grep FIXME --word-regexp
@@ -135,6 +137,23 @@ jvide --here README.org
 选择文件或目录，排除项优先。例如上面的命令只打开 =src= 下的匹配，跳过
 =src/generated= 。比较时会整理相对路径中的 =.= 和 =..= ，不展开符号链接或
 通配符。普通搜索无需 Git 仓库。只有入选的文件必须存在，匹配项保留原顺序和重复位置。
+
+要按一份文件或目录清单限定搜索范围，用 =--paths-from= 读入一组 =--path=，
+用 =--exclude-paths-from= 读入一组 =--exclude-path=。这两个选项适用于
+=--grep=、=--rg-json= 和 =--git-changes=，可以重复使用。所有包含路径取并集，
+排除路径始终优先。原有的 glob、文件类型和忽略规则仍然生效。
+
+#+begin_src sh
+git ls-files -z -- src tests | jvide --grep FIXME --paths-from - -0
+jvide --rg-json matches.jsonl --paths-from review.txt --exclude-path src/vendor
+#+end_src
+
+清单中的相对路径从启动目录起算。空格、方括号和末尾的 =:数字= 都是文件名的一部分。
+每行一条，支持 LF 或 CRLF，=-0= 改用 NUL 分隔所有路径清单。路径中不能含控制字符。
+可用 =-= 从标准输入读一份清单。若已用 =--rg-json -= 读搜索结果，请从文件读清单。
+跳过空记录，每份清单至少要有一条路径。所有清单合计最多 50,000 条、8 MiB，
+每条路径最多 4,096 字节。Git 会核对每条路径是否留在工作树内，校验限时 20 秒。
+如果想直接按清单中的行号、列号和顺序打开文件，用 =--files-from=。
 
 使用按行分隔的 UTF-8 文本并保留行号，不支持 =rg --null-data= 。搜索后若修改过
 文件，请重新搜索。未入选的匹配也会校验行号和匹配范围。每条 JSON 记录最多
@@ -3704,6 +3723,14 @@ vim -Nu NONE -n -i NONE -es -S test/navigation_benchmark.vim
 #+begin_src sh
 python3 -B test/simplefinder_benchmark.py
 python3 -B test/simplefinder_benchmark.py --baseline /path/to/previous/jvide-daemon
+#+end_src
+
+要单独比较启动器的路径清单筛选性能，运行下面的基准。脚本用相同的目录和候选文件名
+核对线性匹配与路径索引的每个结果，分别输出构建、匹配和总耗时的三轮中位数（毫秒）。
+加 =--overlap= 可测试同一父目录下的冗余路径。计时不含文件读取、Git 校验和搜索进程。
+
+#+begin_src sh
+python3 -B test/launcher_scope_benchmark.py --paths 50000 --queries 10000
 #+end_src
 
 检查内容包括：

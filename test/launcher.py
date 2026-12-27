@@ -274,6 +274,86 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         paths.write_text("a\nb\0")
         self.invoke("--files-from", paths, "-0", ok=False)
 
+    def test_path_lists_reject_empty_oversized_and_ambiguous_inputs_before_search(self):
+        include, exclude = self.home / "include", self.home / "exclude"
+        include.write_text("src\n")
+        for flag in ("--paths-from", "--exclude-paths-from"):
+            for extra in (("--files-from", include), ("--doctor",), ("--tui", ".")):
+                self.assertIn("require --git-changes", self.invoke(flag, include, *extra, ok=False))
+            for source in (("--rg-json", "-"), ("--grep", "x", "--paths-from", "-"),
+                           ("--git-changes", "--exclude-paths-from", "-")):
+                self.assertIn("stdin", self.invoke(*source, flag, "-", ok=False))
+            for data, options, reason in ((b"\n\r\n", [], "non-empty"), (b"\0\0", ["-0"], "non-empty"),
+                                          (b"a\0b", [], "--null"), (b"a\nb\0", ["-0"], "one line")):
+                exclude.write_bytes(data)
+                self.assertIn(reason, self.invoke("--grep", "x", "--paths-from", include, flag, exclude,
+                                                  *options, ok=False))
+        flags = ("--git-changes", "--paths-from", include, "--exclude-paths-from", exclude)
+        exclude.write_bytes(b"ok\n" + b"x/" * 2049)
+        self.assertIn("path 2 exceeds 4096", self.invoke(*flags, ok=False))
+        exclude.write_bytes(b"a\n" * 50000)
+        self.assertIn("50000", self.invoke(*flags, ok=False))
+        with exclude.open("wb") as stream:
+            stream.truncate(8 * 1024 * 1024)
+        self.assertIn("8 MiB", self.invoke(*flags, ok=False))
+
+    def test_path_lists_match_components_and_preserve_json_order_and_positions(self):
+        names = ["src2/x", "src/other", "src/drop/sub/x", "src/file:2", "nested", "--host", " src ", "c"]
+        payload = []
+        for name in names:
+            path = self.cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("中文 x\n")
+            payload.append(json.dumps({"type": "match", "data": {
+                "path": {"text": name}, "line_number": 1, "lines": {"text": "中文 x\n"},
+                "submatches": [{"match": {"text": "x"}, "start": 7, "end": 8}]}}))
+        results, first, second, omit = (self.home / n for n in ("hits", "first", "second", "omit"))
+        results.write_text("\n".join([*payload, payload[3]]))
+        # Exercise the binary search with disjoint prefixes, duplicates and
+        # child prefixes that sort between a parent and later descendants.
+        first.write_bytes(b"src\r\nsrc/file:2\r\nsrc/drop/sub\r\nsrc/../src\r\n\r\n src ")
+        second.write_text("\n".join(["--host", str(self.cwd / "nested"), *(f"p{i}" for i in range(5000))]))
+        omit.write_text("\n".join(["src/drop", "nested", *(f"q{i}" for i in range(32))]))
+        args = ("--paths-from", first, "--paths-from", second, "--exclude-paths-from", omit,
+                "--exclude-path", "src/other", "--path", "c")
+        argv, _, env = self.invoke("--rg-json", results, *args)
+        self.assertEqual(argv[6:], [str(self.cwd / names[i]) for i in (3, 5, 6, 7, 3)])
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000001" * 5)
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中文 x") * 5)
+        self.assertEqual(json.loads(self.tty("--rg-json", "-", *args, payload=results.read_bytes()))[0], argv)
+        selected = self.tty("--rg-json", results, "--paths-from", "-", "-0", payload=b"src/file:2\0--host\0")
+        self.assertEqual(json.loads(selected)[0][6:], [str(self.cwd / names[i]) for i in (3, 5, 3)])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_path_lists_intersect_ignore_globs_and_git_modes_before_reading_contents(self):
+        self.init_changed_search("old\n")
+        self.source.write_text("TODO outside\n")
+        (self.cwd / ".gitignore").write_text("ignored.py\n")
+        folder = self.cwd / "src"
+        folder.mkdir()
+        for name in ("good.py", "ignored.py", "skip.py", ".hide.py", "other.rs"):
+            (folder / name).write_text("中文 TODO TODO\n")
+        self.git("add", "--all")
+        include, exclude = self.home / "include", self.home / "exclude"
+        include.write_bytes(b"src\0src/good.py\0")
+        exclude.write_bytes(b"src/skip.py\0")
+        args = ("-0", "--paths-from", include, "--exclude-paths-from", exclude, "--glob", "*.py")
+        expected = self.invoke("--grep", "TODO", "--path", "src/good.py")
+        for mode in ((), ("--changed-files",), ("--changed-lines", "--staged")):
+            self.assertEqual(self.invoke("--grep", "TODO", *mode, *args), expected)
+        include.write_bytes(b"src/good.py\0src/skip.py\0")
+        git = self.invoke("--git-changes", "--path", "src/good.py")
+        self.assertEqual(self.invoke("--git-changes", *args), git)
+        self.assertEqual(json.loads(self.tty("--git-changes", "--paths-from", "-", "--exclude-paths-from",
+                                           exclude, "-0", payload=include.read_bytes())), git)
+        # Redundant path filters must still obey worktree containment.
+        (folder / "alias").symlink_to(self.home)
+        include.write_bytes(b"src\0src/alias\0")
+        self.assertIn("working tree", self.invoke("--git-changes", *args, ok=False))
+        include.write_bytes(b"src\0")
+        exclude.write_bytes(b"../escape\0")
+        self.assertIn("working tree", self.invoke("--grep", "TODO", "--changed-files", *args, ok=False))
+
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_grep_handles_literal_patterns_ignores_and_filtering(self):
         (self.bin / "rg").symlink_to(shutil.which("rg"))
@@ -1534,6 +1614,11 @@ autocmd VimEnter * ++nested call Record()
                 self.tty(*source, "--path", ".", "--exclude-path", self.source, payload=payload)
                 self.assertEqual(json.loads(result.read_text()), expected)
                 result.unlink()
+        # When only the filter is piped, restore the terminal for Vim too.
+        saved = self.home / "saved.json"
+        saved.write_bytes(payload)
+        self.tty("--rg-json", saved, "--paths-from", "-", "-0", payload=os.fsencode(other.name) + b"\0")
+        self.assertEqual(json.loads(result.read_text()), expected)
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_grep_opens_each_regex_hit_in_real_vim(self):

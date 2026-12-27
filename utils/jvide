@@ -17,6 +17,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --glob 'src/**/*.py' --exclude-glob 'test_*'
     jvide --grep TODO --changed-lines --staged
     jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
+    git ls-files -z -- src | jvide --grep TODO --paths-from - -0
+    jvide --git-changes --paths-from review.txt --exclude-paths-from skip.txt
     jvide --grep FIXME --changed-lines --include-untracked --path src
     jvide --grep port --hidden --type-not log
     jvide --grep 'begin\r?\nfinish' --multiline
@@ -66,6 +68,11 @@ this directory with /, e.g. './*.py' or 'src/**/*.rs'. Use *, ?, [abc]
 within a component and ** for zero or more directories. Up to 256 globs
 of 4096 bytes each. Globs cannot override ignore, type or depth rules.
 The same path and glob filters work with --git-changes and --rg-json.
+Use --paths-from FILE or --exclude-paths-from FILE to supply literal
+--path or --exclude-path values, one per line. Repeat for more lists.
+Use - for stdin once. Add -0 for NUL separators in all path lists.
+Keep each list nonempty. Up to 50000 entries and 8 MiB combined,
+with at most 4096 bytes per path.
 Use --changed-files with --grep or --rg-json to search entire changed
 files, including unchanged lines and renamed files. --staged chooses
 file names from the index, but the text always comes from the worktree.
@@ -186,6 +193,16 @@ def location(value, literal):
     return path, None
 
 
+def path_records(data, null):
+    if not null:
+        if b"\0" in data:
+            raise ValueError("Found NUL in file list, use --null for NUL-separated paths")
+        data = data.replace(b"\r\n", b"\n")
+    # Skip empty records without allocating a list entry for every separator.
+    for item in re.finditer(rb"[^\0]+" if null else rb"[^\n]+", data):
+        yield os.fsdecode(item[0])
+
+
 def read_paths(stream, null):
     # Bound even an endless pipe. The expanded arguments may still hit
     # execve's limit, e.g. when many short names share a long directory.
@@ -193,10 +210,7 @@ def read_paths(stream, null):
     data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("File list too large, select fewer paths")
-    if not null and b"\0" in data:
-        raise ValueError("Found NUL in file list, use --null for NUL-separated paths")
-    records = data.split(b"\0") if null else data.replace(b"\r\n", b"\n").split(b"\n")
-    paths = [os.fsdecode(item) for item in records if item]
+    paths = list(path_records(data, null))
     if not paths:
         raise ValueError("--files-from needs a non-empty list of files")
     return paths
@@ -362,6 +376,32 @@ class RgInput:
 
 def input_stream(source):
     return nullcontext(sys.stdin.buffer) if source == "-" else open(source, "rb")
+
+
+def load_path_lists(args):
+    # These are filters, not Vim arguments. Share one budget across all
+    # inputs, independent of ARG_MAX, and never let an empty inclusion list
+    # turn a restricted search into a full-tree walk.
+    remaining = 8 * 1024 * 1024
+    count = 0
+    for option, sources, paths in (("--paths-from", args.paths_from, args.include_path),
+                                   ("--exclude-paths-from", args.exclude_paths_from, args.exclude_path)):
+        for source in sources:
+            with input_stream(source) as stream:
+                data = stream.read(remaining + 1)
+            remaining -= len(data)
+            if remaining < 0:
+                raise ValueError("Path lists exceed 8 MiB in total")
+            before = count
+            for value in path_records(data, args.null):
+                count += 1
+                if count > 50000:
+                    raise ValueError("Path lists exceed 50000 entries in total")
+                if len(os.fsencode(value)) > 4096:
+                    raise ValueError(f"{option} path {count - before} exceeds 4096 bytes")
+                paths.append(value)
+            if count == before:
+                raise ValueError(f"{option} needs a non-empty list of paths")
 
 
 def saved_matches(source):
@@ -569,6 +609,25 @@ def grep_command(options):
     return command
 
 
+def path_prefixes(values):
+    # rg_path_key includes the trailing separator. In sorted order all
+    # descendants follow their parent contiguously, so discard them once.
+    # Git still checks every original value, including redundant symlinks.
+    prefixes = []
+    for key in sorted(rg_path_key(location(p, literal=True)[0]) for p in values):
+        if not prefixes or not key.startswith(prefixes[-1]):
+            prefixes.append(key)
+    return tuple(prefixes)
+
+
+def matches_path(key, prefixes):
+    if len(prefixes) <= 8:
+        return key.startswith(prefixes)
+    # Disjoint prefixes: only the last one <= key can contain the file.
+    i = bisect_right(prefixes, key)
+    return i > 0 and key.startswith(prefixes[i - 1])
+
+
 class FileScope:
     """One lexical filter for the rg walk, saved results and Git destinations."""
 
@@ -576,14 +635,15 @@ class FileScope:
         self.change_mode = args.change_mode
         self.globs = [file_glob(p) for p in args.glob]
         self.omit = [file_glob(p) for p in args.exclude_glob]
-        self.included = tuple(rg_path_key(location(p, literal=True)[0]) for p in args.include_path)
-        self.excluded = tuple(rg_path_key(location(p, literal=True)[0]) for p in args.exclude_path)
+        self.included = path_prefixes(args.include_path)
+        self.excluded = path_prefixes(args.exclude_path)
         self.filtered = bool(self.included or self.excluded or self.globs or self.omit)
 
     def accepts(self, name):
         if self.included or self.excluded:
             key = rg_path_key(name)
-            if key.startswith(self.excluded) or (self.included and not key.startswith(self.included)):
+            if ((self.excluded and matches_path(key, self.excluded))
+                    or (self.included and not matches_path(key, self.included))):
                 return False
         if self.globs or self.omit:
             # The direct walk already yields clean relative strings. Git
@@ -632,8 +692,12 @@ class GrepSearch:
                 return read_rg(records, self.scope, "--grep", changes)
 
 
-def validate_git_paths(root, values, option):
-    for value in values:
+def validate_git_paths(root, values, option, deadline):
+    # Duplicate spelling is safe to skip. Distinct spellings can traverse
+    # different symlinks even if their lexical keys are identical.
+    for value in dict.fromkeys(values):
+        if monotonic() >= deadline:
+            raise ValueError("Git path validation timed out, narrow the path lists")
         path, _ = location(value, literal=True)
         try:
             # Check symlink targets too, but match the literal worktree name.
@@ -989,8 +1053,9 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
     try:
         top = subprocess.check_output([git, "rev-parse", "--show-toplevel"], timeout=10)
         root, _ = location(os.fsdecode(top.removesuffix(b"\n")), literal=True)
-        validate_git_paths(root, args.include_path or (["."] if scan else []), "--path")
-        validate_git_paths(root, args.exclude_path, "--exclude-path")
+        deadline = monotonic() + 20
+        validate_git_paths(root, args.include_path or (["."] if scan else []), "--path", deadline)
+        validate_git_paths(root, args.exclude_path, "--exclude-path", deadline)
         base = [] if args.unstaged else [git_base(git, revision, args.merge_base)]
     except subprocess.TimeoutExpired as error:
         raise ValueError("--git-changes timed out resolving the comparison base") from error
@@ -1309,8 +1374,12 @@ def main():
                         help="limit Git or ripgrep results to a literal file or directory (repeatable)")
     parser.add_argument("--exclude-path", action="append", default=[], metavar="PATH",
                         help="omit a file or directory from Git or ripgrep results (repeatable, overrides --path)")
+    parser.add_argument("--paths-from", action="append", default=[], metavar="FILE",
+                        help="read literal --path filters from a file or - for stdin (repeatable)")
+    parser.add_argument("--exclude-paths-from", action="append", default=[], metavar="FILE",
+                        help="read literal --exclude-path filters from a file or - for stdin (repeatable)")
     parser.add_argument("-0", "--null", action="store_true",
-                        help="separate --files-from entries with NUL instead of newlines")
+                        help="separate entries in file and path lists with NUL instead of newlines")
     utilities = parser.add_mutually_exclusive_group()
     utilities.add_argument("--doctor", action="store_true", help="show launch mode, host and runtime paths")
     utilities.add_argument("--setup-debug", action="store_true", help="install debugpy in JVide's target directory")
@@ -1322,7 +1391,9 @@ def main():
     if (args.unstaged or args.staged or args.include_untracked or args.base or args.merge_base) and not (
             args.git_changes or args.change_mode):
         parser.error("Git comparison options require --git-changes, --changed-files or --changed-lines")
-    if (args.include_path or args.exclude_path or args.glob or args.exclude_glob) and not (args.git_changes or search):
+    path_lists = args.paths_from + args.exclude_paths_from
+    if (path_lists or args.include_path or args.exclude_path or args.glob or args.exclude_glob) and not (
+            args.git_changes or search):
         parser.error("Path and glob filters require --git-changes, --rg-json or --grep")
     options = args.grep_options or []
     if "" in args.types or "" in args.skip_types:
@@ -1358,8 +1429,11 @@ def main():
     env.pop("JVIDE_HUNK_DIGESTS", None)
     env.pop("JVIDE_MATCH_RANGES", None)
     env.pop("JVIDE_MATCH_LENGTHS", None)
-    if args.null and args.files_from is None:
-        parser.error("--null needs --files-from")
+    stdin_count = (input_source == "-") + path_lists.count("-")
+    if stdin_count > 1:
+        parser.error("Only one input may read stdin (-)")
+    if args.null and args.files_from is None and not path_lists:
+        parser.error("--null needs --files-from, --paths-from or --exclude-paths-from")
     if args.files_from is not None or args.git_changes or search:
         if (args.mode not in (None, "tui") or args.host or args.paths
                 or args.at is not None or args.doctor or args.setup_debug):
@@ -1367,6 +1441,7 @@ def main():
         args.mode = "tui"
         try:
             changes = matches = replay = None
+            load_path_lists(args)
             scope = FileScope(args)
             scan = GrepSearch(args, options, scope) if args.grep is not None else None
             if args.change_mode:
@@ -1455,7 +1530,7 @@ def main():
         if mode in ("tui", "terminal"):
             terminal_environment(env)
         if mode in ("here", "tui"):
-            if input_source == "-" or (args.grep is not None and sys.stdout.isatty()):
+            if stdin_count or (args.grep is not None and sys.stdout.isatty()):
                 restore_terminal_input()
             in_place(files, args.layout, env, search=search, counts=counts)
         # Never lend a new window the parent's screen or title ownership.
