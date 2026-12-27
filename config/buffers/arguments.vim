@@ -33,7 +33,8 @@ export const MATCH_GUIDE = ['F3     标记单行原匹配的精确范围', 'Ctrl
 const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-D 标记或取消当前项',
   'Ctrl-F 仅看此文件或返回', 'Ctrl-R 仅看标记项或返回', 'Ctrl-U 清除全部筛选',
   'Ctrl-B 全选或取消筛选结果', 'Ctrl-L 预览，再按带回并标记',
-  'Shift-F6 可见标记按起始行去重',
+  'Shift-F2 只保留重复行上的标记', 'Shift-F3 只保留单次标记的行',
+  'Shift-F6 可见标记按起始行去重', '以上三项只处理可见标记',
   'Shift-F9 撤销标记或选段', 'Shift-F10 重做标记或选段']
 const ACTIONS = ['Ctrl-Q 导出到 quickfix',
   'Ctrl-K 导出到位置列表', '有标记时导出所有标记项', '未标记时导出筛选结果',
@@ -233,34 +234,70 @@ def Bounds(row: dict<any>): list<number>
   return [min([anchor, row.lnum]), max([anchor, row.lnum])]
 enddef
 
-# Compare exported start lines. A backwards preview selection has its
-# moving endpoint first, a forward one has its anchor first.
-export def UniqueMarks(menu: dict<any>, focus: dict<any>): dict<any>
-  var seen: dict<dict<any>> = {}
-  var duplicates: list<dict<any>> = []
-  var keep = focus
+# An exported range starts at its lower endpoint even when a preview
+# selection was made backwards. Different files never share a group.
+def MarkKey(row: dict<any>): string
+  return string(Bounds(row)[0]) .. ':' .. row.name
+enddef
+
+export def FilterMarks(menu: dict<any>, focus: dict<any>, mode: string): dict<any>
+  if index(['first', 'repeated', 'single'], mode) < 0
+    return {error: '未知标记筛选方式'}
+  endif
+  var first: dict<dict<any>> = {}
+  var repeated: dict<bool> = {}
   for row in menu.rows
     if !row.marked
       continue
     endif
-    var key = string(Bounds(row)[0]) .. ':' .. row.name
-    if !has_key(seen, key)
-      seen[key] = row
+    var key = MarkKey(row)
+    if has_key(first, key)
+      repeated[key] = true
     else
-      if len(duplicates) == HISTORY_ROWS
-        return {error: '重复标记超过 8192 项，请先筛选'}
-      endif
-      add(duplicates, row)
-      if row is focus
-        keep = seen[key]
-      endif
+      first[key] = row
     endif
   endfor
-  if empty(duplicates)
+  # Clearing the final mark would make Ctrl-Q export all filtered rows.
+  # An empty result must therefore leave the original selection intact.
+  if mode ==# 'single' && len(first) == len(repeated)
+    return {error: '当前结果没有只出现一次的标记'}
+  elseif mode !=# 'single' && empty(repeated)
     return {error: '当前结果没有重复标记'}
   endif
-  SetMarks(menu, duplicates, false)
-  return {error: '', keep: keep}
+  var drop: list<dict<any>> = []
+  var keep = focus
+  var next: dict<any> = {}
+  var last: dict<any> = {}
+  for row in menu.rows
+    if !row.marked
+      continue
+    endif
+    var key = MarkKey(row)
+    var retain = mode ==# 'first' ? first[key] is row : get(repeated, key, false) == (mode ==# 'repeated')
+    if retain
+      last = row
+      if empty(next) && row.index >= focus.index
+        next = row
+      endif
+      continue
+    endif
+    if len(drop) == HISTORY_ROWS
+      return {error: '需取消超过 8192 项标记，请先筛选'}
+    endif
+    add(drop, row)
+    if row is focus
+      keep = mode ==# 'first' ? first[key] : {}
+    endif
+  endfor
+  if empty(drop)
+    return {error: '当前标记已符合条件'}
+  endif
+  SetMarks(menu, drop, false)
+  return {error: '', keep: !empty(keep) ? keep : empty(next) ? last : next}
+enddef
+
+export def UniqueMarks(menu: dict<any>, focus: dict<any>): dict<any>
+  return FilterMarks(menu, focus, 'first')
 enddef
 
 def SetPick(row: dict<any>, lnum: number, column: number,

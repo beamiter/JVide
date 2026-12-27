@@ -425,15 +425,17 @@ def Notice(menu: dict<any>, id: number, note: string)
   endif
 enddef
 
+const MARK_FILTERS = {'Shift-F2': 'repeated', 'Shift-F3': 'single', 'Shift-F6': 'first'}
+
 def Activate(menu: dict<any>, id: number, action: string)
   var at = line('.', id)
   var row = get(menu.rows, at - 1, {})
   if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K', 'F6'], action) >= 0
     Notice(menu, id, menu.blocked)
     return
-  elseif action ==# 'Shift-F6'
+  elseif has_key(MARK_FILTERS, action)
     if menu.args && Active(menu, id, row)
-      var result = Args.UniqueMarks(menu, row)
+      var result = Args.FilterMarks(menu, row, MARK_FILTERS[action])
       if empty(result.error)
         Update(id, menu, at, result.keep)
       else
@@ -564,6 +566,7 @@ def Activate(menu: dict<any>, id: number, action: string)
 enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
+  "\<S-F2>": 'Shift-F2', "\<F14>": 'Shift-F2', "\<S-F3>": 'Shift-F3', "\<F15>": 'Shift-F3',
   "\<S-F6>": 'Shift-F6', "\<F18>": 'Shift-F6',
   "\<S-F9>": 'Shift-F9', "\<S-F10>": 'Shift-F10', "\<F21>": 'Shift-F9', "\<F22>": 'Shift-F10',
   "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3', "\<F4>": 'F4', "\<F5>": 'F5',
