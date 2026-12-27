@@ -232,6 +232,42 @@ and rebuild all services together.
         additions and removals must also fit in one 4 MiB history step.
         A failed transfer leaves marks, history and registers intact.
 
+                                          *:SimpleTreeMarkArgs*
+                                          *:SimpleTreeMarkIntersectArgs*
+                                          *:SimpleTreeMarkSubtractArgs*
+:SimpleTreeMarkArgs[!]
+:SimpleTreeMarkIntersectArgs
+:SimpleTreeMarkSubtractArgs
+        Use the invoking window's |arglist|. In the tree this is the
+        tree window's own list, including any |:arglocal| changes. Run
+        the command from an editor to use that editor's local list.
+        A tree must already be open in this tab.
+
+        MarkArgs adds the files. Use ! to replace all marks with them.
+        MarkIntersectArgs keeps only marks also in the list. A valid
+        list with no overlap clears all marks. MarkSubtractArgs removes
+        the listed files from the marks. Use gU or gR for the entire
+        change. The argument list, position, view, tree filter, quickfix
+        and registers stay intact.
+
+        Each entry in |argv()| must match a normal local file buffer.
+        Unloaded buffers work. The command uses their absolute names
+        and merges duplicate paths. Only readable regular files below
+        the root qualify. Missing files, directories, symlinks, remote
+        workspaces and empty lists cancel the batch. The path and undo
+        limits of |:SimpleTreeMarkRegister| apply.
+
+        After |:bwipeout| a relative argument can outlive its buffer.
+        Without a matching buffer the command rejects the list. If you
+        change directory and use |:badd| to add a namesake there, that
+        relative entry now refers to the new file, as with |:argument|.
+        Use absolute arguments to preserve identity across such changes.
+
+                                          *simpletree#MarkArgs()*
+simpletree#MarkArgs([{mode}])
+        Accept the same modes and return a boolean as described for
+        |simpletree#MarkPaths()|.
+
                                                 *simpletree#MarkPaths()*
 simpletree#MarkPaths({paths} [, {mode}])
         Give the tree in this tab a nonempty List of absolute paths.
@@ -1350,6 +1386,13 @@ simpletree#ExternalMarkedPaths()
         The marked set (<Space>, gm) as a fresh list sorted by path; [] when
         nothing is marked.  Marks belong to the tree session, not to a tab
         page.
+
+                                        *simpletree#ValidateMarkedFiles()*
+simpletree#ValidateMarkedFiles({paths})
+        Check a nonempty list of absolute paths against the tree in this
+        tab. Return true only if every path is still marked and refers to
+        a readable regular file within the root. Other marks are ignored.
+        This check leaves the tree and the input list unchanged.
 
                                         *simpletree#MarkedCount()*
 simpletree#MarkedCount()

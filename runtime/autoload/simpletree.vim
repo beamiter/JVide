@@ -8204,10 +8204,8 @@ def ResultFiles(location: bool, limit: number = 0): dict<bool>
   return paths
 enddef
 
-# Git's existing decorations are directory aggregates and cannot distinguish a
-# partly staged file. Ask for one fresh snapshot without locking the index.
-def LocalGitTree(buf: number): bool
-  return s_root_opts.git && empty(get(g:, 'simpleremote_workspace', {}))
+def LocalTreeBuffer(buf: number): bool
+  return empty(get(g:, 'simpleremote_workspace', {}))
     && empty(get(g:, 'vimrc_remote_workspace', {}))
     && get(g:, 'simpleremote_status', '') !~# '^connecting '
     && bufname(buf) !~# '^\a[[:alnum:]+.-]*://'
@@ -8216,6 +8214,12 @@ def LocalGitTree(buf: number): bool
     && empty(getbufvar(buf, 'vimrc_remote', {}))
     && empty(getbufvar(buf, 'vimrc_remote_read', {}))
     && empty(getbufvar(buf, 'vimrc_remote_deferred', {}))
+enddef
+
+# Git's existing decorations are directory aggregates and cannot distinguish a
+# partly staged file. Ask for one fresh snapshot without locking the index.
+def LocalGitTree(buf: number): bool
+  return s_root_opts.git && LocalTreeBuffer(buf)
 enddef
 
 def CancelGitFilter()
@@ -8516,7 +8520,8 @@ enddef
 
 # Validate the entire transfer before writing a register or changing marks.
 # Apply the history budget here too, so one import is always undoable.
-def CheckedMarkPaths(rows: list<string>, prefix: string, absolute_only: bool = false): list<string>
+def CheckedMarkPaths(rows: list<string>, prefix: string, absolute_only: bool = false,
+    files_only: bool = false): list<string>
   if empty(rows) || len(rows) > MARK_LIST_ROWS
     echo '[SimpleTree] expected 1 to 50000 paths'
     return []
@@ -8531,9 +8536,10 @@ def CheckedMarkPaths(rows: list<string>, prefix: string, absolute_only: bool = f
     if directory
       path = strpart(path, 0, strlen(path) - 1)
     endif
-    if path ==# '' || (!has_key(seen, path) && !EligibleTreePath(path, parents, true))
+    if path ==# '' || (!has_key(seen, path) && !EligibleTreePath(path, parents, !files_only))
         || (directory && !isdirectory(path))
-      echo printf('[SimpleTree] path %d must name a readable file or directory below the tree root', i + 1)
+      echo printf('[SimpleTree] path %d must name a readable %s below the tree root',
+        i + 1, files_only ? 'file' : 'file or directory')
       return []
     endif
     if !has_key(seen, path)
@@ -8577,12 +8583,13 @@ export def YankMarked(register: string = '', absolute: bool = false): bool
   return false
 enddef
 
-def ImportMarkRows(rows: list<string>, mode: string, absolute_only: bool = false): bool
+def ImportMarkRows(rows: list<string>, mode: string, absolute_only: bool = false,
+    files_only: bool = false): bool
   if index(['add', 'replace', 'intersect', 'subtract'], mode) < 0
     echo '[SimpleTree] unknown mark operation'
     return false
   endif
-  var paths = CheckedMarkPaths(rows, TreePathPrefix(), absolute_only)
+  var paths = CheckedMarkPaths(rows, TreePathPrefix(), absolute_only, files_only)
   if empty(paths)
     return false
   endif
@@ -8636,6 +8643,49 @@ export def MarkPaths(paths: list<string>, mode: string = 'add'): bool
     return false
   endif
   return ImportMarkRows(paths, mode, true)
+enddef
+
+export def MarkArgs(mode: string = 'add'): bool
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
+  if argc() < 1 || argc() > MARK_LIST_ROWS
+    echo '[SimpleTree] expected 1 to 50000 arguments in this window'
+    return false
+  endif
+  # Each live argument uses the buffer's displayed name, even for an
+  # unloaded file. Look up that exact name and take its absolute identity.
+  # A wiped argument can retain a relative spelling from an earlier cwd.
+  # Expanding it here could silently mark a different file with that name.
+  var args: list<string> = argv()
+  var names: dict<string> = {}
+  for name in args
+    names[name] = ''
+  endfor
+  var pending = len(names)
+  for info in getbufinfo()
+    var name = bufname(info.bufnr)
+    if !has_key(names, name) || names[name] !=# ''
+      continue
+    endif
+    if info.name ==# '' || getbufvar(info.bufnr, '&buftype') !=# '' || !LocalTreeBuffer(info.bufnr)
+      echo '[SimpleTree] expected ordinary local files in this argument list'
+      return false
+    endif
+    names[name] = info.name
+    pending -= 1
+    if pending == 0
+      break
+    endif
+  endfor
+  if pending > 0
+    echo '[SimpleTree] an argument no longer has a matching buffer'
+    return false
+  endif
+  # Preserve argument order for validation errors. The shared importer
+  # coalesces duplicate paths before computing the undo cost.
+  return ImportMarkRows(mapnew(args, (_, name) => names[name]), mode, true, true)
 enddef
 
 export def MarkRegister(register: string = '', mode: string = 'add'): bool
@@ -9062,6 +9112,21 @@ enddef
 # The marked set (<Space>/gm), sorted by path.  A fresh list; [] without marks.
 export def ExternalMarkedPaths(): list<string>
   return MarkedPaths()
+enddef
+
+# Validate only the rows another picker intends to use. Unrelated marks
+# (including directories) should not block a file-only action.
+export def ValidateMarkedFiles(paths: list<string>): bool
+  if empty(paths) || !s_open || s_root ==# '' || s_bufnr <= 0 || bufwinid(s_bufnr) <= 0
+    return false
+  endif
+  var parents: dict<bool> = {}
+  for path in paths
+    if !IsMarked(path) || !EligibleTreePath(path, parents)
+      return false
+    endif
+  endfor
+  return true
 enddef
 
 # For menus and status displays: count marks without copying or sorting paths.
