@@ -24,11 +24,20 @@ def ArgumentMarkHistory()
   var b = TMP .. '/b'
   var rows = Args.Rows([a, a, b, b, a])
   var menu: dict<any> = {rows: rows, marked: 0}
+  var summary = Args.ExportSummary(menu)
+  assert_equal(['筛选结果  5 项', '文件      2 个', '起始位置  2 处',
+    '起始行    2 行', '重复行    2 行', '精确匹配  0 项', '整行选段  0 项'], summary[: 6])
+  assert_match('^3 项 .*a$', summary[7])
+  assert_match('^2 项 .*b$', summary[8])
+  menu.all = rows
   Args.Toggle(menu, rows[0], true)
   var lines = ['one', 'two', 'three']
   Args.Pick(menu, rows[0], 1, 1, {anchor: 3, anchor_column: 1, lines: lines})
   Args.Pick(menu, rows[2], 3, 1, {anchor: 1, anchor_column: 1, lines: lines})
   menu.rows = rows[: 3]
+  summary = Args.ExportSummary(menu)
+  assert_equal(['已标记    5 项', '其中隐藏  1 项', '文件      2 个', '起始位置  2 处'], summary[: 3])
+  assert_equal(['精确匹配  0 项', '整行选段  2 项'], summary[6 : 7])
   var result = Args.UniqueMarks(menu, rows[1])
   assert_equal('', result.error)
   assert_true(result.keep is rows[0])
@@ -297,6 +306,10 @@ writefile(['vim9script', 'export def MarkedCount(): number',
   'export def FilterRevision(): number', "  return get(g:, 'filter_revision', 0)", 'enddef',
   'export def MarkRevision(): number', "  return get(g:, 'mark_revision', 0)", 'enddef',
   'export def CanMarkFilter(): bool', "  return get(g:, 'can_mark_filter', false)", 'enddef',
+  'export def YankFilter(reg: string, absolute: bool): bool',
+  '  g:copied_paths = [reg, absolute]', "  return !get(g:, 'export_failed', false)", 'enddef',
+  'export def FilteredQuickfix(): bool', '  g:exported_files = true',
+  "  return !get(g:, 'export_failed', false)", 'enddef',
   'export def MarkFilter(mode: string): bool', '  g:marked_filter = mode',
   "  return !get(g:, 'mark_failed', false)", 'enddef',
   'export def CombineFilters(mode: string): bool', '  g:filter_action = mode',
@@ -546,8 +559,11 @@ command! SimpleTreeFilterBack g:filter_action = 'back'
 command! SimpleTreeFilterForward g:filter_action = 'forward'
 command! -nargs=1 SimpleTreeFilterCombine g:filter_action = <q-args>
 command! -nargs=? SimpleTreeMarkFilter g:marked_filter = <q-args>
+command! -bang -nargs=? SimpleTreeYankFilter echo 'copy filter'
+command! SimpleTreeFilteredQuickfix echo 'export filter'
 g:can_mark_filter = true
 assert_false(Has('tree_mark_filter_replace'))
+assert_false(Has('tree_filter_copy'))
 g:can_mark_filter = false
 g:combine_filters = true
 assert_false(Has('tree_filter_union'))
@@ -592,6 +608,8 @@ new
 setlocal buftype=nofile filetype=simpletree
 var tree_window = win_getid()
 assert_false(Has('tree_mark_filter_add'))
+assert_false(Has('tree_filter_copy_absolute'))
+assert_false(Has('tree_filter_export'))
 g:can_mark_filter = true
 for mode in ['add', 'replace', 'intersect', 'subtract', 'xor']
   assert_true(Has('tree_mark_filter_' .. mode))
@@ -626,6 +644,16 @@ g:tree_marks = 0
 assert_false(Has('tree_mark_filter_intersect'))
 assert_false(Has('tree_mark_filter_subtract'))
 assert_true(Has('tree_mark_filter_xor'))
+assert_true(g:VimrcWorkbenchAction('simple_tree_filter_copy'))
+assert_equal(['', false], g:copied_paths)
+assert_true(g:VimrcWorkbenchAction('simple_tree_filter_copy_absolute'))
+assert_equal(['', true], g:copied_paths)
+assert_true(g:VimrcWorkbenchAction('simple_tree_filter_export'))
+assert_true(g:exported_files)
+g:export_failed = true
+assert_false(g:VimrcWorkbenchAction('simple_tree_filter_copy'))
+assert_false(g:VimrcWorkbenchAction('simple_tree_filter_export'))
+unlet g:export_failed
 assert_false(Has('tree_replace_args'))
 assert_false(Has('tree_filter_args'))
 arglocal
@@ -748,6 +776,15 @@ assert_equal('original', g:marked_filter)
 VimrcActions simple_tree_mark_filter_xor
 feedkeys("\<CR>", 'xt')
 assert_equal('xor', g:marked_filter)
+g:exported_files = false
+VimrcActions simple_tree_filter_export
+g:filter_revision += 1
+feedkeys("\<CR>", 'xt')
+assert_false(g:exported_files)
+VimrcActions simple_tree_filter_export
+g:mark_revision += 1
+feedkeys("\<CR>", 'xt')
+assert_true(g:exported_files, 'an unrelated mark change does not replace the filtered paths')
 VimrcAction simple_tree_filter_marked
 assert_equal('marked', g:filter_source)
 assert_true(Has('tree_clear_filter'))

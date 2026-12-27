@@ -375,9 +375,9 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return TreeVisible() && Boolean(Cached('simpletree#CanFilterForward'))
   elseif scope ==# 'tree-filter-combine'
     return TreeVisible() && Boolean(Cached('simpletree#CanCombineFilters'))
-  elseif scope ==# 'tree-mark-filter' || scope ==# 'tree-mark-filter-existing'
+  elseif scope ==# 'tree-path-filter' || scope ==# 'tree-mark-filter-existing'
     return TreeVisible() && Boolean(Cached('simpletree#CanMarkFilter'))
-      && (scope ==# 'tree-mark-filter' || Count(Cached('simpletree#MarkedCount')) > 0)
+      && (scope ==# 'tree-path-filter' || Count(Cached('simpletree#MarkedCount')) > 0)
   elseif scope ==# 'tree-quickfix' || scope ==# 'tree-locations'
     return get(scope ==# 'tree-quickfix' ? getqflist({size: 0}) : getloclist(0, {size: 0}), 'size', 0) > 0 && TreeVisible()
   elseif scope ==# 'tree-git'
@@ -998,6 +998,14 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
         endif
       elseif entry.command ==# 'SimpleTreeMarkFilter'
         if !call('simpletree#MarkFilter', [entry.argument])
+          return false
+        endif
+      elseif entry.command ==# 'SimpleTreeYankFilter'
+        if !call('simpletree#YankFilter', ['', get(entry, 'bang', '') ==# '!'])
+          return false
+        endif
+      elseif entry.command ==# 'SimpleTreeFilteredQuickfix'
+        if !call('simpletree#FilteredQuickfix', [])
           return false
         endif
       elseif entry.scope ==# 'merge'
