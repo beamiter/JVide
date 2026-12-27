@@ -196,6 +196,9 @@ COMMANDS                                                   *simplegit-commands*
   files in untracked directories. A tracked buffer edited only in Vim also
   qualifies. Search reads each file in full from the working tree or its
   loaded buffer, including hidden edits. A rename contributes its new path.
+  For UTF-8 files on disk, only an initial BOM is removed. Interior U+FEFF
+  characters and CR bytes in mixed LF/CRLF files remain part of the text,
+  keeping byte columns consistent with Vim's default file detection.
   Deleted files, symlinks, special files and files with NUL bytes are skipped.
   Rebuild the daemon with :JVideBuild for the changed_search capability.
 

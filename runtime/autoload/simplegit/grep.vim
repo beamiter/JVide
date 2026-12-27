@@ -57,6 +57,32 @@ def Capture(text: string, pattern: string, literal: bool, first: number, last: n
   return {vimrc_grep: true, line: text, matches: spans}
 enddef
 
+# Vim's text-mode readfile() strips *every* UTF-8 BOM, even one embedded
+# in a line. It also drops all CR bytes before each LF in a mixed file.
+# Match the buffer that will open for a jump or a SimpleMulti import.
+export def DiskLines(path: string, limit: number): list<string>
+  # Allow one excess line and the extra empty string after a final LF.
+  var lines = readfile(path, 'b', limit + 2)
+  if empty(lines) || len(lines) > limit + 1
+    return lines
+  endif
+  if stridx(lines[0], "\ufeff") == 0
+    lines[0] = strpart(lines[0], 3)
+  endif
+  if len(lines) > 1 && lines[0] =~# '\r$' && match(lines, '\n') < 0
+    # Splitting on CRLF can only preserve the count when every LF is
+    # preceded by CR. Exclude embedded NUL bytes before rejoining lines.
+    var dos = split(join(lines, "\n"), '\r\n', true)
+    if len(dos) == len(lines)
+      lines = dos
+    endif
+  endif
+  if lines[-1] ==# ''
+    remove(lines, -1)
+  endif
+  return lines
+enddef
+
 def ReadLines(path: string, buffer: list<number>, budget: dict<number>): list<string>
   var lines: list<string>
   if !empty(buffer)
@@ -65,12 +91,10 @@ def ReadLines(path: string, buffer: list<number>, budget: dict<number>): list<st
     endif
     for start in range(1, buffer[2], 256)
       var batch = getbufline(buffer[0], start, start + 255)
-      for text in batch
-        budget.bytes -= strlen(text) + 1
-        if budget.bytes < 0
-          throw 'more than 16 MiB of text'
-        endif
-      endfor
+      budget.bytes -= strlen(join(batch, '')) + len(batch)
+      if budget.bytes < 0
+        throw 'more than 16 MiB of text'
+      endif
       extend(lines, batch)
     endfor
   else
@@ -79,7 +103,7 @@ def ReadLines(path: string, buffer: list<number>, budget: dict<number>): list<st
       throw 'more than 16 MiB of text'
     endif
     budget.bytes -= size
-    lines = readfile(path, '', budget.lines + 1)
+    lines = DiskLines(path, budget.lines)
   endif
   budget.lines -= len(lines)
   if budget.lines < 0
@@ -122,17 +146,39 @@ export def Collect(repo: string, entries: list<any>, pattern: string, literal: b
       skipped += 1
       continue
     endif
-    var lnum = 0
-    for text in lines
-      lnum += 1
-      var start = literal ? stridx(text, pattern) : match(text, pattern)
-      if start < 0
-        continue
+    var next = 0
+    while next < len(lines)
+      var start: number
+      var stop: number
+      if literal
+        # Skip whole batches, then check candidate lines individually.
+        # A literal spanning a join must never produce a result.
+        if next % 256 == 0 && stridx(join(lines[next : next + 255], ''), pattern) < 0
+          next += 256
+          continue
+        endif
+        start = stridx(lines[next], pattern)
+        next += 1
+        if start < 0
+          continue
+        endif
+        stop = start + strlen(pattern)
+      else
+        # Native list matching compiles the Vim expression once per
+        # matching line, rather than once per line scanned.
+        var hit = matchstrpos(lines, pattern, next)
+        if hit[1] < 0
+          break
+        endif
+        next = hit[1] + 1
+        start = hit[2]
+        stop = hit[3]
       endif
       if len(rows) >= 2000
         throw 'more than 2000 matching lines. Narrow the pattern'
       endif
-      var stop = literal ? start + strlen(pattern) : matchend(text, pattern)
+      var lnum = next
+      var text = lines[lnum - 1]
       var row: dict<any> = {lnum: lnum, end_lnum: lnum, col: start + 1, end_col: stop + 1,
         text: strlen(text) <= 4096 ? text : strcharpart(text, 0, 256),
         user_data: Capture(text, pattern, literal, start, stop)}
@@ -142,7 +188,7 @@ export def Collect(repo: string, entries: list<any>, pattern: string, literal: b
         row.bufnr = buffer[0]
       endif
       add(rows, row)
-    endfor
+    endwhile
   endfor
   return {items: rows, skipped: skipped}
 enddef

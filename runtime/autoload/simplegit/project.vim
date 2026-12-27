@@ -72,7 +72,7 @@ export def Next(state: dict<any>): dict<any>
     if index(bytes, 0) >= 0
       continue
     endif
-    var lines = readfile(path, '', 250001)
+    var lines = simplegit#grep#DiskLines(path, 250000)
     if len(lines) > 250000
       throw 'more than 250000 lines in one file'
     endif
