@@ -13,6 +13,7 @@
     rg --json 'TODO|FIXME' src | jvide --rg-json -
     jvide --rg-json matches.jsonl --path src --exclude-path src/generated
     jvide --git-changes
+    jvide --git-changes --staged --path src
     jvide --git-changes --include-untracked --path src
     jvide --git-changes --unstaged --path src --exclude-path src/generated
     jvide --git-changes --base HEAD~1
@@ -44,10 +45,14 @@ Git changes use worktree line numbers across the whole repository,
 including staged edits. Deletions point to a surviving adjacent line.
 The default base is HEAD, or the empty tree before the first commit.
 Use --base REV for a commit, branch or tag. Add --merge-base to start
-at the common ancestor of HEAD and REV. Both compare to the worktree.
-Use --unstaged to compare the index to the worktree, skipping unresolved
-conflicts. Omit --base and --merge-base in this mode.
-Add --include-untracked to any comparison to append non-ignored new
+at the common ancestor of HEAD and REV.
+Use --staged to compare the base to the index. Positions are mapped to
+the worktree and verified on disk. If unstaged edits overlap a staged
+hunk or the file differs from Git's view, narrow the paths or use the
+default comparison. Selected files must total at most 64 MiB on disk.
+Use --unstaged to compare the index to the worktree. Omit --base and
+--merge-base in this mode. Both index modes skip unresolved conflicts.
+Add --include-untracked without --staged to append non-ignored new
 UTF-8 text files as whole-file hunks. Empty files and symlinks are
 skipped. The untracked scan has a separate 64 MiB read limit.
 For both Git and ripgrep, repeat --path to include literal files or
@@ -60,7 +65,8 @@ to move between groups of consecutive arguments for the same file.
 In supported local previews, use H to select a Git hunk or the lines
 of a ripgrep match, V to select lines and M to copy Markdown. CTRL-L
 returns the range to :JVideArgs. There, CTRL-J searches code within the
-filtered results, CTRL-S selects hunks or matches and CTRL-O includes
+filtered results. F2 marks the first occurrence of the first search term
+in each result. CTRL-S selects hunks or matches and CTRL-O includes
 three lines of context on either side.
 CTRL-Y copies marked excerpts in argument order, combining overlapping
 batch selections.
@@ -78,9 +84,11 @@ import stat
 import subprocess
 import sys
 import venv
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Timer
+from time import monotonic
 
 ROOT = Path(__file__).resolve().parents[1]
 HOSTS = ("forge", "anvil", "ember", "frost", "aether")
@@ -279,13 +287,23 @@ def git_paths(root, values, option):
     return paths
 
 
-def git_lines(stream, command):
-    remaining = 64 * 1024 * 1024
-    while line := stream.readline(remaining + 1):
-        remaining -= len(line)
-        if remaining < 0:
-            raise ValueError(f"--git-changes {command} exceeds 64 MiB")
-        yield line
+class GitBudget:
+    # Both passes of a staged comparison share the original diff limits.
+    def __init__(self):
+        self.remaining = 64 * 1024 * 1024
+        self.deadline = monotonic() + 20
+
+    def lines(self, stream, command):
+        while line := stream.readline(self.remaining + 1):
+            self.remaining -= len(line)
+            if self.remaining < 0:
+                raise ValueError(f"--git-changes {command} exceeds 64 MiB")
+            yield line
+
+
+def git_line(line, row):
+    text = line.removesuffix(b"\n").removesuffix(b"\r")
+    return text.removeprefix(codecs.BOM_UTF8) if row == 1 else text
 
 
 def git_digest(lines, row, count):
@@ -298,10 +316,7 @@ def git_digest(lines, row, count):
             continue
         if not line.startswith(b">"):
             raise ValueError("Incomplete Git hunk")
-        text = line[1:].removesuffix(b"\n").removesuffix(b"\r")
-        if row == 1:
-            text = text.removeprefix(codecs.BOM_UTF8)
-        digest.update(text)
+        digest.update(git_line(line[1:], row))
         digest.update(b"\n")
         row += 1
         count -= 1
@@ -315,7 +330,12 @@ def git_name(name):
     return Path(os.fsdecode(name))
 
 
-def git_path(name, root, paths, excluded):
+def staged_error(path):
+    return ValueError(f"--staged cannot map {path} to the worktree; "
+                      "exclude this path or run --git-changes without --staged")
+
+
+def git_path(name, root, paths, excluded, staged=False):
     relative = git_name(name)
     if relative.is_absolute() or ".." in relative.parts:
         raise ValueError("Unexpected path from Git")
@@ -324,12 +344,14 @@ def git_path(name, root, paths, excluded):
         if (paths and paths.isdisjoint(names)) or not excluded.isdisjoint(names):
             return None
     path, _ = location(str(root / relative), literal=True)
+    if staged and (not path.is_file() or path.resolve() != path):
+        raise staged_error(path)
     if path.is_symlink() or not path.is_file():
         return None
     return path
 
 
-def git_hunks(lines, root, paths, excluded):
+def git_ranges(lines, root, paths, excluded, *, staged=False, blobs=None):
     # Filter destination names after rename detection. A pathspec for the
     # new name alone would make a moved file look like a full addition.
     path = None
@@ -340,20 +362,114 @@ def git_hunks(lines, root, paths, excluded):
             # and may contain lines that look like ordinary +++ headers.
             ordinary = line.startswith(b"diff --git ")
             path = None
+            ids = None
+        elif staged and line.startswith((b"index ", b"new file mode ", b"new mode ")) and line.endswith(b" 120000\n"):
+            # Even when an unstaged edit replaced an indexed symlink with
+            # ordinary text, its staged target is not a source-code hunk.
+            ordinary = False
+        elif ordinary and blobs is not None and line.startswith(b"index "):
+            ids = re.match(rb"index ([0-9a-f]+)\.\.([0-9a-f]+)", line)
         elif ordinary and line.startswith(b"+++ "):
             # Git adds a tab for names with spaces.
             name = line[4:].removesuffix(b"\n").removesuffix(b"\t")
-            path = None if name == b"/dev/null" else git_path(name, root, paths, excluded)
+            path = None if name == b"/dev/null" else git_path(name, root, paths, excluded, staged)
+            if path and blobs is not None:
+                # Only an actual text patch can update a staged target.
+                # Its old side must be the index we just compared.
+                if not ids or (not staged and blobs.get(path) != ids[1]):
+                    raise staged_error(path)
+                blobs[path] = ids[2]
         elif path and line.startswith(b"@@ "):
-            hunk = re.match(rb"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+            hunk = re.match(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
             if not hunk:
                 raise ValueError("Unexpected Git hunk header")
-            # Like SimpleGit, anchor pure deletions on the preceding line.
-            row = max(1, int(hunk[1]))
-            count = int(hunk[2] or 1)
-            if row + max(count, 1) - 1 > 2147483647:
+            # Zero-based half-open ranges. Git already uses the preceding
+            # line (possibly 0) as the position for an empty side.
+            removed, added = int(hunk[2] or 1), int(hunk[4] or 1)
+            old, new = int(hunk[1]) - bool(removed), int(hunk[3]) - bool(added)
+            if min(old, new) < 0 or new + added > 2147483647:
                 raise ValueError("Git hunk exceeds Vim's line range")
-            yield path, row, count, git_digest(lines, row, count)
+            yield path, old, removed, new, added
+
+
+def git_hunks(lines, root, paths, excluded, blobs):
+    for path, _, _, start, count in git_ranges(lines, root, paths, excluded, staged=blobs is not None, blobs=blobs):
+        row = start + bool(count)
+        yield path, row, count, git_digest(lines, row, count)
+
+
+def map_staged(hunks, changes, root, blobs):
+    # Advance once through each path's staged and unstaged hunks, even when
+    # the two patches list paths in a different order. Only untouched runs
+    # can move as a unit. A deletion needs an unambiguous boundary too.
+    pending = {}
+    for i, (path, *_) in enumerate(hunks):
+        pending.setdefault(path, deque()).append(i)
+    shifts = {}
+    selected = {path.relative_to(root) for path in pending}
+    for path, old, removed, new, added in git_ranges(changes, root, selected, set(), blobs=blobs):
+        indices = pending[path]
+        while indices:
+            _, row, count, digest = hunks[indices[0]]
+            start = row - bool(count)
+            if not count and old <= start <= old + removed:
+                raise staged_error(path)
+            if old + removed <= start:
+                break
+            if start + count > old:
+                raise staged_error(path)
+            hunks[indices.popleft()] = path, row + new - old, count, digest
+        shifts[path] = new + added - old - removed
+    for path, shift in shifts.items():
+        for i in pending[path]:
+            _, row, count, digest = hunks[i]
+            hunks[i] = path, row + shift, count, digest
+
+
+def open_regular(path, flags):
+    # A symlink or FIFO may have replaced a file since Git inspected it.
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
+def disk_blob(stream, size, oid, normalize=False):
+    # Git hashes the length before the contents. Count CRLF pairs on the
+    # raw pass so a checkout with automatic EOL conversion can be verified
+    # in bounded space, without a second Git process or running any filter.
+    digest = hashlib.new("sha256" if len(oid) == 64 else "sha1", usedforsecurity=False)
+    digest.update(f"blob {size}\0".encode())
+    pairs = 0
+    while block := stream.read(65536):
+        if block.endswith(b"\r") and stream.peek(1).startswith(b"\n"):
+            block += stream.read(1)
+        if normalize:
+            block = block.replace(b"\r\n", b"\n")
+        else:
+            pairs += block.count(b"\r\n")
+        size -= len(block)
+        if size < 0 or b"\0" in block:
+            return False, 0
+        digest.update(block)
+    return size == 0 and digest.hexdigest().encode() == oid, pairs
+
+
+def verify_staged(blobs):
+    # Hunk checks alone cannot detect hidden shifts across repeated lines
+    # or pure deletions. Verify the entire file, including the final byte.
+    remaining = 64 * 1024 * 1024
+    for path, oid in blobs.items():
+        with open(path, "rb", opener=open_regular) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise staged_error(path)
+            remaining -= info.st_size
+            if remaining < 0:
+                raise ValueError("--staged verification exceeds 64 MiB, narrow the paths")
+            matches, pairs = disk_blob(stream, info.st_size, oid)
+            if not matches and pairs:
+                stream.seek(0)
+                matches, _ = disk_blob(stream, info.st_size - pairs, oid, normalize=True)
+            if not matches:
+                raise staged_error(path)
 
 
 def untracked_hunk(stream, remaining):
@@ -385,16 +501,12 @@ def untracked_hunk(stream, remaining):
 
 
 def git_untracked(names, root, paths, excluded):
-    def opener(path, flags):
-        # A symlink or FIFO may have replaced a file since ls-files ran.
-        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-
     remaining = 64 * 1024 * 1024
     for name in names:
         path = git_path(name.removesuffix(b"\n"), root, paths, excluded)
         if not path:
             continue
-        with open(path, "rb", opener=opener) as stream:
+        with open(path, "rb", opener=open_regular) as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 continue
             try:
@@ -432,14 +544,16 @@ def git_base(git, revision, merge):
 
 
 @contextmanager
-def git_output(command):
+def git_output(command, budget=None):
     env = os.environ.copy()
     env.pop("GIT_DIFF_OPTS", None)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    budget = budget or GitBudget()
     with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
-        timer = Timer(20, proc.kill)
+        timer = Timer(budget.deadline - monotonic(), proc.kill)
         timer.start()
         try:
-            yield git_lines(proc.stdout, command[1])
+            yield budget.lines(proc.stdout, command[1])
             if proc.wait():
                 raise ValueError(f"--git-changes {command[1]} failed or timed out")
         finally:
@@ -448,7 +562,7 @@ def git_output(command):
                 proc.kill()
 
 
-def git_changes(revision, merge, paths, exclude_paths, unstaged, include_untracked):
+def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include_untracked):
     git = shutil.which("git")
     if not git:
         raise ValueError("--git-changes needs Git on PATH")
@@ -474,32 +588,41 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged, include_untrack
                 _, name = line.removesuffix(b"\n").split(b"\t", 1)
                 excluded.add(git_name(name))
 
-    files, counts, digests = [], [], []
+    hunks = []
 
-    def collect(hunks):
-        for path, row, count, digest in hunks:
-            if len(files) >= 5000:
+    def collect(items):
+        for hunk in items:
+            if len(hunks) >= 5000:
                 raise ValueError("--git-changes found more than 5000 locations")
-            files.append((path, (row, 1)))
-            counts.append(count)
-            digests.append(digest)
+            hunks.append(hunk)
 
     # Request root-relative paths without changing how Git resolves GIT_DIR.
     # Keep added lines (including "++ path") distinct from +++ headers.
     # Text conversion or extra context would shift the worktree coordinates.
     command = [git, "diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color", "--no-prefix",
-               "--output-indicator-new=>", "-U0", "--inter-hunk-context=0", "--find-renames",
-               "--ignore-submodules=all", "--diff-filter=ACMRT", *base, "--"]
-    with git_output(command) as diff:
-        collect(git_hunks(diff, root, selected, excluded))
+               "--output-indicator-new=>", "-U0", "--inter-hunk-context=0",
+               "--ignore-submodules=all", "--diff-filter=ACMRT"]
+    budget = GitBudget()
+    blobs = {} if staged else None
+    if staged:
+        command.append("--full-index")
+        base.insert(0, "--cached")
+    with git_output([*command, "--find-renames", *base, "--"], budget) as diff:
+        collect(git_hunks(diff, root, selected, excluded, blobs))
+    if staged and hunks:
+        with git_output([*command, "--no-renames", "--"], budget) as changes:
+            map_staged(hunks, changes, root, blobs)
+        verify_staged(blobs)
     if include_untracked:
         command = [git, "ls-files", "--others", "--exclude-standard", "--full-name", "--", str(root)]
         with git_output(command) as names:
             collect(git_untracked(names, root, selected, excluded))
-    if not files:
+    if not hunks:
         kind = "text" if include_untracked else "tracked text"
         raise ValueError(f"--git-changes found no {kind} changes to open")
-    return files, counts, "".join(digests)
+    # Like SimpleGit, anchor pure deletions on the preceding line.
+    files = [(path, (max(1, row), 1)) for path, row, _, _ in hunks]
+    return files, [h[2] for h in hunks], "".join(h[3] for h in hunks)
 
 
 def restore_terminal_input():
@@ -678,8 +801,9 @@ def main():
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
     sources.add_argument("--git-changes", action="store_true",
                          help="open tracked worktree changes relative to HEAD by default (implies --tui)")
-    parser.add_argument("--unstaged", action="store_true",
-                        help="compare --git-changes against the index")
+    index = parser.add_mutually_exclusive_group()
+    index.add_argument("--unstaged", action="store_true", help="compare --git-changes against the index")
+    index.add_argument("--staged", action="store_true", help="review only changes staged in the index")
     parser.add_argument("--include-untracked", action="store_true",
                         help="append non-ignored untracked text files to --git-changes")
     parser.add_argument("--base", metavar="REV", action="append",
@@ -697,12 +821,14 @@ def main():
     utilities.add_argument("--setup-debug", action="store_true", help="install debugpy in JVide's target directory")
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
-    if (args.unstaged or args.include_untracked or args.base or args.merge_base) and not args.git_changes:
-        parser.error("--unstaged, --include-untracked, --base and --merge-base require --git-changes")
+    if (args.unstaged or args.staged or args.include_untracked or args.base or args.merge_base) and not args.git_changes:
+        parser.error("--staged, --unstaged, --include-untracked, --base and --merge-base require --git-changes")
     if (args.include_path or args.exclude_path) and not args.git_changes and args.rg_json is None:
         parser.error("--path and --exclude-path require --git-changes or --rg-json")
     if args.unstaged and (args.base or args.merge_base):
         parser.error("--unstaged cannot be combined with --base or --merge-base")
+    if args.staged and args.include_untracked:
+        parser.error("--staged cannot be combined with --include-untracked")
     if args.merge_base and not args.base:
         parser.error("--merge-base requires --base REV")
     revision = args.base[0] if args.base else None
@@ -725,7 +851,8 @@ def main():
         try:
             if args.git_changes:
                 files, counts, env["JVIDE_HUNK_DIGESTS"] = git_changes(
-                    revision, args.merge_base, args.include_path, args.exclude_path, args.unstaged, args.include_untracked)
+                    revision, args.merge_base, args.include_path, args.exclude_path,
+                    args.unstaged, args.staged, args.include_untracked)
             else:
                 with nullcontext(sys.stdin.buffer) if input_source == "-" else open(input_source, "rb") as stream:
                     if args.rg_json is not None:

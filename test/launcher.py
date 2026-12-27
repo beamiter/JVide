@@ -458,6 +458,9 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertIn("no tracked text", self.invoke("--git-changes", "--exclude-path", renamed, ok=False))
         argv, _, _ = self.invoke("--git-changes", "--unstaged", "--exclude-path", self.source)
         self.assertEqual(argv[4:], ["+call JVideOpenMatches([[17,1]], 0, [1])", "--", str(renamed)])
+        argv, _, env = self.invoke("--git-changes", "--staged", "--path", renamed, "--exclude-path", self.source)
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[2,1]], 0, [3])", "--", str(renamed)])
+        self.assertEqual(env["JVIDE_HUNK_DIGESTS"], hashlib.sha256("".join(lines[1:4]).encode()).hexdigest()[:16])
         self.assertFalse((root / "BAD").exists())
 
     def test_git_changes_deletion_anchors_and_non_text_changes(self):
@@ -488,6 +491,99 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             "+call JVideOpenMatches([[1,1],[3,1],[7,1],[1,1]], 0, [0,0,0,0])", "--",
             str(source), str(source), str(source), str(empty)])
         self.assertEqual(env["JVIDE_HUNK_DIGESTS"], hashlib.sha256(b"").hexdigest()[:16] * 4)
+        self.git("add", "--update")
+        self.assertEqual(self.invoke("--git-changes", "--staged")[0], argv)
+
+    def test_git_staged_moves_untouched_runs_and_deletion_boundaries_without_writing_the_index(self):
+        self.git("init", "-q")
+        lines = [f"line {n}\n" for n in range(1, 21)]
+        self.source.write_text("".join(lines))
+        self.git("add", "--all")
+        self.git("commit", "-qm", "base")
+        lines[2:4] = ["stage A\n", "stage B\n"]
+        lines[9] = "stage C\n"
+        lines[17] = "stage D\n"
+        del lines[14]
+        self.source.write_text("".join(lines))
+        self.git("add", "--all")
+        index = self.cwd / ".git/index"
+        before = index.read_bytes()
+        # A replacement between two staged ranges, two insertions, and a
+        # deletion shift each run by a different amount.
+        lines[15:15] = ["new\n"]
+        del lines[10:12]
+        lines[6:7] = ["extra 1\n", "extra 2\n", "extra 3\n"]
+        lines.insert(2, "prefix\n")
+        self.source.write_text("".join(lines))
+        flags = ("--git-changes", "--staged", "--path", ".")
+        argv, _, env = self.invoke(*flags)
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[4,1],[13,1],[15,1],[19,1]], 0, [2,1,0,1])",
+                                     "--", *([str(self.source)] * 4)])
+        self.assertEqual(env["JVIDE_HUNK_DIGESTS"], "".join(
+            hashlib.sha256(x).hexdigest()[:16] for x in (b"stage A\nstage B\n", b"stage C\n", b"", b"stage D\n")))
+        self.assertEqual(self.invoke(*flags, "--base", "HEAD", "--merge-base")[0], argv)
+        self.assertEqual(index.read_bytes(), before)
+        lines.insert(15, "line 15\n")  # Restore the staged deletion only on disk.
+        self.source.write_text("".join(lines))
+        self.assertIn("cannot map", self.invoke(*flags, ok=False))
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_git_staged_before_first_commit_rejects_overlaps_and_respects_path_filters(self):
+        self.git("init", "-q")
+        other = self.cwd / "mapped"
+        other.write_bytes("\ufeff新增\r\ntext".encode())
+        self.git("add", "--all")
+        flags = ("--git-changes", "--staged")
+        for extra in (("--unstaged",), ("--include-untracked",)):
+            self.assertIn("--staged", self.invoke(*flags, *extra, ok=False))
+        self.assertIn("require --git-changes", self.invoke("--staged", ok=False))
+        self.assertEqual(self.invoke(*flags)[0][4:], [
+            "+call JVideOpenMatches([[1,1],[1,1]], 0, [2,2])", "--", str(other), str(self.source)])
+        for text in ("one\n插入\n中文 x\n", "one\n", "one\n替换\n", ""):
+            self.source.write_text(text)
+            self.assertIn("cannot map", self.invoke(*flags, ok=False))
+            argv, _, env = self.invoke(*flags, "--exclude-path", self.source)
+            self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0, [2])", "--", str(other)])
+            self.assertEqual(env["JVIDE_HUNK_DIGESTS"], hashlib.sha256("新增\ntext\n".encode()).hexdigest()[:16])
+        self.source.unlink()
+        self.assertIn("cannot map", self.invoke(*flags, ok=False))
+        self.source.symlink_to(other)
+        self.assertIn("cannot map", self.invoke(*flags, ok=False))
+
+    def test_git_staged_checks_disk_even_when_git_hides_local_edits(self):
+        self.git("init", "-q")
+        self.source.write_text("first\nsecond\ndeleted\nlast\n")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "initial")
+        index = "first\nsecond\nlast\n"
+        self.source.write_text(index)
+        self.git("add", "--all")
+        flags = ("--git-changes", "--staged")
+        # A pure deletion has no new text to check, and the repeated prefix
+        # would also make its anchor look right at the old line number.
+        for flag in ("assume-unchanged", "skip-worktree"):
+            self.git("update-index", "--" + flag, "--", self.source.name)
+            self.source.write_text("first\nsecond\n" + index)
+            self.assertEqual(self.git("diff"), b"")
+            self.assertIn("cannot map", self.invoke(*flags, ok=False))
+            self.source.write_text(index)
+            self.assertIn("[[2,1]]", self.invoke(*flags)[0][4])
+            self.git("update-index", "--no-" + flag, "--", self.source.name)
+        self.source.write_bytes(index.encode() + b"\0")
+        self.assertIn("cannot map", self.invoke(*flags, ok=False))
+
+    def test_git_staged_checks_sha256_and_eol_conversion_including_split_crlf(self):
+        self.git("init", "-q", "--object-format=sha256")
+        self.git("config", "core.autocrlf", "true")
+        self.source.write_bytes(b"a" * 65535 + b"\r\nstaged\r\nend")
+        self.source.chmod(0o755)
+        self.git("add", "--all")
+        self.source.chmod(0o644)
+        self.assertNotIn(b"\r", self.git("show", ":" + self.source.name))
+        flags = ("--git-changes", "--staged")
+        self.assertIn("[[1,1]]", self.invoke(*flags)[0][4])
+        self.source.write_bytes(b"before\r\n" + self.source.read_bytes())
+        self.assertIn("[[2,1]]", self.invoke(*flags)[0][4])
 
     def test_git_changes_requires_git_and_accepts_unborn_worktrees(self):
         self.env["GIT_CEILING_DIRECTORIES"] = str(self.cwd.parent)
@@ -615,9 +711,13 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.cwd /= "subdirectory"
         self.cwd.mkdir()
         self.assertIn("no tracked text", self.invoke("--git-changes", "--unstaged", ok=False))
+        self.assertIn("no tracked text", self.invoke("--git-changes", "--staged", ok=False))
         self.source.write_text("one\nnormal edit\n")
         argv, _, _ = self.invoke("--git-changes", "--unstaged")
         self.assertEqual(argv[4:], ["+call JVideOpenMatches([[2,1]], 0, [1])", "--", str(self.source)])
+        self.git("add", "--", str(self.source))
+        self.assertEqual(self.invoke("--git-changes", "--staged")[0], argv)
+        self.git("reset", "-q", "HEAD", "--", str(self.source))
         # From outside the worktree Git interprets pathspecs at its root.
         # The unresolved files must still be skipped alongside a normal edit.
         self.cwd = root.parent
@@ -635,6 +735,8 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.git("commit", "-qm", "initial")
         many.write_text("".join(f"{i}{' changed' if i % 2 else ''}\n" for i in range(10002)))
         self.assertIn("5000", self.invoke("--git-changes", ok=False))
+        self.git("add", "--", many.name)
+        self.assertIn("5000", self.invoke("--git-changes", "--staged", ok=False))
         many.write_text(many.read_text().removesuffix(" changed\n") + "\n")
         (self.cwd / "new").write_text("one more\n")
         self.assertIn("5000", self.invoke("--git-changes", "--include-untracked", ok=False))
@@ -755,6 +857,8 @@ autocmd VimEnter * call Record()
                             (["--base", "target"], [5, 11, 39, 151]),
                             (["--base=release"], [5, 11, 39, 151]),
                             (["--base", "target", "--merge-base"], [5, 11, 39]),
+                            (["--staged", "--base=release"], [11, 39, 151]),
+                            (["--staged", "--base", "target", "--merge-base"], [11, 39]),
                             (["--base", "target", "--merge-base", "--path", "../" + source.name,
                               "--exclude-path", "."], [5, 11, 39])):
             with self.subTest(flags=flags):
@@ -880,6 +984,11 @@ autocmd VimEnter * ++nested call Record()
                 self.assertEqual(meta, [{"counts": [2, 1, 0], "digests": digests}, 0])
                 result.unlink()
         self.source.write_text("exclude this change\n")
+        self.tty("--git-changes", "--staged")
+        state, meta = map(json.loads, result.read_text().splitlines())
+        self.assertEqual(state, [[[str(source), [40, 1]]], [[40, 1]], 1, 1])
+        self.assertEqual(meta, [{"counts": [1], "digests": digests[16:32]}, 0])
+        result.unlink()
         points = [[5, 1], [149, 1]]
         for layout in ([], ["--tabs"], ["--split"], ["--vsplit"]):
             with self.subTest(unstaged=True, layout=layout):
