@@ -14,10 +14,10 @@ export const EXCERPTS = ['Ctrl-L 预览 Ctrl-Y 复制 Ctrl-Q 导出 Ctrl-K 位�
   'Ctrl-L 预览  Ctrl-Y 复制  Ctrl-Q 导出  F1', 'Ctrl-Y 复制  Ctrl-Q 导出  F1'] + MARKED
 export const SCOPED = ['Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  ^U 清空  F1',
   'Ctrl-L 预览  Ctrl-Q 导出  ^U 清空  F1', 'Ctrl-L 预览  ^U 清空  F1', '^U 清空  F1', 'F1']
-export const REVIEW_HINTS = ['Ctrl-L 预览 Ctrl-S 选块 Ctrl-O 上下文 Ctrl-Q 导出 F1',
-  'Ctrl-L 预览 Ctrl-S 选块 Ctrl-Q 导出 F1', 'Ctrl-L 预览 Ctrl-S 选块 F1']
-export const REVIEW_MARKED = ['Ctrl-S 选块 Ctrl-O 上下文 Ctrl-Y 复制 Ctrl-Q 导出 F1',
-  'Ctrl-S 选块 Ctrl-Y 复制 Ctrl-Q 导出 F1', 'Ctrl-S 选块 Ctrl-Y 复制 F1']
+export const REVIEW_HINTS = ['Ctrl-J 搜代码 Ctrl-L 预览 Ctrl-S 选块 Ctrl-O 上下文 F1',
+  'Ctrl-J 搜代码 Ctrl-L 预览 Ctrl-S 选块 F1', 'Ctrl-J 搜代码 Ctrl-S 选块 F1', 'Ctrl-J 搜代码 F1']
+export const REVIEW_MARKED = ['Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Y 复制 Ctrl-Q 导出 F1',
+  'Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Y 复制 F1', 'Ctrl-S 选块 Ctrl-Y 复制 F1']
 const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-D 标记或取消当前项',
   'Ctrl-F 仅看此文件或返回', 'Ctrl-R 仅看标记项或返回', 'Ctrl-U 清除全部筛选',
   'Ctrl-B 全选或取消筛选结果', 'Ctrl-L 预览，再按带回并标记']
@@ -30,7 +30,8 @@ export const GUIDE = SELECTION + ACTIONS
 const EXCERPT_ACTIONS = ['V 选行后 Ctrl-L 带回整段',
   'Ctrl-Y 复制全部标记为 Markdown', '含隐藏标记，最多 32 段、1 MiB'] + ACTIONS
 export const LOCAL_GUIDE = SELECTION + EXCERPT_ACTIONS
-export const REVIEW_GUIDE = SELECTION + ['Ctrl-S 批选改动块或匹配行',
+export const REVIEW_GUIDE = SELECTION + ['Ctrl-J 在当前结果里搜代码',
+  '空格分词，匹配同一块内的正文', 'Ctrl-J 或 Esc 回到原路径筛选', 'Ctrl-S 批选改动块或匹配行',
   'Ctrl-O 批选并带上前后文', '跳过纯删除，保留手选范围', '每次最多 32 个文件',
   'H 在预览中选中整块', '复制时合并连续重叠的批选范围'] + EXCERPT_ACTIONS
 
@@ -137,13 +138,12 @@ def Mark(row: dict<any>, value: bool): number
 enddef
 
 export def Toggle(menu: dict<any>, row: dict<any>, batch: bool)
-  if !batch
-    menu.marked += Mark(row, !row.marked)
-    return
-  endif
-  var select = indexof(menu.rows, (_, item) => !item.marked) >= 0
-  for item in menu.rows
+  var select = batch ? indexof(menu.rows, (_, item) => !item.marked) >= 0 : !row.marked
+  for item in (batch ? menu.rows : [row])
     menu.marked += Mark(item, select)
+    if !select && !has_key(menu, 'code') && has_key(item, 'reviewed')
+      remove(item, 'reviewed')
+    endif
   endfor
 enddef
 
@@ -185,30 +185,38 @@ def Groups(rows: list<dict<any>>): dict<list<number>>
   return groups
 enddef
 
-# Stage only coordinates and checksums. Validate every target, one file at
-# a time, before changing any mark. Explicit preview picks take precedence.
-export def SelectHunks(menu: dict<any>, context: number): string
+def CheckPosition(lines: list<string>, pos: dict<any>): string
+  return Hunk.Check(lines, pos.hunk[0], pos.hunk[1], pos.hunk_digest, has_key(pos, 'match_column'))
+enddef
+
+# Verify the original imported ranges, one file at a time.
+# Only an explicit text search retains code. Never publish a partial index
+# or change any marks until every selected file has passed validation.
+def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0): dict<any>
   var targets: list<dict<any>> = []
   var deletions: list<dict<any>> = []
-  for row in menu.rows
-    if has_key(row.pos, 'hunk') && (empty(row.digest) || row.batch)
+  for row in rows
+    if has_key(row.pos, 'hunk') && (action ==# 'search' || empty(row.digest) || row.batch)
       add(row.pos.hunk[1] == 0 ? deletions : targets, row)
     endif
   endfor
   var groups = Groups(targets)
   if empty(groups)
-    return empty(deletions) ? '没有待选的代码块' : '纯删除，无可选行'
-  elseif len(groups) > 32
-    return '最多选 32 个文件，请先筛选'
+    return {error: empty(deletions) ? '没有待选的代码块' : '纯删除，无可选行'}
+  elseif action !=# 'verify' && len(groups) > 32
+    return {error: '最多选 32 个文件，请先筛选'}
   endif
   var picks: list<dict<any>> = []
+  var blocks: list<dict<any>> = []
+  var entries: dict<dict<any>> = {}
+  var remaining = 4 * 1024 * 1024
   for [path, indexes] in items(groups)
     var source = Hunk.Read(path, has_key(targets[indexes[0]].pos, 'match_column'))
     if !empty(source.error)
-      return printf('参数 %d %s', targets[indexes[0]].index + 1, source.error)
+      return {error: printf('参数 %d %s', targets[indexes[0]].index + 1, source.error)}
     endif
-    var digest = sha256(join(source.lines, "\n"))
-    var checked: dict<bool> = {}
+    var digest = action ==# 'select' ? sha256(join(source.lines, "\n")) : ''
+    var checked: dict<number> = {}
     for i in indexes
       var row = targets[i]
       var [first, count] = row.pos.hunk
@@ -216,11 +224,26 @@ export def SelectHunks(menu: dict<any>, context: number): string
       # but still reject inconsistent records from a different snapshot.
       var key = printf('%d:%d:%s', first, count, row.pos.hunk_digest)
       if !has_key(checked, key)
-        var error = Hunk.Check(source.lines, first, count, row.pos.hunk_digest, has_key(row.pos, 'match_column'))
+        var error = CheckPosition(source.lines, row.pos)
         if !empty(error)
-          return printf('参数 %d %s', row.index + 1, error)
+          return {error: printf('参数 %d %s', row.index + 1, error)}
         endif
-        checked[key] = true
+        checked[key] = len(blocks)
+        if action ==# 'search'
+          var text = join(source.lines[first - 1 : first + count - 2], ' ')
+          remaining -= strlen(text) + 1
+          if remaining < 0
+            return {error: '代码超过 4 MiB，请先筛选路径'}
+          endif
+          text = trim(text)
+          add(blocks, {text: text, folded: tolower(text)})
+        endif
+      endif
+      if action ==# 'verify'
+        continue
+      elseif action ==# 'search'
+        entries[string(row.index)] = blocks[checked[key]]
+        continue
       endif
       var last = min([len(source.lines), first + count - 1 + context])
       first = max([1, first - context])
@@ -230,14 +253,63 @@ export def SelectHunks(menu: dict<any>, context: number): string
         end: column > 0 && first == last ? column : max([1, match(source.lines[last - 1], '\S') + 1])})
     endfor
   endfor
-  for pick in picks
+  return {error: '', picks: picks, deletions: deletions, rows: targets, blocks: blocks, entries: entries}
+enddef
+
+export def SelectHunks(menu: dict<any>, context: number): string
+  var plan = PrepareHunks(menu.rows, 'select', context)
+  if !empty(plan.error)
+    return plan.error
+  endif
+  for pick in plan.picks
     menu.marked += SetPick(pick.row, pick.first, pick.start, pick.last, pick.end, pick.digest, true)
   endfor
-  for row in deletions
+  for row in plan.deletions
     menu.marked += Mark(row, false)
   endfor
-  menu.skipped = len(deletions)
+  menu.skipped = len(plan.deletions)
   return ''
+enddef
+
+# Freeze the current path results. Edits to the code query never issue
+# filesystem reads, open a buffer or change an occurrence's original address.
+export def CodeScope(menu: dict<any>): string
+  var plan = PrepareHunks(menu.rows, 'search')
+  if !empty(plan.error)
+    return plan.error
+  endif
+  menu.code = {rows: plan.rows, blocks: plan.blocks, entries: plan.entries,
+    query: menu.query, caret: menu.caret, file: menu.file, only_marked: menu.only_marked}
+  for row in plan.rows
+    row.reviewed = true
+  endfor
+  menu.query = ''
+  menu.caret = 0
+  menu.file = ''
+  menu.only_marked = false
+  menu.skipped = len(plan.deletions)
+  return ''
+enddef
+
+export def LeaveCode(menu: dict<any>)
+  var scope = remove(menu, 'code')
+  # Keep verification on marked positions even after a return to paths.
+  for row in scope.rows
+    if !row.marked
+      remove(row, 'reviewed')
+    endif
+  endfor
+  menu.query = scope.query
+  menu.caret = scope.caret
+  menu.file = scope.file
+  menu.only_marked = scope.only_marked
+enddef
+
+# Plain positions seen in code search keep their byte columns. Unlike
+# excerpts, only the imported range needs to match, not the whole file.
+export def CheckPositions(rows: list<dict<any>>): string
+  var positions = filter(copy(rows), (_, row) => has_key(row, 'reviewed') && empty(row.digest))
+  return empty(positions) ? '' : PrepareHunks(positions, 'verify').error
 enddef
 
 # Reuse each check across repeated occurrences. Automatic hunk ranges
@@ -372,19 +444,25 @@ export def CopyMarked(menu: dict<any>): string
       return '最多复制 32 段'
     endif
     add(rows, {name: row.name, index: row.index, batch: row.batch, digest: row.digest,
-      first: first, last: last})
+      first: first, last: last, pos: empty(row.digest) && has_key(row, 'reviewed') ? row.pos : {}})
   endfor
   var parts = repeat([''], len(rows))
   var size = len(rows) - 1
   for [path, indexes] in items(Groups(rows))
-    var batch = indexof(indexes, (_, i) => rows[i].batch) >= 0
-    var snapshot = batch ? Hunk.Read(path) : Location.Readable(path) ? g:VimrcPreviewText(path) : {}
+    var disk = indexof(indexes, (_, i) => rows[i].batch || !empty(rows[i].pos)) >= 0
+    var snapshot = disk ? Hunk.Read(path) : Location.Readable(path) ? g:VimrcPreviewText(path) : {}
     if empty(snapshot) || !empty(snapshot.error)
       return printf('参数 %d 不可复制', rows[indexes[0]].index + 1)
     endif
     var digest = ''
     for i in indexes
       var row = rows[i]
+      if !empty(row.pos)
+        var error = CheckPosition(snapshot.lines, row.pos)
+        if !empty(error)
+          return printf('参数 %d %s', row.index + 1, error)
+        endif
+      endif
       if !empty(row.digest) && empty(digest)
         digest = sha256(join(snapshot.lines, "\n"))
       endif
@@ -402,8 +480,12 @@ export def CopyMarked(menu: dict<any>): string
   return printf('已复制 %d 段 Markdown', len(rows))
 enddef
 
-export def Export(menu: dict<any>, id: number, selected: dict<any>, local: bool)
+export def Export(menu: dict<any>, id: number, selected: dict<any>, local: bool): string
   var rows = menu.marked > 0 ? Marked(menu) : menu.rows
+  var error = CheckPositions(rows)
+  if !empty(error)
+    return error
+  endif
   # Vim scans buffers for each distinct filename. Index large exports once,
   # leaving aliases and unknown paths to Vim's normal filename lookup.
   var buffers: dict<number> = {}
@@ -419,7 +501,7 @@ export def Export(menu: dict<any>, id: number, selected: dict<any>, local: bool)
   var at = 1
   for row in rows
     if !Fresh(row, checked)
-      return
+      return ''
     endif
     if row is selected
       at = len(items) + 1
@@ -442,4 +524,5 @@ export def Export(menu: dict<any>, id: number, selected: dict<any>, local: bool)
   if g:VimrcPublishResults(local, {title: 'JVideArgs ' .. label, items: items, idx: at}, menu.source[0])
     popup_close(id)
   endif
+  return ''
 enddef

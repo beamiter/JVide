@@ -45,12 +45,40 @@ def FitPath(path: string, width: number): string
   return head .. Card.Clip(path, width - strwidth(head), true)
 enddef
 
-def Label(row: dict<any>, width: number): string
+# Repeated matches on one line share a block. Locate each term once per
+# block, keeping the import's original byte column for opening and export.
+def FilterCode(menu: dict<any>, words: list<string>)
+  var scope = menu.code
+  if !has_key(scope, 'words') || scope.words !=# words
+    scope.words = words
+    for block in scope.blocks
+      block.visible = true
+      var first = -1
+      for word in words
+        var hit = stridx(block.folded, word)
+        if hit < 0
+          block.visible = false
+          break
+        elseif first < 0
+          first = hit
+        endif
+      endfor
+      block.width = 0
+      # Case folding can change a character's byte length.
+      block.column = first <= 0 ? 1 : byteidxcomp(block.text, strchars(strpart(block.folded, 0, first))) + 1
+    endfor
+  endif
+  filter(menu.rows, (_, row) => scope.entries[string(row.index)].visible)
+enddef
+
+def Label(row: dict<any>, width: number, block: dict<any> = {}): string
   var prefix = empty(row.note) ? '' : row.note .. ' '
   if get(row, 'marked', false)
     prefix = '*' .. prefix
   endif
-  var tail = strwidth(row.at) + 2
+  var manual = !empty(block) && !empty(row.digest) && !row.batch
+  var target = manual ? '手选 ' .. row.at : row.at
+  var tail = strwidth(target) + 2
   var room = width - tail - strwidth(prefix)
   if has_key(row, 'index') && room < 8
     return Card.Clip(prefix, width) .. FitPath(row.path, max([0, width - strwidth(prefix)]))
@@ -58,6 +86,16 @@ def Label(row: dict<any>, width: number): string
   if !has_key(row, 'index') && (room < 8 || (width < 34 && strwidth(row.path) > room))
     var mark = row.missing && width >= 5 ? '! ' : ''
     return mark .. FitPath(row.path, width - strwidth(mark))
+  endif
+  if !empty(block)
+    var path_width = room >= 22 ? min([strwidth(row.path), room / 3]) : 0
+    var path = path_width > 0 ? FitPath(row.path, path_width) .. '  ' : ''
+    var size = room - strwidth(path)
+    if block.width != size
+      block.width = size
+      block.snippet = empty(block.text) ? '〈空行〉' : Card.Focus(block.text, block.column, size).text
+    endif
+    return prefix .. path .. View.Pad(block.snippet, size) .. '  ' .. target
   endif
   return prefix .. View.Pad(FitPath(row.path, room), room) .. '  ' .. row.at
 enddef
@@ -72,7 +110,8 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
   menu.name = menu.args ? '参数列表' : width >= 34 ? '最近关闭' : '重开'
   menu.step = 0
   var previous = get(get(menu, 'rows', []), line('.', id) - 1, {})
-  menu.rows = copy(menu.all)
+  var code = has_key(menu, 'code')
+  menu.rows = copy(code ? menu.code.rows : menu.all)
   if menu.args
     if !empty(menu.file)
       filter(menu.rows, (_, row) => row.name ==# menu.file)
@@ -83,12 +122,21 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
       filter(menu.rows, (_, row) => row.marked)
     endif
   endif
-  for word in split(tolower(menu.query))
-    filter(menu.rows, (_, row) => stridx(row.folded, word) >= 0)
-  endfor
+  var words = split(tolower(menu.query))
+  if code
+    FilterCode(menu, words)
+  else
+    for word in words
+      filter(menu.rows, (_, row) => stridx(row.folded, word) >= 0)
+    endfor
+  endif
   # Filtering and moving between previews often reuse almost every label.
   var lines: list<string> = []
   for row in menu.rows
+    if code
+      add(lines, Label(row, width, menu.code.entries[string(row.index)]))
+      continue
+    endif
     if get(row, 'width', 0) != width
       row.label = Label(row, width)
       row.width = width
@@ -112,6 +160,7 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
       : Args.SCOPED
   endif
   if menu.args && menu.review
+    menu.controls = menu.review_controls + [['Ctrl-J', code ? ' 返回' : ' 搜代码']]
     menu.hints = (menu.marked > 0 ? Args.REVIEW_MARKED : Args.REVIEW_HINTS) + menu.hints
     if get(menu, 'skipped', 0) > 0
       menu.name ..= printf(' · 跳过 %d 纯删', remove(menu, 'skipped'))
@@ -121,6 +170,13 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
     menu.hints = menu.args && menu.marked > 0 ? ['Ctrl-Q 导出  Ctrl-K 位置列表  ^U 清空  F1',
       'Ctrl-Q 导出  ^U 清空  F1'] + EMPTY_HINTS : EMPTY_HINTS
     add(lines, Card.Clip('无匹配  Ctrl-U 清空', width))
+  endif
+  if code
+    menu.name = menu.name ==# '参数列表' ? '搜代码' : '搜代码 · ' .. menu.name
+    var actions = empty(menu.rows) ? ['Ctrl-J 返回  ^U 清空  F1']
+      : menu.marked > 0 ? ['Ctrl-J 返回 Ctrl-S 选块 Ctrl-Y 复制 Ctrl-Q 导出 F1', 'Ctrl-J 返回 Ctrl-Y 复制 F1']
+      : ['Ctrl-J 返回 Ctrl-L 预览 Ctrl-S 选块 Ctrl-Q 导出 F1', 'Ctrl-J 返回 Ctrl-S 选块 F1']
+    menu.hints = actions + ['Ctrl-J 返回  F1', 'Ctrl-J 返回'] + menu.hints
   endif
   View.MenuColors(id, [['WarningMsg', '\%(缺失 \|! \|无匹配 \)'], ['LineNr', '.*  \zs\d\+[:–]\d\+$']])
   var at = max([1, min([len(lines), current])])
@@ -178,6 +234,13 @@ def Visit(menu: dict<any>, id: number, row: dict<any>, split: string = '', Place
   endif
   try
     if menu.args
+      if Place == null_function
+        var error = Args.CheckPositions([row])
+        if !empty(error)
+          Notice(menu, id, error)
+          return
+        endif
+      endif
       if !Args.Visit(row, split, Place != null_function)
         return
       endif
@@ -280,14 +343,31 @@ def Activate(menu: dict<any>, id: number, action: string)
     return
   elseif action ==# '^U'
     # Clearing the filter should leave the last previewed file selected.
-    var scoped = menu.args && (!empty(menu.file) || menu.only_marked)
+    var scoped = menu.args && (!empty(menu.file) || menu.only_marked || has_key(menu, 'code'))
     if menu.args
+      if has_key(menu, 'code')
+        Args.LeaveCode(menu)
+      endif
       menu.file = ''
       menu.only_marked = false
     endif
     var selected = empty(row) ? 1 : index(menu.all, row) + 1
     if View.EditQuery(menu, "\<C-U>") || scoped
       Update(id, menu, selected)
+    endif
+  elseif action ==# 'Ctrl-J'
+    if menu.args && menu.review && Active(menu, id, row)
+      if has_key(menu, 'code')
+        Args.LeaveCode(menu)
+      else
+        var error = Args.CodeScope(menu)
+        if !empty(error)
+          menu.blocked = error
+          Notice(menu, id, error)
+          return
+        endif
+      endif
+      Update(id, menu, at, row)
     endif
   elseif action ==# 'Ctrl-F' || action ==# 'Ctrl-R'
     if !menu.args
@@ -320,7 +400,10 @@ def Activate(menu: dict<any>, id: number, action: string)
     endif
   elseif action ==# 'Ctrl-Q' || action ==# 'Ctrl-K'
     if menu.args && (menu.marked > 0 || !empty(row)) && Active(menu, id, row)
-      Args.Export(menu, id, row, action ==# 'Ctrl-K')
+      var error = Args.Export(menu, id, row, action ==# 'Ctrl-K')
+      if !empty(error)
+        Notice(menu, id, error)
+      endif
     endif
   elseif empty(row)
     return
@@ -347,7 +430,7 @@ def Activate(menu: dict<any>, id: number, action: string)
 enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
-  "\<C-O>": 'Ctrl-O',
+  "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y',
   "\<C-Q>": 'Ctrl-Q', "\<CR>": 'Enter', "\<kEnter>": 'Enter', "\<C-D>": 'Ctrl-D', "\<C-U>": '^U',
   "\<C-L>": 'Ctrl-L', "\<C-V>": 'Ctrl-V', "\<C-X>": 'Ctrl-X', "\<C-T>": 'Ctrl-T'}
@@ -366,6 +449,8 @@ def Handle(menu: dict<any>, id: number, event: string): bool
     return true
   elseif key ==# "\<Esc>" && !empty(menu.blocked)
     Update(id, menu, line('.', id))
+  elseif key ==# "\<Esc>" && has_key(menu, 'code')
+    Activate(menu, id, 'Ctrl-J')
   elseif key ==# "\<Esc>" || key ==# "\<C-C>"
     popup_close(id)
   elseif has_key(ACTIONS, key)
@@ -395,7 +480,7 @@ def Show(menu: dict<any>, at: number)
     menu.only_marked = false
     extend(menu.controls, [['Ctrl-Q', ' 导出'], ['Ctrl-K', ' 位置列表'], ['Ctrl-D', ' 标记'], ['Ctrl-Y', ' 复制']])
     if menu.review
-      extend(menu.controls, [['Ctrl-S', ' 选块'], ['Ctrl-O', ' 上下文']])
+      menu.review_controls = menu.controls + [['Ctrl-S', ' 选块'], ['Ctrl-O', ' 上下文']]
     endif
   endif
   var id = popup_menu([''], {filter: function(Handle, [menu]), mapping: false, drag: false, wrap: false})

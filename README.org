@@ -48,6 +48,7 @@ jvide --files-from locations.txt
 git diff --name-only --diff-filter=ACMR -z | jvide --files-from - -0
 rg --json 'TODO|FIXME' src | jvide --rg-json -
 jvide --rg-json matches.jsonl
+jvide --rg-json matches.jsonl --path src --exclude-path src/generated
 jvide --git-changes
 jvide --git-changes --include-untracked --path src
 jvide --git-changes --unstaged --path src --exclude-path src/generated
@@ -79,9 +80,14 @@ jvide --here README.org
 可以反复查看原始命中位置，或只选几项导出。本地直连终端还能用 =Ctrl-S=
 批量选中匹配覆盖的完整行，用 =Ctrl-O= 同时带上前后文。可配合分屏和标签页使用。
 
-请在搜索时的工作目录中打开结果。路径按原样读取，文件必须存在。使用按行分隔的
-UTF-8 文本并保留行号，不支持 =rg --null-data= 。搜索后若修改过文件，请重新搜索。
-每条 JSON 记录最多 1 MiB，输入总计最多 64 MiB、5,000 个位置，仍受系统参数长度限制。
+请在搜索时的工作目录中打开结果。可以重复使用 =--path= 和 =--exclude-path=
+选择文件或目录，排除项优先。例如上面的命令只打开 =src= 下的匹配，跳过
+=src/generated= 。比较时会整理相对路径中的 =.= 和 =..= ，不展开符号链接或
+通配符。无需 Git 仓库。只有入选的文件必须存在，匹配项保留原顺序和重复位置。
+
+使用按行分隔的 UTF-8 文本并保留行号，不支持 =rg --null-data= 。搜索后若修改过
+文件，请重新搜索。未入选的匹配也会校验行号和匹配范围。每条 JSON 记录最多
+1 MiB，全部输入最多 64 MiB。筛选后最多 5,000 个位置，仍受系统参数长度限制。
 
 =jvide --git-changes= 在终端 Vim 中逐块审阅改动。从仓库的任何子目录启动，
 默认列出整个工作树与基线的差异，合并计算已暂存和未暂存的编辑。行号对应当前
@@ -732,6 +738,17 @@ let g:vimrc_focus_cursorline = 0
 按 =Ctrl-Q= 导出到 quickfix，或按 =Ctrl-Y= 一次复制为 Markdown。
 只想处理几块时，先按 =Ctrl-D= 逐项标记，再按 =Ctrl-R= 只看标记项，最后按 =Ctrl-S= 。
 
+要按代码内容再筛一次，先在列表中输入 =src/= ，再按 =Ctrl-J= 并输入
+=retry timeout= 。结果只保留同一个改动块中同时出现这两个词的项。匹配忽略
+大小写和词序，可以跨行。用 =--rg-json= 打开时，在每处匹配覆盖的完整行内查找。
+列表会显示代码片段，原始行列和重复位置都保留。按 =Ctrl-J= 或 =Esc= 回到
+先前的路径筛选，按 =Ctrl-U= 清除全部筛选。
+
+进入代码筛选时只读取当前列表中的原始范围，跳过纯删除，不搜索后来扩选的上下文。
+右侧标有「手选」时，片段来自原始范围，跳转、复制和导出沿用手选位置。
+每次最多读取 32 个文件，同一范围只计一次，正文合计最多 4 MiB。输入时不会反复
+读盘。复制和导出前会重新核对这些位置，文件已变化时请重新运行导入命令。
+
 搜索也可以用这组键。例如在项目根目录执行以下命令。
 
 #+begin_src sh
@@ -776,6 +793,7 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 | 想做什么 | 在参数列表中操作 |
 |-
 | 缩小范围 | 输入用空格隔开的路径片段，顺序不限，忽略大小写。=Ctrl-U= 清除全部筛选并保留选中项 |
+| 搜代码 | 本地直连终端中，按 =Ctrl-J= 在当前 Git 改动块或搜索命中里查找正文，再按一次返回 |
 | 只看一个文件 | =Ctrl-F= 只看当前项所属文件的所有位置，再按一次返回 |
 | 复核标记 | =Ctrl-R= 只看已标记的项，再按一次返回。可与文件和路径筛选叠加，取消最后一个标记后退出此模式 |
 | 比较多个位置 | 按 =Ctrl-L= 预览，用 =[= / =]= 在筛选结果间切换。预览不会消耗首次定位 |

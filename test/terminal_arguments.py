@@ -519,6 +519,123 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
             self.assertEqual((exported["ends"], exported["qfidx"]), ([7, 7], 2))
             self.assertEqual(exported["pending"], start["pending"])
 
+    def test_code_filter_finds_words_across_a_hunk_and_preserves_hidden_marks(self):
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=self.hunks) as start:
+            self.pty.send(" ba")
+            menu = self.pty.wait(lambda s: "Ctrl-J 搜代码" in s.get("title", ""))
+            self.click_title(menu, "搜代码")
+            code = self.pty.wait(lambda s: "搜代码" in s.get("title", "") and len(s["args"]) == 2)
+            self.assertIn("二字", code["args"][0])
+            self.assertNotIn("纯删", "".join(code["args"]))
+            self.pty.send("\t\x04末行 二\x13\x19")
+            result = self.pty.wait(lambda s: "已复制 2 段" in s.get("title", ""))
+            self.assertEqual(len(result["args"]), 1)
+            self.assertIn("a.txt:2-4", result["copied"])
+            self.assertIn("a.txt:7", result["copied"])
+            self.assertEqual(start["pending"], result["pending"])
+            self.pty.send("\x1b")
+            paths = self.pty.wait(lambda s: len(s["args"]) == 3)
+            self.assertNotIn("二字", "".join(paths["args"]))
+            self.assertEqual([r.startswith("*") for r in paths["args"]], [True, True, False])
+
+    def test_code_filter_returns_to_path_scope_and_respects_empty_intersections(self):
+        with self.pty.editor("anvil", self.setup + self.excerpts, launch=self.changes):
+            self.pty.send(" bab file\x0aFoUR")
+            one = self.pty.wait(lambda s: len(s["args"]) == 1 and "four" in s["args"][0])
+            self.assertTrue(one["args"][0].endswith("4:1"))
+            self.pty.send("[")
+            self.pty.wait(lambda s: "无匹配" in "".join(s["args"]))
+            self.pty.send("\x0a")
+            paths = self.pty.wait(lambda s: len(s["args"]) == 2 and "b file" in s["title"])
+            self.assertEqual(paths["selected"], 2)
+            self.assertTrue(all("b file.txt" in r for r in paths["args"]))
+            self.pty.send("\x0aFOUR\x15")
+            cleared = self.pty.wait(lambda s: len(s["args"]) == 5)
+            self.assertEqual(cleared["selected"], 4)
+            self.assertNotIn("four", "".join(cleared["args"]))
+
+    def test_code_filter_checks_disk_before_indexing_and_again_before_batch(self):
+        with self.pty.editor("ember", self.setup + self.excerpts, launch=self.changes):
+            self.pty.send(" ba\x04")
+            original = self.pty.wait(lambda s: "已选 1" in s.get("title", ""))
+            path = self.pty.state.parent / "c.txt"
+            text = path.read_text()
+            path.write_text("gone\n")
+            self.pty.send("\x0a\x19\x11")
+            blocked = self.pty.wait(lambda s: "已越界" in s.get("title", ""))
+            self.assertEqual(blocked["args"], original["args"])
+            self.assertEqual((blocked["copied"], blocked["exported"]), ("original", []))
+            path.write_text(text)
+            self.pty.send("\x0athree")
+            self.pty.wait(lambda s: len(s["args"]) == 1 and "three" in s["args"][0])
+            path.write_text(text.replace("three", "THREE"))
+            self.pty.send("\x13\x19\x11")
+            stale = self.pty.wait(lambda s: "改动块已变化" in s.get("title", ""))
+            self.assertEqual((stale["copied"], stale["exported"]), ("original", []))
+
+    def test_code_filter_rechecks_a_plain_mark_before_copying(self):
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=self.changes):
+            self.pty.send(" ba\x0athree")
+            self.pty.wait(lambda s: len(s["args"]) == 1 and "three" in s["args"][0])
+            path = self.pty.state.parent / "c.txt"
+            path.write_text(path.read_text().replace("three", "replaced externally"))
+            self.pty.send("\x04\x19")
+            blocked = self.pty.wait(lambda s: "改动块已变化" in s.get("title", ""))
+            self.assertEqual(blocked["copied"], "original")
+            self.assertTrue(blocked["args"][0].startswith("*"))
+
+    def test_code_filter_rechecks_marked_and_unmarked_results_before_export(self):
+        for mark in ("", "\x04"):
+            with self.subTest(marked=bool(mark)), self.pty.editor("ember", self.setup, launch=self.changes):
+                self.pty.send(" ba\x0athree")
+                self.pty.wait(lambda s: len(s["args"]) == 1 and "three" in s["args"][0])
+                path = self.pty.state.parent / "c.txt"
+                path.write_text(path.read_text().replace("three", "changed"))
+                self.pty.send(mark + "\x11")
+                blocked = self.pty.wait(lambda s: "改动块已变化" in s.get("title", ""))
+                self.assertEqual(blocked["exported"], [])
+                self.assertEqual(blocked["args"][0].startswith("*"), bool(mark))
+
+    def test_code_filter_checks_marks_after_returning_to_paths(self):
+        with self.pty.editor("anvil", self.setup + self.excerpts, launch=self.changes) as start:
+            self.pty.send(" ba\x0athree\x02\x0a")
+            self.pty.wait(lambda s: len(s["args"]) == 5 and s["args"][-1].startswith("*"))
+            path = self.pty.state.parent / "c.txt"
+            path.write_text(path.read_text().replace("three", "edited"))
+            self.pty.send("\r")
+            blocked = self.pty.wait(lambda s: "改动块已变化" in s.get("title", ""))
+            self.assertEqual(blocked["index"], start["index"])
+            self.pty.send("\x04a.txt\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 2)
+            self.assertEqual(result["exported"], [["a.txt", 2, 1], ["a.txt", 5, 1]])
+
+    def test_code_filter_distinguishes_the_original_snippet_from_a_manual_pick(self):
+        with self.pty.editor("ember", self.setup + self.excerpts, launch=self.changes):
+            self.pty.send(" baa.txt\x0c:4\r\x0c\x0a二")
+            menu = self.pty.wait(lambda s: len(s["args"]) == 1 and "手选 4:1" in s["args"][0])
+            self.assertIn("二", menu["args"][0])
+            self.pty.send("\x19")
+            copied = self.pty.wait(lambda s: "已复制 1 段" in s.get("title", ""))
+            self.assertIn("a.txt:4", copied["copied"])
+            self.assertNotIn("二", copied["copied"])
+
+    def test_code_filter_budget_failure_does_not_expose_partial_results(self):
+        def launch(home):
+            self.git(home, "init", "-q")
+            (home / "samples").mkdir()
+            for n in range(5):
+                (home / "samples" / f"large-{n}.txt").write_text("needle\n" + ("x" * 1023 + "\n") * 840)
+            return [terminal_drag.ROOT / "utils/jvide", "--git-changes", "--include-untracked", "--path", "samples"]
+
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=launch):
+            self.pty.send(" balarge-\x0a\x11")
+            blocked = self.pty.wait(lambda s: "4 MiB" in s.get("title", ""))
+            self.assertNotIn("needle", "".join(blocked["args"]))
+            self.assertEqual(blocked["exported"], [])
+            self.pty.send("2\x0anee")
+            result = self.pty.wait(lambda s: len(s["args"]) == 1 and "needle" in s["args"][0])
+            self.assertIn("large-2", result["args"][0])
+
     def test_untracked_review_with_custom_context_preserves_hidden_marks(self):
         def launch(home):
             self.changes(home)
@@ -786,6 +903,20 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
             self.assertEqual((self.pty.state.parent / "mixed.txt").read_bytes(), original)
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_code_filter_keeps_rg_byte_columns_duplicate_hits_and_preview(self):
+        with self.pty.editor("frost", self.setup + self.excerpts, launch=self.multiline) as start:
+            self.pty.send(" ba\x0a文 X汉")
+            menu = self.pty.wait(lambda s: len(s["args"]) == 3 and "X汉" in s["title"])
+            self.assertTrue(all("x汉" in row for row in menu["args"]))
+            self.pty.send("\t\t\x0c")
+            preview = self.pty.wait(lambda s: "预览 3/3" in s.get("peek_title", ""))
+            self.assertIn("3:10", preview["peek_title"])
+            self.pty.send("\x1b\x11")
+            exported = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual([r[1:] for r in exported["exported"]], [[2, 5], [3, 5], [3, 10]])
+            self.assertEqual((exported["pending"], exported["qfidx"]), (start["pending"], 3))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
     def test_rg_copy_limit_applies_after_merging_automatic_ranges(self):
         def launch(home):
             (home / "many.txt").write_text("x" * 5000)
@@ -796,7 +927,7 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
         with self.pty.editor("forge", self.setup + self.excerpts, launch=launch) as start:
             self.assertEqual(start["argc"], 5000)
-            self.pty.send(" ba\x13\x19")
+            self.pty.send(" ba\x0ax\x13\x19")
             copied = self.pty.wait(lambda s: "已复制 1 段" in s.get("title", ""))
             self.assertEqual(copied["copied"].count("x" * 5000), 1)
             self.assertTrue(all(r.startswith("*") for r in copied["args"]))
