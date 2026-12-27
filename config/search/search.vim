@@ -1,5 +1,7 @@
 vim9script
 
+import '../../runtime/autoload/jvide/grep.vim' as Grep
+
 # Native asynchronous project search. No plugin, shell interpolation or cwd
 # mutation is involved. Each request owns one quickfix list and bounded output.
 # This controller is sourced once: :VimrcReload cancels work and rewires it.
@@ -104,7 +106,8 @@ enddef
 # line after comparing the original line with the live buffer.
 def MatchData(text: string, matches: list<any>): dict<any>
   var incomplete = {vimrc_grep: true, truncated: true}
-  if strlen(text) > 4096 || len(matches) > 256 || empty(matches)
+  # Complete source lines share the 16 MiB input budget in OnOutput.
+  if strlen(text) > 64 * 1024 || len(matches) > 256 || empty(matches)
       || stridx(text, "\r") >= 0 || stridx(text, "\n") >= 0
     return incomplete
   endif
@@ -159,7 +162,7 @@ def ReadRecord(record: string)
     var details = MatchData(text, data.submatches)
     var item = {
       filename: path, lnum: data.line_number, col: first.start + 1,
-      text: strcharpart(text, 0, 500), user_data: details,
+      text: Grep.Excerpt(text, first.start, details, 500), user_data: details,
     }
     if !get(details, 'truncated', false)
       item.end_lnum = item.lnum

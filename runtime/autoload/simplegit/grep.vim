@@ -1,5 +1,7 @@
 vim9script
 
+import autoload 'jvide/grep.vim' as Grep
+
 # Only the modified repository-relative names go to Git. The editor's text
 # stays in memory, including edits hidden in a different window or tab.
 export def Buffers(repo: string, modified: bool): dict<any>
@@ -28,9 +30,10 @@ enddef
 
 # Preserve exact source text and every nonempty match as half-open byte
 # offsets. SimpleMulti must never mistake a partial capture for a whole row.
-def Capture(text: string, pattern: string, literal: bool, first: number, last: number): dict<any>
+def Capture(text: string, pattern: string, literal: bool, first: number, last: number,
+    remaining: number): dict<any>
   var unsafe = {vimrc_grep: true, truncated: true}
-  if strlen(text) > 4096
+  if strlen(text) > 64 * 1024 || strlen(text) > remaining
     return unsafe
   endif
   var spans: list<list<number>> = []
@@ -129,6 +132,9 @@ export def Collect(repo: string, entries: list<any>, pattern: string, literal: b
     endif
   endfor
   var budget = {bytes: 16 * 1024 * 1024, lines: 500000}
+  # At most 2000 previews of up to 4096 bytes plus 8 MiB of complete
+  # source lines. Oversized results stay navigable without a partial edit.
+  var snapshots = 8 * 1024 * 1024
   var rows: list<dict<any>> = []
   var skipped = 0
   for name in sort(keys(paths))
@@ -179,9 +185,12 @@ export def Collect(repo: string, entries: list<any>, pattern: string, literal: b
       endif
       var lnum = next
       var text = lines[lnum - 1]
+      var data = Capture(text, pattern, literal, start, stop, snapshots)
+      if !get(data, 'truncated', false)
+        snapshots -= strlen(text)
+      endif
       var row: dict<any> = {lnum: lnum, end_lnum: lnum, col: start + 1, end_col: stop + 1,
-        text: strlen(text) <= 4096 ? text : strcharpart(text, 0, 256),
-        user_data: Capture(text, pattern, literal, start, stop)}
+        text: strlen(text) <= 4096 ? text : Grep.Excerpt(text, start, data), user_data: data}
       if empty(buffer)
         row.filename = path
       else

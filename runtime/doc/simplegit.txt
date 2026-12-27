@@ -214,9 +214,13 @@ COMMANDS                                                   *simplegit-commands*
 
   With SimpleMulti, run :SimpleMultiFromQuickfix in a source buffer to
   select all matches on its result lines. The user_data field includes
-  the original line and zero-based, half-open byte ranges. Zero-width
-  matches, more than 256 hits on a line or a line longer than 4096 bytes
-  mark that result as truncated and unavailable for batch selection.
+  the original line and zero-based, half-open byte ranges. For lines longer
+  than 4096 bytes, quickfix shows an excerpt around the first hit. The
+  byte columns still point into the original line. SimpleMulti verifies
+  the full line before selecting matches, even outside the excerpt.
+  Complete lines are retained up to 64 KiB each and 8 MiB in total.
+  Over-budget lines, zero-width matches and lines with more than 256 hits
+  remain navigable but are marked truncated and cannot be batch selected.
 
                                                   *:SimpleGitProjectHunks*
 :SimpleGitProjectHunks                     *<Plug>(simplegit-project-hunks)*

@@ -102,15 +102,27 @@ assert_equal('done', context.phase)
 
 # Keep all ranges on one quickfix row, using ripgrep's byte offsets.
 var spans = PROJECT .. '/span-test.txt'
-writefile(["零 α α\r", repeat('b', 4096) .. 'SPAN_TOO_LONG', repeat('SPANCOUNT', 257)], spans)
+var prefix = repeat('界', 21842)
+var full_line = prefix .. 'SPANαSPAN'
+assert_equal(64 * 1024, strlen(full_line))
+writefile(["零 α α\r", full_line, full_line .. 'x', repeat('SPANCOUNT', 257)], spans)
 Search('α', true)
 result = Results()[0]
 assert_equal({vimrc_grep: true, line: '零 α α', matches: [[4, 6], [7, 9]]}, result.user_data)
-for pattern in ['SPAN_TOO_LONG', 'SPANCOUNT']
-  Search(pattern, true)
-  result = Results()[0]
-  assert_equal({vimrc_grep: true, truncated: true}, result.user_data)
-  assert_equal(0, result.end_col)
+Search('SPANαSPAN', true)
+var long_rows = Results()
+assert_equal(2, len(long_rows))
+assert_equal(strlen(prefix) + 1, long_rows[0].col)
+assert_equal(65537, long_rows[0].end_col)
+assert_equal(full_line, long_rows[0].user_data.line)
+assert_equal([[65526, 65536]], long_rows[0].user_data.matches)
+assert_equal(long_rows[0].text, strpart(full_line, long_rows[0].user_data.excerpt_start))
+assert_match('SPANαSPAN$', long_rows[0].text)
+assert_match('SPANαSPANx$', long_rows[1].text)
+Search('SPANCOUNT', true)
+for limited in [long_rows[1], Results()[0]]
+  assert_equal({vimrc_grep: true, truncated: true}, limited.user_data)
+  assert_equal(0, limited.end_col)
 endfor
 # A final match without LF retains its last byte. Strip only a terminal
 # CRLF pair, never a carriage return embedded in the source line.
@@ -149,8 +161,11 @@ var unicode_line = repeat('x', 499) .. '中文 UNICODE_PREVIEW'
 writefile([unicode_line], PROJECT .. '/unicode-preview.txt')
 state = Search('UNICODE_PREVIEW')
 assert_equal(1, state.count)
-assert_equal(repeat('x', 499) .. '中', Results()[0].text)
-assert_equal(500, strchars(Results()[0].text))
+result = Results()[0]
+assert_match('中文 UNICODE_PREVIEW$', result.text)
+assert_true(strchars(result.text) <= 500)
+assert_equal(result.text, strpart(unicode_line, result.user_data.excerpt_start))
+assert_equal(stridx(unicode_line, 'UNICODE_PREVIEW') + 1, result.col)
 
 # A later compiler/LSP list owns focus and the current history position.  The
 # search still updates only its own captured quickfix list id in the background.

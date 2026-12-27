@@ -1557,6 +1557,26 @@ export def FromLoclist(): bool
   return true
 enddef
 
+# The original line was already compared in full. A clipped preview must
+# also be an exact UTF-8 slice containing the first hit's starting byte.
+def GrepPreview(row: dict<any>, text: string): bool
+  if empty(row.text)
+    return false
+  endif
+  if !has_key(row.user_data, 'excerpt_start')
+    return stridx(text, row.text) == 0
+  endif
+  var start = row.user_data.excerpt_start
+  if type(start) != v:t_number || start < 0 || start >= row.col
+    return false
+  endif
+  var stop = start + strlen(row.text)
+  return stop >= row.col && stop <= strlen(text)
+    && strpart(text, start, strlen(row.text)) ==# row.text
+    && byteidxcomp(text, charidx(text, start, true)) == start
+    && (stop == strlen(text) || byteidxcomp(text, charidx(text, stop, true)) == stop)
+enddef
+
 # :vimgrep stores one range per entry and the complete source line as
 # text. Vimrc grep stores every submatch on a line together. Diagnostic
 # text is a message, so require both the source line and its buffer tick.
@@ -1579,12 +1599,13 @@ def ResultSpans(row: dict<any>, text: string): list<any>
   endif
   if has_key(data, 'vimrc_diagnostic')
     if type(data.vimrc_diagnostic) != v:t_bool || !data.vimrc_diagnostic
-        || has_key(data, 'vimrc_grep') || type(get(data, 'tick', '')) != v:t_number
+        || has_key(data, 'vimrc_grep') || has_key(data, 'excerpt_start')
+        || type(get(data, 'tick', '')) != v:t_number
         || data.tick != b:changedtick || len(data.matches) != 1
       return []
     endif
   elseif type(get(data, 'vimrc_grep', 0)) != v:t_bool || !data.vimrc_grep
-      || empty(row.text) || stridx(text, row.text) != 0
+      || !GrepPreview(row, text)
     return []
   endif
   return data.matches

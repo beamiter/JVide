@@ -195,7 +195,10 @@ keys. Example for copying distinct matching lines to register a >
     Vimrc grep entries user_data holds vimrc_grep set to true, the complete
     source line in line, and matches as zero-based [start, end) byte spans.
     The first span must agree with col and end_col. The preview in text
-    can be a prefix. Vimrc diagnostics use vimrc_diagnostic set to true,
+    can be a prefix. With a zero-based byte offset in excerpt_start, text
+    must be an exact substring of line at that offset, on UTF-8 boundaries
+    and including the start of the first match.
+    Vimrc diagnostics use vimrc_diagnostic set to true,
     a single span and the buffer's b:changedtick in tick. Their text is the
     diagnostic message. A truncated flag prevents importing the entry.
 
