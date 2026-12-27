@@ -260,6 +260,14 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
     endif
     menu.hints = actions + ['Ctrl-J 返回  F1', 'Ctrl-J 返回'] + menu.hints
   endif
+  if menu.args && !empty(menu.tree) && (menu.marked > 0 || !empty(menu.rows))
+    var main = code ? 'Ctrl-J 返回' : menu.marked > 0 ? 'Ctrl-Q 导出' : 'Ctrl-L 预览'
+    if !code && menu.review && menu.matches && menu.multi && !menu.marked
+      main = 'F4 直接多选 Ctrl-J 搜代码'
+    endif
+    menu.hints = [substitute(menu.hints[0], 'F1$', 'F6 文件树 F1', ''),
+      main .. ' F6 文件树 F1'] + menu.hints
+  endif
   View.MenuColors(id, [['WarningMsg', '\%(缺失 \|! \|无匹配 \)'], ['LineNr', '.*  \zs\d\+[:–]\d\+$']])
   var at = max([1, min([len(lines), current])])
   # An empty intersection has only a placeholder. Keep the last actual
@@ -420,7 +428,7 @@ enddef
 def Activate(menu: dict<any>, id: number, action: string)
   var at = line('.', id)
   var row = get(menu.rows, at - 1, {})
-  if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K'], action) >= 0
+  if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K', 'F6'], action) >= 0
     Notice(menu, id, menu.blocked)
     return
   elseif action ==# '^U'
@@ -495,6 +503,10 @@ def Activate(menu: dict<any>, id: number, action: string)
         Update(id, menu, at, row)
       endif
     endif
+  elseif action ==# 'F6'
+    if menu.args && !empty(menu.tree) && (menu.marked > 0 || !empty(row)) && Active(menu, id, row)
+      Notice(menu, id, Args.FilterTree(menu))
+    endif
   elseif action ==# 'Ctrl-Y'
     if menu.args && menu.local && Active(menu, id, row)
       Notice(menu, id, Args.CopyMarked(menu))
@@ -532,7 +544,7 @@ enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
   "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3', "\<F4>": 'F4', "\<F5>": 'F5',
-  "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y',
+  "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y', "\<F6>": 'F6',
   "\<C-Q>": 'Ctrl-Q', "\<CR>": 'Enter', "\<kEnter>": 'Enter', "\<C-D>": 'Ctrl-D', "\<C-U>": '^U',
   "\<C-L>": 'Ctrl-L', "\<C-V>": 'Ctrl-V', "\<C-X>": 'Ctrl-X', "\<C-T>": 'Ctrl-T'}
 
@@ -579,6 +591,11 @@ def Show(menu: dict<any>, at: number)
     menu.marked = 0
     menu.file = ''
     menu.only_marked = false
+    menu.tree = Args.TreeTarget()
+    if !empty(menu.tree)
+      menu.help = ['F6     在文件树中筛选参数文件', '有标记时取全部标记，否则取筛选结果'] + menu.help
+      add(menu.controls, ['F6', ' 文件树'])
+    endif
     extend(menu.controls, [['Ctrl-Q', ' 导出'], ['Ctrl-K', ' 位置列表'], ['Ctrl-D', ' 标记'], ['Ctrl-Y', ' 复制']])
     if menu.review
       menu.review_controls = menu.controls + [['Ctrl-S', ' 选块'], ['Ctrl-O', ' 上下文']]

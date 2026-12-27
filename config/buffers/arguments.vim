@@ -655,6 +655,41 @@ def Marked(menu: dict<any>): list<dict<any>>
   return filter(copy(menu.all), (_, row) => row.marked)
 enddef
 
+# The tree may be showing a different project by the time the menu action
+# runs. Never apply this list to a new sidebar or a changed root.
+export def TreeTarget(): list<any>
+  if exists('*simpletree#FilterPaths') && exists('*simpletree#GetRoot')
+    for buf in tabpagebuflist()
+      if getbufvar(buf, '&filetype') ==# 'simpletree'
+        # Another tab can keep this buffer alive across a close/reopen.
+        return [buf, bufwinid(buf), call('simpletree#GetRoot', [])]
+      endif
+    endfor
+  endif
+  return []
+enddef
+
+export def FilterTree(menu: dict<any>): string
+  if empty(menu.tree) || TreeTarget() !=# menu.tree
+    return '文件树已变化，请重新打开参数列表'
+  endif
+  # As for quickfix, explicit marks take precedence over the current
+  # filter. Send paths only, without replacing a register or result list.
+  var rows = menu.marked > 0 ? Marked(menu) : menu.rows
+  var paths: list<string> = []
+  var seen: dict<bool> = {}
+  for row in rows
+    if !has_key(seen, row.name)
+      add(paths, row.name)
+      seen[row.name] = true
+    endif
+  endfor
+  if empty(paths) || !call('simpletree#FilterPaths', [paths])
+    return '未应用筛选，请检查路径、树根和数量'
+  endif
+  return printf('已按 %d 个文件筛选文件树', len(paths))
+enddef
+
 # Keep directory names private. Number distinct paths with the same basename
 # in copy order, reusing the number for later excerpts from the same file.
 def FileLabels(rows: list<dict<any>>): dict<string>
