@@ -246,6 +246,28 @@ let g:watch_excerpts = 1
             self.pty.send("]F")
             self.pty.wait(lambda s: s["tree_filter"] == "union" and all(n in s["tree_rows"] for n in names))
 
+    def test_mark_filter_uses_exact_snapshot_and_one_history_step(self):
+        setup = SETUP + "\nlet g:watch_tree_rows = 1\nlet g:watch_tree_marks = 1\n"
+        with self.pty.editor("forge", setup):
+            tree = self.open_tree()
+            src = self.pty.state.parent / "src"
+            cart, checkout, other = (str(src / name) for name in ("cart.txt", "checkout.txt", "nested/other.txt"))
+            self.pty.send(":SimpleTreeMarkPattern ^c\\(art\\|heckout\\)\r:SimpleTreeFilterMarked\r")
+            marked = self.pty.wait(lambda s: s["tree_filter"] == "marked" and len(s["tree_marks"]) == 2)
+            self.pty.send(":call setreg('a', ['checkout.txt', 'nested/other.txt'], 'V')\r:SimpleTreeFilterRegister a\r")
+            self.pty.wait(lambda s: s["tree_filter"] == "register" and "other.txt" in s["tree_rows"])
+            self.pty.send(":SimpleTreeFilterCombine xor\r:call setreg('a', ['cart.txt'], 'V')\r")
+            self.pty.wait(lambda s: s["tree_filter"] == "xor" and "checkout.txt" not in s["tree_rows"])
+            for op, expected in (("replace", {cart, other}), ("intersect", {cart}), ("subtract", {checkout}),
+                                 ("add", {cart, checkout, other}), ("xor", {checkout, other})):
+                self.pty.send(f":VimrcAction simple_tree_mark_filter_{op}\r")
+                result = self.pty.wait(lambda s: set(s["tree_marks"]) == expected)
+                self.assertEqual((result["origin"], result["tree_filter"]), (tree["origin"], "xor"))
+                self.pty.send("gU")
+                self.pty.wait(lambda s: s["tree_marks"] == marked["tree_marks"] and s["tree_redo"])
+            self.pty.send("[FgR")
+            self.pty.wait(lambda s: s["tree_filter"] == "register" and set(s["tree_marks"]) == {checkout, other})
+
     def test_argument_filter_uses_mark_intersection_without_changing_arguments(self):
         setup = SETUP + "\nlet g:watch_arguments = 1\nlet g:watch_tree_marks = 1\n"
         with self.pty.editor("forge", setup):

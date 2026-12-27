@@ -1201,6 +1201,33 @@ call writefile(['one hit', 'two hit', 'three hit'], 'result.txt')
             returned = self.pty.wait(lambda s: s["origin"] == original["origin"])
             self.assertEqual(returned["popups"], 0)
 
+    def test_finder_review_slice_from_command_line_preserves_match_columns(self):
+        setup = self.setup + """
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+call writefile(['甲 hit hit end', 'next hit'], 'result.txt')
+"""
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleFinderIGrep hit end\r")
+            self.pty.wait(lambda s: "1 result" in s["finder_status"] and "searching" not in s["finder_status"])
+            self.pty.send("\x1b[21~\x15hit")
+            self.pty.wait(lambda s: "2 results" in s["finder_status"] and "searching" not in s["finder_status"])
+            self.pty.send("\x1b[21~\x1bOS")
+            original = self.pty.wait(lambda s: "3 marked" in s["finder_status"] and "标记复核" in s["finder_status"])
+            self.pty.send(":SimpleFinderMarkSlice line 2\r")
+            self.pty.wait(lambda s: "1 marked" in s["finder_status"] and "甲 hit" in s["text"])
+            self.pty.send(":SimpleFinderMarkUndo\r")
+            self.pty.wait(lambda s: s["results"] == original["results"])
+            self.pty.send(":SimpleFinderMarkSlice! file 1\r")
+            self.pty.wait(lambda s: "2 marked" in s["finder_status"])
+            self.pty.send("\x1bOS:")
+            self.pty.wait(lambda s: "hit:" in s["finder_query"] and "searching" not in s["finder_status"])
+            self.pty.send("\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 2)
+            self.assertEqual([point[1:] for point in result["exported"]], [[1, 5], [2, 6]])
+
     def test_finder_review_unique_preserves_first_byte_and_follows_history(self):
         setup = self.setup + """
 let g:watch_finder = 1
@@ -1693,6 +1720,36 @@ call writefile(['TODO'], 'outside.py')
             self.pty.send("u")
             self.pty.wait(lambda s: not s["modified"])
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_review_slice_to_grouped_row_selection_and_undo(self):
+        before = ["甲=apple,A;1", "乙=梨,B;2", "丙=banana,A;3"]
+
+        def launch(home):
+            cli = terminal_drag.ROOT / "utils/jvide"
+            (home / "数据:1").write_text("\n".join(before) + "\n")
+            data = subprocess.check_output([cli, "--grep", "[^=,;]+", "--path", "数据:1", "--print-review"],
+                                           cwd=home, timeout=10)
+            (home / "fields").write_bytes(data)
+            return [cli, "--review-from", "fields", "--slice-by", "line", "--slice", "2:"]
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual(start["argc"], 9)
+            fields = ["apple", "A", "1", "梨", "B", "2", "banana", "A", "3"]
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == fields)
+            self.pty.send(" x/2 2\r")
+            self.pty.wait(lambda s: s["multi"] == fields[-3:] and not s["modified"])
+            self.pty.send(" xU x?2 2\r")
+            self.pty.wait(lambda s: s["multi"] == fields[:6])
+            self.pty.send(" xU xivalue 2\r")
+            self.pty.wait(lambda s: s["multi"] == ["A"])
+            self.pty.send(":SimpleMultiReplace 子\r3G")
+            self.pty.wait(lambda s: s["text"] == "丙=banana,子;3" and s["modified"])
+            self.pty.send("gg")
+            self.pty.wait(lambda s: s["text"] == before[0])
+            self.pty.send("u3G")
+            self.pty.wait(lambda s: s["text"] == before[2] and not s["modified"])
+
     def test_transpose_selected_columns_reselect_inverse_and_undo(self):
         before = ["甲=apple,猫;003", "乙=β,🍀;end"]
         setup = self.setup + self.multi + f"\ncall writefile({before!r}, 'table.txt')\n"
@@ -2073,6 +2130,30 @@ call setloclist(0, [{'filename':'text', 'lnum':2, 'col':4, 'text':'keep'}])
             self.pty.send(redo + "\x0a\x11")
             result = self.pty.wait(lambda s: len(s["exported"]) == 2)
             self.assertEqual(result["ranges"], [[5, 8, 2, "中 hit"], [7, 10, 3, "other hit"]])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_argument_slice_preserves_hidden_hits_and_exact_ranges(self):
+        def launch(home):
+            (home / "hits.txt").write_text("中 hit hit\n中 hit\nother hit\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "hit", "--path", "hits.txt"]
+
+        key, undo, redo = "\x1b[18~", "\x1b[20;2~", "\x1b[21;2~"
+        with self.pty.editor("ember", self.setup + self.multi, launch=launch):
+            self.pty.send(" ba" + key)
+            self.pty.wait(lambda s: "请先标记" in s.get("title", ""))
+            self.pty.send("\x1bOR\x0a中\x12")
+            before = self.pty.wait(lambda s: len(s["args"]) == 3 and "仅标记 4" in s["title"])
+            self.pty.send(key + "position 2\r")
+            self.pty.wait(lambda s: "没有符合位置" in s.get("title", ""))
+            self.pty.send(key + "line 2\r")
+            self.pty.wait(lambda s: s["args"] == before["args"][1:2] and "仅标记 2" in s["title"])
+            self.pty.send(undo)
+            self.pty.wait(lambda s: s["args"] == before["args"])
+            self.pty.send(key + "!file 1\r")
+            self.pty.wait(lambda s: s["args"] == before["args"][1:] and "仅标记 3" in s["title"])
+            self.pty.send(undo + key + "2\x1b" + redo + "\x0a\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual(result["ranges"], [[9, 12, 1, "中 hit hit"], [5, 8, 2, "中 hit"], [7, 10, 3, "other hit"]])
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
     def test_argument_mark_history_rechecks_exact_batch_before_redo(self):
