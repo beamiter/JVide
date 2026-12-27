@@ -142,6 +142,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderBuffers	simplefinder.txt	/*:SimpleFinderBuffers*
 :SimpleFinderChanges	simplefinder.txt	/*:SimpleFinderChanges*
 :SimpleFinderFiles	simplefinder.txt	/*:SimpleFinderFiles*
+:SimpleFinderFilterTree	simplefinder.txt	/*:SimpleFinderFilterTree*
 :SimpleFinderGitFiles	simplefinder.txt	/*:SimpleFinderGitFiles*
 :SimpleFinderGrep	simplefinder.txt	/*:SimpleFinderGrep*
 :SimpleFinderGrepBuffers	simplefinder.txt	/*:SimpleFinderGrepBuffers*
@@ -155,6 +156,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderLoclist	simplefinder.txt	/*:SimpleFinderLoclist*
 :SimpleFinderLog	simplefinder.txt	/*:SimpleFinderLog*
 :SimpleFinderMarkDown	simplefinder.txt	/*:SimpleFinderMarkDown*
+:SimpleFinderMarkFromFilter	simplefinder.txt	/*:SimpleFinderMarkFromFilter*
 :SimpleFinderMarkFromTree	simplefinder.txt	/*:SimpleFinderMarkFromTree*
 :SimpleFinderMarkRedo	simplefinder.txt	/*:SimpleFinderMarkRedo*
 :SimpleFinderMarkRepeated	simplefinder.txt	/*:SimpleFinderMarkRepeated*
@@ -377,6 +379,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeFilterMarked	simpletree.txt	/*:SimpleTreeFilterMarked*
 :SimpleTreeFilterQuickfix	simpletree.txt	/*:SimpleTreeFilterQuickfix*
 :SimpleTreeFilterRegister	simpletree.txt	/*:SimpleTreeFilterRegister*
+:SimpleTreeFilteredQuickfix	simpletree.txt	/*:SimpleTreeFilteredQuickfix*
 :SimpleTreeGrepMarked	simpletree.txt	/*:SimpleTreeGrepMarked*
 :SimpleTreeHealth	simpletree.txt	/*:SimpleTreeHealth*
 :SimpleTreeLog	simpletree.txt	/*:SimpleTreeLog*
@@ -409,6 +412,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeToggleAutoFollow	simpletree.txt	/*:SimpleTreeToggleAutoFollow*
 :SimpleTreeToggleAutoRefresh	simpletree.txt	/*:SimpleTreeToggleAutoRefresh*
 :SimpleTreeVersion	simpletree.txt	/*:SimpleTreeVersion*
+:SimpleTreeYankFilter	simpletree.txt	/*:SimpleTreeYankFilter*
 :SimpleTreeYankMarked	simpletree.txt	/*:SimpleTreeYankMarked*
 :SimpleWhichKey	simplewhichkey.txt	/*:SimpleWhichKey*
 :SimpleWhichKeyConflicts	simplewhichkey.txt	/*:SimpleWhichKeyConflicts*
@@ -881,6 +885,7 @@ g:simplewhichkey_width	simplewhichkey.txt	/*g:simplewhichkey_width*
 jvide	jvide.txt	/*jvide*
 jvide-argument-history	jvide.txt	/*jvide-argument-history*
 jvide-argument-slice	jvide.txt	/*jvide-argument-slice*
+jvide-argument-summary	jvide.txt	/*jvide-argument-summary*
 jvide-color-mouse	jvide.txt	/*jvide-color-mouse*
 jvide-colors	jvide.txt	/*jvide-colors*
 jvide-daemon	jvide.txt	/*jvide-daemon*
@@ -896,6 +901,7 @@ jvide-review-compare	jvide.txt	/*jvide-review-compare*
 jvide-review-merge	jvide.txt	/*jvide-review-merge*
 jvide-review-order	jvide.txt	/*jvide-review-order*
 jvide-review-slice	jvide.txt	/*jvide-review-slice*
+jvide-review-summary	jvide.txt	/*jvide-review-summary*
 jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
 jvide-terminal-preview	jvide.txt	/*jvide-terminal-preview*
@@ -998,6 +1004,7 @@ simplefinder-remote	simplefinder.txt	/*simplefinder-remote*
 simplefinder-remote-root	simplefinder.txt	/*simplefinder-remote-root*
 simplefinder-review	simplefinder.txt	/*simplefinder-review*
 simplefinder-simplecore	simplefinder.txt	/*simplefinder-simplecore*
+simplefinder-tree-filter	simplefinder.txt	/*simplefinder-tree-filter*
 simplefinder-tree-marks	simplefinder.txt	/*simplefinder-tree-marks*
 simplefinder-typing	simplefinder.txt	/*simplefinder-typing*
 simplefinder-validation	simplefinder.txt	/*simplefinder-validation*
@@ -1178,15 +1185,18 @@ simpletree#CanMarkFilter()	simpletree.txt	/*simpletree#CanMarkFilter()*
 simpletree#CanRedoMarks()	simpletree.txt	/*simpletree#CanRedoMarks()*
 simpletree#CanUndoMarks()	simpletree.txt	/*simpletree#CanUndoMarks()*
 simpletree#ExternalDropDirectory()	simpletree.txt	/*simpletree#ExternalDropDirectory()*
+simpletree#ExternalFilteredPaths()	simpletree.txt	/*simpletree#ExternalFilteredPaths()*
 simpletree#ExternalMarkedPaths()	simpletree.txt	/*simpletree#ExternalMarkedPaths()*
 simpletree#ExternalSelectedNode()	simpletree.txt	/*simpletree#ExternalSelectedNode()*
 simpletree#ExternalSelectedPath()	simpletree.txt	/*simpletree#ExternalSelectedPath()*
 simpletree#ExternalSetRoot()	simpletree.txt	/*simpletree#ExternalSetRoot()*
+simpletree#FilterAllPaths()	simpletree.txt	/*simpletree#FilterAllPaths()*
 simpletree#FilterArgs()	simpletree.txt	/*simpletree#FilterArgs()*
 simpletree#FilterFile()	simpletree.txt	/*simpletree#FilterFile()*
 simpletree#FilterPaths()	simpletree.txt	/*simpletree#FilterPaths()*
 simpletree#FilterRegister()	simpletree.txt	/*simpletree#FilterRegister()*
 simpletree#FilterRevision()	simpletree.txt	/*simpletree#FilterRevision()*
+simpletree#FilteredQuickfix()	simpletree.txt	/*simpletree#FilteredQuickfix()*
 simpletree#MarkArgs()	simpletree.txt	/*simpletree#MarkArgs()*
 simpletree#MarkFilter()	simpletree.txt	/*simpletree#MarkFilter()*
 simpletree#MarkPaths()	simpletree.txt	/*simpletree#MarkPaths()*
@@ -1195,6 +1205,7 @@ simpletree#MarkPatternView()	simpletree.txt	/*simpletree#MarkPatternView()*
 simpletree#MarkRevision()	simpletree.txt	/*simpletree#MarkRevision()*
 simpletree#MarkedCount()	simpletree.txt	/*simpletree#MarkedCount()*
 simpletree#ValidateMarkedFiles()	simpletree.txt	/*simpletree#ValidateMarkedFiles()*
+simpletree#YankFilter()	simpletree.txt	/*simpletree#YankFilter()*
 simpletree-backend	simpletree.txt	/*simpletree-backend*
 simpletree-commands	simpletree.txt	/*simpletree-commands*
 simpletree-contents	simpletree.txt	/*simpletree-contents*

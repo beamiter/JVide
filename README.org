@@ -202,6 +202,20 @@ jvide --review-from ../todos.json --review-from ../fixmes.json \
 也可用 =--print-locations= 或 =--print-paths= 导出。请把结果重定向到新文件，
 避免 shell 在读取前清空输入。导出为空时退出码为 1，清单无效时为 2。
 
+先用 =--print-summary= 核对将要打开的范围。以下命令分别统计每个文件的末两条记录和暂存区的改动。
+
+#+begin_src sh
+jvide --review-from ../todos.json --slice-by file --slice=-2: --print-summary
+jvide --git-changes --staged --print-summary
+#+end_src
+
+=--grep= 和 =--rg-json= 也能直接统计。命令在校验、筛选、排序和分页之后输出
+=jvide-summary-1= JSON。=totals= 给出总计，=files= 按文件首次出现的顺序列出路径和计数。
+例如同一行的三个不同位置各命中一次，=items= 和 =positions= 都是 3，
+=start_lines=、=repeated_lines= 和 =covered_lines= 都是 1。跨行范围重叠时，覆盖行只算一次。
+Git 纯删除记录计入 =deletion_anchors=，不会增加覆盖行数。概览不含原文和校验值。
+要保留可重新打开的清单，请用 =--print-review= 。
+
 =--grep= 用 ripgrep 从当前目录递归搜索，在终端 Vim 中打开第一处匹配。
 默认使用区分大小写的正则表达式。加 =--fixed-strings= 搜字面文本，或用
 =--ignore-case= 忽略大小写。搜索词以短横线开头时写成 ~--grep=-name~ 。
@@ -732,6 +746,7 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 若只想看部分参数，在同一标签页打开树后，回到编辑窗按 =Space ba=，输入路径筛选词，
 再按 =F6=。有 =Ctrl-D= 标记时使用所有标记项，包括当前筛选隐藏的项。未标记时使用
 当前结果。同一文件只显示一次。参数菜单保持打开，原有树标记、寄存器和 quickfix 不变。
+如果文件树隐藏了这批路径中的点文件，=F6= 会保留原筛选。先在树中按 =H= 显示点文件再试。
 
 也可在项目根目录用 =:SimpleTreeFilterFile ../files.txt= 查看上面导出的路径清单，
 或用 =:SimpleTreeFilterRegister a= 查看寄存器 a 中的路径。省略寄存器名会读取未命名
@@ -761,6 +776,11 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 省略参数会追加标记。=intersect= 只保留这批路径中的标记，=subtract= 取消这批路径的标记，
 =xor= 则逐个反转。使用保存的完整路径集合，包括隐藏和折叠的项，自动显示的祖先目录不计入。
 按 =gU= 整批撤销，=gR= 重做。撤销或重做时若发现路径类型改变，会停止本次操作。
+
+要保留手工标记，直接用 =:SimpleTreeYankFilter a= 把筛选出的相对路径复制到寄存器 a，
+或用 =:SimpleTreeYankFilter! a= 复制绝对路径。两者都按路径排序，包含明确选中的目录。
+=:SimpleTreeFilteredQuickfix= 只导出文件，每个文件从第一行开始。用 =:copen= 查看。
+动作面板也提供这三项操作。若路径已失效，保留原寄存器和 quickfix。
 
 要从当前树中挑选文件，按相对树根的路径匹配 Vim 正则。例如标记展开的 =src= 中所有
 可见的 Rust 文件，再取消生成目录中的标记。
@@ -1286,6 +1306,7 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 | 查找重复行 | =Shift-F2= 保留每个文件中同一起始行有多条标记的所有项，=Shift-F3= 只保留单次标记的行。只处理可见标记 |
 | 标记去重 | =Shift-F6= 在当前可见的标记中，每个文件的每个起始行只保留第一项。隐藏标记不变 |
 | 按序号取标记 | =F7= 输入 =-2:= 每个文件保留末两项，=line 2= 每行保留第二项，=!all odd= 去掉奇数项。只计可见标记 |
+| 导出概览 | =F8= 核对每个文件的条数、隐藏标记、起始位置、重复行、精确匹配和整行选段。上下滚动，按 =F8= 、回车或 =Esc= 回到原来的行 |
 | 撤销和重做 | =Shift-F9= 撤销一次标记或选段操作，=Shift-F10= 重做。批量操作只占一步 |
 | 精选行列 | 在预览中用 =/= 查找或用 =:= 定位，再按 =Ctrl-L= 把该位置带回列表并标记 |
 | 选中一块 | 在本地直连终端的 Git 或搜索命中预览里按 =H= ，再按 =Ctrl-L= 带回整块 |
@@ -2617,7 +2638,15 @@ Git 树筛选读取树根下的磁盘状态，包含未跟踪文件，忽略未�
 ={i}= 表示当前行内第几个选区。三者从 1 开始，可以加宽度补零。例如第一行
 =中文 id id= 的两个 =id= 套用 ={text}_{line:2}_{col}_{i}= 后得到
 =中文 id_01_8_1 id_01_11_2=。第二个位置仍取自原行，下一行的 ={i}= 重新从 1 开始。
+
+若第一行和第三行分别为 =甲 A= 和 =乙 A=，选中这四个字段，在 =Space xt= 输入
+={row:2}-{field:1}-{text}-{occurrence}/{count}= 。第三行的预览为
+=02-乙-乙-1/1 02-乙-A-2/2= 。={row}= 跳过未选中的行，={field:1}= 读取同行第一个选区的原文，
+={field:-1}= 取最后一个。任一行缺少指定字段时整批取消。={occurrence}= 和 ={count}=
+按原文区分大小写，在全部选区中统计当前是第几次出现、总共出现多少次。
+
 模板至少包含一个字段，限单行 4,096 字节，展开后合计最多 16 MiB。
+使用原文、同行字段或出现次数时，原选区文本合计也以 16 MiB 为限。
 长行预览只截取选区和附近的文字。样本合计超过 1 MiB 时省略实时预览，
 确认时仍会校验全部选区并在完整原文上编辑。
 
@@ -3363,6 +3392,12 @@ quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被�
 =:SimpleFinderMarkFromTree!=。只匹配显式标记的文件，不展开目录标记。复核时按进入
 复核之前的查询处理，其余标记不变。搜索尚未完成、结果被截断或一次增删超过 8,192 行时，
 请缩小范围后再操作。用 =Shift-F9= 撤销，不影响文件树。
+
+如果想保留树内的原有标记，按 =F2= 将 Finder 全部已标记文件设为树的路径筛选，
+再按 =F12= 标记当前查询中属于这批文件的匹配行。=Shift-F12= 取消这些标记。
+这三个键也可在 =F4= 复核中使用，对应命令为 =:SimpleFinderFilterTree= 、
+=:SimpleFinderMarkFromFilter= 和 =:SimpleFinderMarkFromFilter!= 。
+若树未显示点文件，传入含点文件的列表会整批取消。可先在树中按 =H= 再传入。
 
 在 Finder 的 =F4= 复核列表中，按 =Shift+↑= 或 =Shift+↓= 将焦点行上移或下移一格。
 焦点跟随该行，首尾不循环。每次移动都可以用 =Shift-F9= 撤销、=Shift-F10= 重做。

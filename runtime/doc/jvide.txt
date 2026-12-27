@@ -342,6 +342,22 @@ Use --print-review to save just the selected records and the checksums
 of files they refer to, --print-locations to export jumps or --print-paths
 to export distinct paths. Empty exports exit 1. Invalid input exits 2.
 
+                                                  *jvide-review-summary*
+Use --print-summary with --grep, --rg-json, --git-changes or --review-from
+to count the verified results after all filters, ordering and paging. >
+    jvide --git-changes --staged --print-summary
+    jvide --review-from combined.json --slice-by file --slice=-2: --print-summary
+<
+The jvide-summary-1 JSON object has a kind (search or git), totals and a
+files array in first appearance order. Each path has the same counts as
+the totals, which also include the number of files. Items count records.
+Positions count distinct starting lines and byte columns within each file.
+start_lines counts distinct starting lines and repeated_lines counts those
+with multiple records. covered_lines counts each line in overlapping ranges
+once. Pure Git deletions contribute to deletion_anchors and start positions
+without adding covered lines. Use --print-review for a reopenable manifest.
+See |jvide-argument-summary| for checking a selection in Vim.
+
                                                     *jvide-review-slice*
 Use --slice to keep positions after filtering, deduplication and sorting.
 Use --exclude-slice to omit those positions. Both operate before paging.
@@ -458,8 +474,9 @@ Add ! to show only explicitly marked files in the list. Repeat to refresh
 the snapshot or press gF in the tree to restore manual expansion.
 With the tree open in this tab, press F6 in |:JVideArgs| to filter the
 tree to the marked arguments, including hidden marks. With no marks,
-the current results are used. The menu remains open. To view a list of
-paths directly use |:SimpleTreeFilterFile| or |:SimpleTreeFilterRegister|.
+the current results are used. The menu remains open. A hidden dotfile
+cancels the entire F6 operation. Show dotfiles with H in the tree first.
+To view a path list use |:SimpleTreeFilterFile| or |:SimpleTreeFilterRegister|.
 Add ! to intersect with explicit file marks.
 In the tree, [F and ]F revisit previous and next path sets, even after
 gF. The original list, register or Git query is not read again. See
@@ -532,6 +549,9 @@ temporary filters, enter - at the F6 prompt. In Grep and IGrep, CTRL-B
 selects the focused file's matches. Use Space xt and enter {text}_{n}
 to preview numbered names. Try {line:3}_{col}_{i} to include the original
 line number, byte column and index within the line. See |:SimpleMultiTemplate|.
+Use {field:1} to insert the first selected text on the same line. {row}
+numbers only lines with selections. {occurrence}/{count} shows the index
+and total across all selections with exactly the same original text.
 
 After a Grep, IGrep or GrepBuffers search, press F9 to mark the focused
 file's matching rows or F10 to mark all current results. Repeat to clear
@@ -553,6 +573,11 @@ See |:SimpleFinderMarkTree| for alternative bindings and restrictions.
 To go the other way, F11 marks the current search rows for files marked
 in the tree. Shift-F11 removes those rows from Finder marks. Directory
 marks never imply their children. See |:SimpleFinderMarkFromTree|.
+Use F2 to filter the tree by marked files while keeping its marks intact.
+F12 and Shift-F12 add or remove matching search rows using the tree filter.
+See |:SimpleFinderFilterTree| and |:SimpleFinderMarkFromFilter|. To copy
+those paths or send the filtered files to a new quickfix list, see
+|:SimpleTreeYankFilter| and |:SimpleTreeFilteredQuickfix|.
 
 To reorder selections press Space xo.
 Use |:SimpleMultiSort| with line natural to keep the rows independent.
@@ -695,6 +720,15 @@ press CTRL-L again to mark the displayed position and return to the
 list. Unmarking restores the original position. If the file changes,
 choose a fresh preview position or unmark the entry before exporting.
 Esc in the list discards the marks.
+
+                                                   *jvide-argument-summary*
+Press F8 to inspect what CTRL-Q or CTRL-K would export. The summary
+counts all marks, including hidden ones, or all filtered entries when
+there are no marks. Check distinct starting positions, starting lines,
+lines with multiple entries, exact matches, whole-line selections and
+the count for each file. This view reads no file contents. Export still
+checks the captured ranges. Scroll with the arrow keys and press F8,
+Enter or Esc to return to the same row and query.
 
                                                    *jvide-argument-history*
 In the list, marks are grouped by file and starting line. Shift-F2 keeps
