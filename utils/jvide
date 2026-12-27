@@ -28,7 +28,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --print-review > review.json
     jvide --review-from review.json
     jvide --review-from review.json --lines 50: --limit-per-file 10
-    jvide --review-from a.json --review-from b.json --unique-items --print-review
+    jvide --review-from a.json --review-from b.json --unique-by line --sort-review asc --print-review
     jvide --review-from review.json --items 51:100 --print-paths
     jvide --git-changes --staged --print-review | jvide --review-from -
     jvide --git-changes --staged --print-locations -0 | jvide --locations-from - -0
@@ -86,8 +86,11 @@ page, e.g. to fit system argument limits. All files are checked first.
 Repeat --review-from to combine reviews of the same kind in order.
 Use --items FIRST:LAST to select original item numbers across inputs
 (1-based, inclusive). Exclusions take priority. Use --unique-items
-to keep only the first copy of each identical record before per-file
-paging. Export the result with --print-review, --print-locations or
+(--unique-by item) for identical records, or group by position, line
+or file. Keep the first surviving record per group unless --keep-last
+is set. Then optionally sort by path bytes, line and byte column with
+--sort-review asc or desc. Equal positions stay in input order.
+Per-file paging comes last. Export with --print-review, --print-locations or
 --print-paths. Combined inputs share the same size and item limits.
 Use --grep for a case-sensitive ripgrep regex in the current directory.
 Repeat --grep to match any pattern in one search. All search options
@@ -1432,12 +1435,10 @@ def read_reviews(sources):
     return files, items, git, list(verified)
 
 
-def select_review(args, scope, items, verified):
-    # Number before filtering. Deduplicate only complete records, since
-    # the same jump can refer to different selections or deletion anchors.
+def select_review(args, scope, files, items, verified):
+    # Item numbers always refer to the concatenated, unfiltered inputs.
     numbers = LineFilter(args.items, args.exclude_items)
     allowed = [scope.accepts(path) for path in verified]
-    seen = set()
     selected = []
     for number, item in enumerate(items, 1):
         index, line, _, count, _, _ = item
@@ -1445,13 +1446,23 @@ def select_review(args, scope, items, verified):
             continue
         if scope.lines and not scope.lines.accepts(line, line + max(1, count)):
             continue
-        if args.unique_items:
-            key = tuple(item)
-            if key in seen:
-                continue
-            seen.add(key)
-        if scope.window is None or scope.window.take(verified[index]):
-            selected.append(item)
+        selected.append(item)
+    if args.unique_by:
+        # Compare prefixes of the remapped record. Preserve the order of
+        # the actual survivors even when keeping the last row of a group.
+        width = {"file": 1, "line": 2, "position": 3, "item": 6}[args.unique_by]
+        groups = {}
+        for item in reversed(selected) if args.keep_last else selected:
+            groups.setdefault(tuple(item[:width]), item)
+        selected = list(groups.values())
+        if args.keep_last:
+            selected.reverse()
+    if args.sort_review:
+        names = [os.fsencode(name) for name, _ in files]
+        selected.sort(key=lambda item: (names[item[0]], item[1], item[2]),
+                      reverse=args.sort_review == "desc")
+    if scope.window is not None:
+        selected = [item for item in selected if scope.window.take(verified[item[0]])]
     if not selected:
         if args.print_paths or args.print_locations or args.print_review:
             raise SystemExit(1)
@@ -1903,8 +1914,15 @@ def main():
                         help="include these original review item numbers (1-based, repeatable)")
     parser.add_argument("--exclude-items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
                         help="omit these original review item numbers (repeatable)")
-    parser.add_argument("--unique-items", action="store_true",
-                        help="keep the first identical record across saved reviews before per-file limits")
+    unique = parser.add_mutually_exclusive_group()
+    unique.add_argument("--unique-items", dest="unique_by", action="store_const", const="item",
+                        help="shorthand for --unique-by item")
+    unique.add_argument("--unique-by", choices=("item", "position", "line", "file"),
+                        help="keep the first matching record per group across saved reviews")
+    parser.add_argument("--keep-last", action="store_true",
+                        help="keep the last matching record per group when deduplicating")
+    parser.add_argument("--sort-review", choices=("asc", "desc"),
+                        help="sort saved results by path, line and byte before per-file limits")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
     sources.add_argument("--grep", metavar="PATTERN", action="append",
@@ -1977,8 +1995,10 @@ def main():
     args = parser.parse_args()
     search = args.rg_json is not None or args.grep is not None
     filterable = search or args.git_changes or args.review_from is not None
-    if (args.items or args.exclude_items or args.unique_items) and not args.review_from:
-        parser.error("--items, --exclude-items and --unique-items require --review-from")
+    if (args.items or args.exclude_items or args.unique_by or args.keep_last or args.sort_review) and not args.review_from:
+        parser.error("--items, --exclude-items, --unique-items, --unique-by, --keep-last and --sort-review require --review-from")
+    if args.keep_last and not args.unique_by:
+        parser.error("--keep-last requires --unique-by or --unique-items")
     if (args.lines or args.exclude_lines) and not filterable:
         parser.error("--lines and --exclude-lines require --grep, --rg-json, --git-changes or --review-from")
     if args.skip_per_file is not None or args.limit_per_file is not None:
@@ -2085,7 +2105,7 @@ def main():
                 files, metadata = scan.search(changes, output)
             elif args.review_from:
                 table, items, git, verified = read_reviews(args.review_from)
-                items = select_review(args, scope, items, verified)
+                items = select_review(args, scope, table, items, verified)
                 if args.print_review:
                     return export_review_subset(table, items, git)
                 if output is not None:
