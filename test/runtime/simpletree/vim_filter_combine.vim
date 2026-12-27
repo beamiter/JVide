@@ -170,6 +170,16 @@ win_gotoid(EDITOR)
 # Temporary name filters and tabs without the tree are not comparable.
 assert_true(simpletree#FilterPaths([B]))
 assert_true(simpletree#CanCombineFilters())
+# The nearest operand is xor (four paths), behind an unfiltered view.
+# A lower limit must not fall back to the older three-path register.
+const LIMITED = simpletree#FilterRevision()
+g:simpletree_filter_max_results = 3
+assert_true(simpletree#CanMarkFilter())
+assert_false(simpletree#CanCombineFilters())
+assert_false(simpletree#CombineFilters('union'))
+assert_equal(LIMITED, simpletree#FilterRevision())
+g:simpletree_filter_max_results = 500
+assert_true(simpletree#CanCombineFilters())
 assert_false(simpletree#CombineFilters('intersect'))
 SimpleTreeFilterBack
 Check('', [])

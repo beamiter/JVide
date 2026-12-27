@@ -3566,7 +3566,7 @@ def PreviousPathFilter(): number
   while at >= 0 && empty(s_filter_history[at].paths)
     at -= 1
   endwhile
-  return at
+  return at >= 0 && len(s_filter_history[at].paths) <= FilterMaxResults() ? at : -1
 enddef
 
 export def CanCombineFilters(): bool
