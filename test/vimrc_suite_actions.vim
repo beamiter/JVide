@@ -312,6 +312,11 @@ command! SimpleTreeFilterMarked g:filter_source = 'marked'
 command! SimpleTreeFilterBookmarks g:filter_source = 'bookmarks'
 command! SimpleTreeMarkUndo g:mark_action = 'undo'
 command! SimpleTreeMarkRedo g:mark_action = 'redo'
+command! -bang SimpleTreeYankMarked g:mark_action = <bang>0 ? 'absolute' : 'relative'
+command! SimpleTreeMarkRegister g:mark_action = 'register'
+assert_false(Has('tree_yank_marked'))
+assert_false(Has('tree_yank_absolute'))
+assert_false(Has('tree_mark_register'))
 assert_false(Has('tree_filter_marked'))
 assert_false(Has('tree_filter_bookmarks'))
 assert_false(Has('tree_mark_visible'))
@@ -330,6 +335,10 @@ assert_equal('undo', g:mark_action)
 g:redo_marks = true
 g:tree_marks = 0
 assert_false(Has('tree_filter_marked'))
+assert_false(Has('tree_yank_marked'))
+assert_false(Has('tree_yank_absolute'))
+VimrcAction simple_tree_mark_register
+assert_equal('register', g:mark_action)
 VimrcAction simple_tree_filter_bookmarks
 assert_equal('bookmarks', g:filter_source)
 unlet g:tree_marks
@@ -340,6 +349,10 @@ assert_true(Has('tree_filter_git'))
 VimrcAction simple_tree_filter_git
 assert_equal('git', g:filter_source)
 win_gotoid(edit_window)
+VimrcAction simple_tree_yank_marked
+assert_equal('relative', g:mark_action)
+VimrcAction simple_tree_yank_absolute
+assert_equal('absolute', g:mark_action)
 VimrcAction simple_tree_mark_redo
 assert_equal('redo', g:mark_action)
 VimrcAction simple_tree_filter_marked
@@ -378,6 +391,9 @@ assert_equal('location', get(g:, 'filter_source', ''))
 VimrcAction simple_tree_clear_filter
 assert_equal('', g:filter_source)
 win_execute(tree_window, 'close')
+assert_false(Has('tree_yank_marked'))
+assert_false(Has('tree_yank_absolute'))
+assert_false(Has('tree_mark_register'))
 assert_false(Has('tree_mark_undo'))
 assert_false(Has('tree_mark_redo'))
 assert_false(Has('tree_filter_marked'))

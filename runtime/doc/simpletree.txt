@@ -170,6 +170,45 @@ and rebuild all services together.
         symlinks and paths outside the root are skipped. Existing marks
         survive. Importing does not open files, move focus or edit the list.
 
+                                              *:SimpleTreeYankMarked*
+:SimpleTreeYankMarked[!] [register]
+        Copy all marks in path order to a linewise register. Paths are
+        relative to the tree root. Use ! for absolute paths. Hidden files,
+        collapsed children and marked directories are included.
+
+                                              *:SimpleTreeMarkRegister*
+:SimpleTreeMarkRegister [register]
+        Add paths from a characterwise or linewise register to the marks.
+        Both commands default to the unnamed register. Specify a letter,
+        digit, - or, with a working Vim clipboard, + or *. Uppercase
+        letters append on export. In the tree, "agY saves the marks in
+        register a and "agP imports them. For absolute paths use >
+          :SimpleTreeYankMarked! a
+          :SimpleTreeMarkRegister a
+<
+                                              *:SimpleTreeMarkFile*
+:SimpleTreeMarkFile {file}
+        Read a local regular file of up to 8 MiB with LF or CRLF line
+        endings. The list filename follows the current working directory.
+        For example, run this in a shell at the project root >
+          jvide --grep TODO --print-paths > /tmp/review.txt
+<       Then open a tree at that root and run >
+          :SimpleTreeMarkFile /tmp/review.txt
+<
+        All three transfers require a tree in this tab. Use one literal
+        file or directory path per line, relative to the tree root or
+        absolute. Spaces, wildcards and suffixes such as :1 are part of
+        the name. A leading ./ and a trailing / on directories are allowed.
+        Imports merge duplicate paths and preserve other marks, the
+        current view and filter. Use gU or gR for the entire change.
+
+        An empty list, blank line, embedded CR, LF or NUL, missing file,
+        unreadable file, symlink leaf, .. component, or path outside or
+        equal to the root cancels the transfer. Limits are 50000 paths,
+        4096 bytes per input path and 4 MiB for the distinct paths
+        (absolute path length in bytes plus 64 per entry). A failed
+        transfer leaves marks, history and the target register intact.
+
                                               *:SimpleTreeMarkVisible*
 :SimpleTreeMarkVisible[!]
         Mark every readable regular file in the current tab's tree view,
@@ -375,6 +414,8 @@ gI      Invert visible file marks. Same as :SimpleTreeMarkVisible!.
 gM      Clear all marks.  Also available as |:SimpleTreeMarkClear|.
 gU      Undo a mark change. See |:SimpleTreeMarkUndo|.
 gR      Redo a mark change. See |:SimpleTreeMarkRedo|.
+gY      Copy marked paths to a register. See |:SimpleTreeYankMarked|.
+gP      Add marks from a register. See |:SimpleTreeMarkRegister|.
 P       Preview while keeping tree focus. In JVide's ordinary terminal
         mode, see |g:simpletree_popup_preview|.
 K       Show the full name and parent directory without opening the file
@@ -434,10 +475,10 @@ clear_filter, find, find_next, find_prev, sort_cycle, sort_reverse,
 bookmark_toggle,
 bookmark_list, bookmark_next, bookmark_prev, mark_toggle, mark_next,
 mark_prev, mark_siblings, mark_visible, invert_visible, mark_clear, mark_undo,
-mark_redo.
+mark_redo, yank_marked, mark_register.
 
-The default gU and gR bindings respect existing mappings. Use mark_undo
-and mark_redo in |g:simpletree_mappings| to assign them explicitly.
+The default gU, gR, gY and gP bindings respect existing mappings. Use
+|g:simpletree_mappings| to assign their actions explicitly.
 
 The mark_toggle action installs a Visual-mode mapping on the same key as its
 Normal-mode one, so remapping it moves both.

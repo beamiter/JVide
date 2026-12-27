@@ -2792,6 +2792,7 @@ var s_marked: dict<bool> = {}
 # changes, never a complete copy of a large marked set on each keystroke.
 const MARK_HISTORY_STEPS = 64
 const MARK_HISTORY_BUDGET = 4 * 1024 * 1024
+const MARK_PATH_OVERHEAD = 64
 var s_mark_history: list<dict<any>> = []
 var s_mark_position = 0
 var s_mark_cost = 0
@@ -2804,7 +2805,7 @@ enddef
 
 def MarkCost(paths: list<string>): number
   # Include an allowance for the list entry and string allocation.
-  var cost = 64 * len(paths)
+  var cost = MARK_PATH_OVERHEAD * len(paths)
   for path in paths
     cost += strlen(path)
     if cost > MARK_HISTORY_BUDGET
@@ -4022,6 +4023,8 @@ const KEY_ACTIONS: dict<string> = {
   reveal_active: 'OnRevealActive',
   yank_name: 'OnYankPath',
   yank_path: 'OnYankAbsPath',
+  yank_marked: 'YankMarked',
+  mark_register: 'MarkRegister',
   system_open: 'OnSystemOpen',
   filter: 'OnFilter',
   filter_quickfix: 'FilterQuickfix',
@@ -4097,6 +4100,8 @@ const DEFAULT_KEYS: dict<string> = {
   'f': 'reveal_active',
   'y': 'yank_name',
   'Y': 'yank_path',
+  'gY': 'yank_marked',
+  'gP': 'mark_register',
   'gx': 'system_open',
   'F': 'filter',
   'gQ': 'filter_quickfix',
@@ -4237,6 +4242,7 @@ def InstallKeymaps()
   # mapcheck('gU') also reports a shorter 'g' prefix such as SimpleWhichKey.
   # Only an exact mapping or a longer sequence would be shadowed by <nowait>.
   var occupied: dict<bool> = {}
+  const guarded = ['gU', 'gR', 'gY', 'gP']
   var mapped = EffectiveKeymap()
   for key in keys(mapped)
     if strlen(key) > 2
@@ -4245,12 +4251,12 @@ def InstallKeymaps()
   endfor
   for mapping in maplist()
     var key = mapping.lhs[: 1]
-    if (key ==# 'gU' || key ==# 'gR') && (mapping.mode ==# ' ' || stridx(mapping.mode, 'n') >= 0)
+    if index(guarded, key) >= 0 && (mapping.mode ==# ' ' || stridx(mapping.mode, 'n') >= 0)
       occupied[key] = true
     endif
   endfor
   for [key, action] in items(mapped)
-    if (key ==# 'gU' || key ==# 'gR') && has_key(occupied, key)
+    if index(guarded, key) >= 0 && has_key(occupied, key)
       # An invalid override was ignored by EffectiveKeymap(). It must
       # not grant the fallback binding priority over an existing key.
       var requested: any = type(overrides) == v:t_dict ? get(overrides, key, '') : ''
@@ -4281,7 +4287,8 @@ def InstallKeymaps()
     if Fn ==# ''
       continue
     endif
-    cmds->add('nnoremap <nowait> <silent> <buffer> ' .. key .. ' <Cmd>call simpletree#' .. Fn .. '()<CR>')
+    var args = action ==# 'yank_marked' || action ==# 'mark_register' ? 'v:register' : ''
+    cmds->add('nnoremap <nowait> <silent> <buffer> ' .. key .. ' <Cmd>call simpletree#' .. Fn .. '(' .. args .. ')<CR>')
     var VFn = get(VISUAL_ACTIONS, action, '')
     if VFn !=# ''
       # `:<C-u>` 而不是 `<Cmd>`：'< 和 '> 只有在离开可视模式后才更新，
@@ -6467,6 +6474,8 @@ def BuildHelpLines(): list<string>
     'gI    反选上述文件，保留其他标记',
     'gM    清除全部标记',
     'gU / gR  撤销/重做标记操作（不更改文件）',
+    'gY    将已标记路径复制到寄存器（相对树根，每行一条）',
+    'gP    从寄存器导入路径并标记，可用 "agY / "agP 指定寄存器',
     '?     显示/关闭本帮助面板',
   ]
   if UseLivePrompt()
@@ -8277,6 +8286,11 @@ export def FilterStaged()
   FilterGit(true)
 enddef
 
+def TreePathPrefix(): string
+  var root = WINDOWS_PATHS ? substitute(s_root, '\\', '/', 'g') : s_root
+  return root[-1 :] ==# '/' ? root : root .. '/'
+enddef
+
 # Bookmarks span projects, and both sets may include rows hidden by an
 # earlier filter. Validate their paths independently of the visible index.
 def FilterSavedPaths(bookmarks: bool)
@@ -8292,10 +8306,7 @@ def FilterSavedPaths(bookmarks: bool)
   var limit = FilterMaxResults()
   var parents: dict<bool> = {}
   var paths: dict<bool> = {}
-  var prefix = WINDOWS_PATHS ? substitute(s_root, '\\', '/', 'g') : s_root
-  if prefix[-1 :] !=# '/'
-    prefix ..= '/'
-  endif
+  var prefix = TreePathPrefix()
   for path in keys(bookmarks ? s_bookmarks : s_marked)
     # Reject unrelated bookmarks before any filesystem lookup. Only canonical
     # descendants can correspond to a row returned by the scanner.
@@ -8370,13 +8381,9 @@ export def FilterQuickfix(location: bool = false)
   echo printf('[SimpleTree] %d files in filter, %d marks retained', len(paths), len(s_marked))
 enddef
 
-export def MarkQuickfix(location: bool = false)
-  if s_root ==# '' || !WinValid()
-    echo '[SimpleTree] open the tree in this tab first'
-    return
-  endif
+def AddImportedMarks(paths: list<string>)
   var added: list<string> = []
-  for path in keys(ResultFiles(location))
+  for path in paths
     SetMark(path, true, added)
   endfor
   if !empty(added)
@@ -8384,6 +8391,193 @@ export def MarkQuickfix(location: bool = false)
     Render()
   endif
   echo printf('[SimpleTree] %d new marks, %d total', len(added), len(s_marked))
+enddef
+
+export def MarkQuickfix(location: bool = false)
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return
+  endif
+  AddImportedMarks(keys(ResultFiles(location)))
+enddef
+
+def PathRegister(name: string): string
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return ''
+  endif
+  var reg = name ==# '' ? '"' : name
+  if reg !~# '\m^[a-zA-Z0-9"*+-]$' || ((reg ==# '*' || reg ==# '+') && !has('clipboard_working'))
+    echo '[SimpleTree] choose an available text register'
+    return ''
+  endif
+  return reg
+enddef
+
+# Match the path list produced by jvide --print-paths.
+const MARK_LIST_BYTES = 8 * 1024 * 1024
+const MARK_LIST_ROWS = 50000
+
+# List entries are literal paths, never Ex arguments, glob patterns or
+# file:line locations. Check spelling before probing the filesystem. In
+# particular, collapsing ".." could hide a traversal through a symlink.
+def MarkListPath(row: string, prefix: string): string
+  if row ==# '' || strlen(row) > 4096 || row =~# '\m[\r\n]'
+    return ''
+  endif
+  var key = WINDOWS_PATHS ? substitute(row, '\\', '/', 'g') : row
+  if stridx(key, prefix) == 0
+    key = strpart(key, strlen(prefix))
+  elseif key[0] ==# '/' || (WINDOWS_PATHS && key =~# '^\a:')
+    return ''
+  elseif stridx(key, './') == 0
+    key = strpart(key, 2)
+  endif
+  if key ==# '' || key =~# '\m^/\|//\|\%(^\|/\)\.\.\=\%(/\|$\)'
+    return ''
+  endif
+  return prefix .. key
+enddef
+
+# Validate the entire transfer before writing a register or changing marks.
+# Apply the history budget here too, so one import is always undoable.
+def CheckedMarkPaths(rows: list<string>, prefix: string): list<string>
+  if empty(rows) || len(rows) > MARK_LIST_ROWS
+    echo '[SimpleTree] expected 1 to 50000 paths'
+    return []
+  endif
+  var paths: list<string> = []
+  var seen: dict<bool> = {}
+  var parents: dict<bool> = {}
+  var remaining = MARK_HISTORY_BUDGET
+  for i in range(len(rows))
+    var path = MarkListPath(rows[i], prefix)
+    var directory = path[-1 :] ==# '/'
+    if directory
+      path = strpart(path, 0, strlen(path) - 1)
+    endif
+    if path ==# '' || (!has_key(seen, path) && !EligibleTreePath(path, parents, true))
+        || (directory && !isdirectory(path))
+      echo printf('[SimpleTree] path %d must name a readable file or directory below the tree root', i + 1)
+      return []
+    endif
+    if !has_key(seen, path)
+      remaining -= MARK_PATH_OVERHEAD + strlen(path)
+      if remaining < 0
+        echo '[SimpleTree] path list exceeds the mark history budget'
+        return []
+      endif
+      seen[path] = true
+      add(paths, path)
+    endif
+  endfor
+  return paths
+enddef
+
+export def YankMarked(register: string = '', absolute: bool = false): bool
+  var reg = PathRegister(register)
+  if reg ==# ''
+    return false
+  endif
+  if empty(s_marked)
+    echo '[SimpleTree] no marks'
+    return false
+  endif
+  var prefix = TreePathPrefix()
+  var paths = CheckedMarkPaths(MarkedPaths(), prefix)
+  if empty(paths)
+    return false
+  endif
+  if !absolute
+    map(paths, (_, path) => strpart(path, strlen(prefix)))
+  endif
+  try
+    if setreg(reg, paths, 'V') == 0
+      echo printf('[SimpleTree] copied %d paths to register %s', len(paths), reg)
+      return true
+    endif
+  catch
+  endtry
+  echo '[SimpleTree] could not write register ' .. reg
+  return false
+enddef
+
+def ImportMarkRows(rows: list<string>): bool
+  var paths = CheckedMarkPaths(rows, TreePathPrefix())
+  if empty(paths)
+    return false
+  endif
+  AddImportedMarks(paths)
+  return true
+enddef
+
+export def MarkRegister(register: string = ''): bool
+  var reg = PathRegister(register)
+  if reg ==# ''
+    return false
+  endif
+  var root = s_root_generation
+  var session = s_session_generation
+  var info: dict<any>
+  try
+    info = getreginfo(reg)
+  catch
+    echo '[SimpleTree] could not read register ' .. reg
+    return false
+  endtry
+  if root != s_root_generation || session != s_session_generation || !WinValid()
+    return false
+  endif
+  if empty(info) || index(['v', 'V'], info.regtype) < 0
+    echo '[SimpleTree] expected one path per line in register ' .. reg
+    return false
+  endif
+  return ImportMarkRows(info.regcontents)
+enddef
+
+export def MarkFile(file: string): bool
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
+  if file ==# '-' || getftype(file) !=# 'file' || !filereadable(file)
+    echo '[SimpleTree] expected a readable local path list file'
+    return false
+  endif
+  var size = getfsize(file)
+  if size <= 0 || size > MARK_LIST_BYTES
+    echo '[SimpleTree] expected a nonempty path list of at most 8 MiB'
+    return false
+  endif
+  var rows: list<string>
+  try
+    # Binary mode keeps literal bytes (including a BOM). readfile() maps
+    # embedded NULs to newlines within a row, rejected by MarkListPath().
+    rows = readfile(file, 'b', MARK_LIST_ROWS + 2)
+  catch
+    echo '[SimpleTree] could not read path list'
+    return false
+  endtry
+  if len(rows) > MARK_LIST_ROWS + 1
+    echo '[SimpleTree] too many paths in list'
+    return false
+  endif
+  var bytes = len(rows) - 1
+  for i in range(len(rows))
+    bytes += strlen(rows[i])
+    # Only a CR immediately before an LF belongs to the line ending.
+    if i < len(rows) - 1 && rows[i][-1 :] ==# "\r"
+      rows[i] = strpart(rows[i], 0, strlen(rows[i]) - 1)
+    endif
+  endfor
+  if bytes != size
+    echo '[SimpleTree] path list changed while reading'
+    return false
+  endif
+  if rows[-1] ==# ''
+    remove(rows, -1)
+  endif
+  return ImportMarkRows(rows)
 enddef
 
 # Only finite, ordinary local files. Take text from the exact loaded buffer
