@@ -17,7 +17,7 @@
 *:SimpleMultiAbove*            Add a cursor above.
 *:SimpleMultiBelow*            Add a cursor below.
 *:SimpleMultiReplace* [!] [text]   Replace all selections. ! keeps case.
-|:SimpleMultiTemplate|         Combine text, positions and counters.
+|:SimpleMultiTemplate|         Combine fields, positions and counts.
 |:SimpleMultiSubstitute|       Substitute within each selection.
 |:SimpleMultiSort|             Sort selected text by bytes or natural order.
 |:SimpleMultiAlign|            Align selected fields across lines.
@@ -702,7 +702,7 @@ keys. Example for copying distinct matching lines to register a >
 
                                                    *:SimpleMultiTemplate*
 :SimpleMultiTemplate [template]
-    Combine original text, source positions and counters. For example, on
+    Combine fields, source positions and counters. For example, on
     a line containing "alice bob", create "user_001_alice user_002_bob" with >
         :.SimpleMultiSearch \k\+
         :SimpleMultiTemplate user_{n:3}_{text}
@@ -710,6 +710,10 @@ keys. Example for copying distinct matching lines to register a >
     Use at least one of the following fields. Fields are case-sensitive.
 
         {text}                  Original text, empty at an insertion cursor.
+        {field:N}               Original Nth selection on the same line.
+        {row}                   Index among lines containing selections.
+        {occurrence}            Index among selections with this exact text.
+        {count}                 Total selections with this exact text.
         {line}                  Original line number in the buffer.
         {col}                   Original byte column at the selection start.
         {i}                     Index among selections on this line.
@@ -718,9 +722,24 @@ keys. Example for copying distinct matching lines to register a >
         {n:width:start}         Start at a value, e.g. {n:2:9} gives 09, 10.
         {n:width:start:step}    Set a positive, zero or negative increment.
 
+    Fields refer to the active selections in file order before any edit.
+    Use {field:1} for the first selection on the current line or {field:-1}
+    for the last. A signed decimal index must be nonzero and valid on
+    every selected line. Rows may contain different numbers of fields.
+    Unselected lines are skipped by {row}. Both {occurrence} and {count}
+    compare the original bytes across all selected lines, including those
+    outside the preview. Insertion cursors count together as empty fields.
+
+    For example, on "A x x" and "B x", with a blank line in between,
+    these commands produce "A_01_1/1 A_01_1/3 A_01_2/3" and
+    "B_02_1/1 B_02_3/3", preserving the blank line >
+        :SimpleMultiSearch \S\+
+        :SimpleMultiTemplate {field:1}_{row:2}_{occurrence}/{count}
+<
     Positions start at 1. Each line restarts {i} at 1, including after
-    filtering the selections. Use {line:3}, {col:3} or {i:2} for zero
-    padding. A tab counts as one byte. A UTF-8 character can span several
+    filtering the selections. All numeric fields accept a width for zero
+    padding, e.g. {line:3}, {col:3}, {i:2}, {occurrence:2} or {count:2}.
+    A tab counts as one byte. A UTF-8 character can span several
     bytes. Earlier replacements leave the reported positions unchanged.
     For example, on line 7 containing "猫 x x", this produces
     "猫 007:5/1 007:7/2" >
@@ -744,8 +763,10 @@ keys. Example for copying distinct matching lines to register a >
 
     Requires an editable buffer with undo enabled. A template can contain
     up to 4096 bytes on one line. Total replacement text is limited to
-    16 MiB. Invalid fields, unmatched braces, integer overflow, exceeding
-    either limit or unchanged output leave the text and selections intact.
+    16 MiB. Templates using {text}, {field:N}, {occurrence} or {count}
+    also limit the combined original selected text to 16 MiB. Invalid
+    fields, unmatched braces, integer overflow, exceeding a limit or
+    unchanged output leave the text and selections intact.
 
                                                      *:SimpleMultiAdjust*
 :SimpleMultiAdjust [delta]

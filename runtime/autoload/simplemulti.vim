@@ -1174,14 +1174,19 @@ export def Unique(foldcase: bool = false): bool
   return Refine(state, kept)
 enddef
 
-# Count once per key, then retain every occurrence in file order, including
-# the first. A key covers a single selection or one whole row of fields.
-def RefineByFrequency(state: dict<any>, ordered: list<dict<any>>, keys: list<string>,
-    invert: bool, cols: number = 1): bool
+def Frequencies(keys: list<string>): dict<number>
   var counts: dict<number> = {}
   for key in keys
     counts[key] = get(counts, key, 0) + 1
   endfor
+  return counts
+enddef
+
+# Count once per key, then retain every occurrence in file order, including
+# the first. A key covers a single selection or one whole row of fields.
+def RefineByFrequency(state: dict<any>, ordered: list<dict<any>>, keys: list<string>,
+    invert: bool, cols: number = 1): bool
+  var counts = Frequencies(keys)
   var mask = mapnew(keys, (_, key) => (counts[key] > 1) != invert)
   return RefineMask(state, ordered, mask, cols)
 enddef
@@ -1648,7 +1653,7 @@ def Apply(ordered: list<dict<any>>, kind: string, values: list<string>,
     clear_noop: bool = false): bool
   var state = State()
   var result = {items: [], primary: 0, current: get(state.items, state.primary, {})}
-  var rows = kind ==# 'template' ? TemplatePlan(ordered, kind, values, {}, result)
+  var rows = kind ==# 'template' ? TemplatePlan(ordered, values[0], {}, result)
     : Plan(ordered, kind, values, {}, result)
   if empty(rows)
     if clear_noop
@@ -1853,6 +1858,7 @@ enddef
 # Bound each preview as well as the final edit. A short repeated {text}
 # can expand a large selection many times.
 const TEMPLATE_BYTES = 16 * 1024 * 1024
+const TEMPLATE_PREVIEW_BYTES = 1024 * 1024
 
 def TemplateError(message: string, report: bool): list<dict<any>>
   if report
@@ -1877,14 +1883,82 @@ def TemplateToken(pattern: string, offset: number): string
   return stop < 0 ? strpart(pattern, offset) : strpart(pattern, offset, stop - offset)
 enddef
 
+# For each signed field index, count its bytes once per destination on
+# that line. Only the shortest selected row matters for valid indices.
+# Cache row ends too. Passing the full list to a helper once per row
+# makes Vim walk the list repeatedly, even for two-field rows.
+def TemplateColumns(items: list<dict<any>>): dict<any>
+  var sizes: dict<number> = {}
+  var ends: list<number> = []
+  var first = 0
+  var limit = len(items)
+  while first < len(items)
+    var stop = first + 1
+    while stop < len(items) && items[stop].lnum == items[first].lnum
+      stop += 1
+    endwhile
+    add(ends, stop)
+    var cols = stop - first
+    limit = min([limit, cols])
+    for i in range(limit)
+      sizes[i + 1] = get(sizes, i + 1, 0) + items[first + i].length * cols
+      sizes[-i - 1] = get(sizes, -i - 1, 0) + items[stop - i - 1].length * cols
+    endfor
+    first = stop
+  endwhile
+  return {sizes: sizes, limit: limit, ends: ends}
+enddef
+
+def TemplateCheck(items: list<dict<any>>, shape: dict<any>, cache: dict<any>, budget: number): string
+  # Reject amplification before copying any selected text. Exact lengths
+  # can grow beyond the digit widths as counters advance or turn negative.
+  var minimum = shape.width * len(items)
+  if shape.need_text
+    if !has_key(cache, 'bytes')
+      var bytes = 0
+      for item in items
+        bytes += item.length
+      endfor
+      cache.bytes = bytes
+    endif
+    if cache.bytes > TEMPLATE_BYTES
+      return 'Selected text exceeds 16 MiB'
+    endif
+    minimum += cache.bytes * shape.copies
+  endif
+  if !empty(shape.references)
+    if !has_key(cache, 'columns')
+      cache.columns = TemplateColumns(items)
+    endif
+    var limit = cache.columns.limit
+    for ref in shape.references
+      if ref.column > limit || ref.column < -limit
+        return $'Field {ref.column} must exist on every selected line'
+      endif
+      minimum += cache.columns.sizes[ref.column]
+    endfor
+  endif
+  cache.minimum = minimum
+  return minimum > budget ? $'Template output exceeds {budget / (1024 * 1024)} MiB' : ''
+enddef
+
+# A preview contains a prefix of complete rows. Count matches on later
+# lines once. Never display partial totals if reading them costs too much.
+def TemplateTotals(originals: list<string>, cache: dict<any>): dict<number>
+  if has_key(cache, 'all') && len(originals) < len(cache.all)
+    var rest = SelectedText(cache.all[len(originals) :], true, {}, TEMPLATE_BYTES)
+    return empty(rest) ? {} : Frequencies(originals + rest)
+  endif
+  return Frequencies(originals)
+enddef
+
 # Compile a single row of literal parts and reusable slots. A counter
 # holds only its current state, even for thousands of selections.
-def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
-    sources: dict<string> = {}, result: dict<any> = {}): list<dict<any>>
+def TemplatePlan(ordered: list<dict<any>>, pattern: string, sources: dict<string>,
+    result: dict<any>, cache: dict<any> = {}): list<dict<any>>
   # Only the interactive preview passes excerpts. Confirmation always
   # reads the complete buffer and reports validation errors.
   var report = empty(sources)
-  var pattern = input[0]
   var size = strlen(pattern)
   if size > 4096
     return TemplateError('Use at most 4096 bytes in a template', report)
@@ -1895,9 +1969,12 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
   var texts: list<number> = []
   var counters: list<dict<any>> = []
   var positions: list<dict<any>> = []
+  var references: list<dict<number>> = []
+  var occurrence = false
+  var count = false
   var width = 0
   var offset = 0
-  var syntax = 'Expected {text}, {n}, {line}, {col} or {i}. Double literal braces'
+  var syntax = 'Expected a template field or doubled braces. See :help :SimpleMultiTemplate'
   while offset < size
     var token = TemplateToken(pattern, offset)
     if empty(token)
@@ -1910,7 +1987,16 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
     elseif token[0] ==# '{' && token !=# '{{'
       var spec = split(strpart(token, 1, strlen(token) - 2), ':', true)
       var name = get(spec, 0, '')
-      var position = index(['line', 'col', 'i'], name) >= 0
+      if name ==# 'field'
+        var column = len(spec) == 2 ? simpleslice#Decimal(spec[1]) : []
+        if empty(column) || column[0] == 0
+          return TemplateError('Expected {field:N} with a nonzero decimal index', report)
+        endif
+        add(references, {index: len(parts), column: column[0]})
+        add(parts, '')
+        continue
+      endif
+      var position = index(['line', 'col', 'i', 'row', 'occurrence', 'count'], name) >= 0
       if (!position && name !=# 'n') || len(spec) > (position ? 2 : 4)
         return TemplateError(syntax, report)
       endif
@@ -1920,6 +2006,8 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
           : 'Expected decimal width (0 to 64), start and step', report)
       endif
       if position
+        occurrence = occurrence || name ==# 'occurrence'
+        count = count || name ==# 'count'
         add(positions, {index: len(parts), name: name, width: fields[2]})
       else
         add(counters, {index: len(parts), fields: fields})
@@ -1931,38 +2019,64 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
     endif
     add(parts, literal)
   endwhile
-  if empty(texts) && empty(counters) && empty(positions)
+  if empty(texts) && empty(counters) && empty(positions) && empty(references)
     return TemplateError(syntax, report)
   endif
-  # Reject amplification before copying any selected text. Exact lengths
-  # can grow beyond the digit widths as counters advance or turn negative.
-  var minimum = width * len(ordered)
-  if !empty(texts)
-    for item in ordered
-      minimum += item.length * len(texts)
-    endfor
+  var shape = {width: width, references: references, copies: len(texts),
+    need_text: !empty(texts) || !empty(references) || occurrence || count}
+  var error = TemplateCheck(report ? ordered : cache.all, shape, cache, TEMPLATE_BYTES)
+  if !empty(error)
+    return TemplateError(error, report)
   endif
-  var too_large = 'Template output exceeds 16 MiB'
-  if minimum > TEMPLATE_BYTES
-    return TemplateError(too_large, report)
-  endif
-  # A sample can still include thousands of slots on one source line.
-  # Keep typing responsive and run the full check only on confirmation.
-  if !report && (minimum > 1024 * 1024 || len(parts) * len(ordered) > 8192)
+  # Large batches can still have a small preview. Limit both work per
+  # keystroke and the bytes expanded in just the sampled rows.
+  if !report && (len(parts) * len(ordered) > 8192
+      || (cache.minimum > TEMPLATE_PREVIEW_BYTES
+        && !empty(TemplateCheck(ordered, shape, cache.sample, TEMPLATE_PREVIEW_BYTES))))
     return []
   endif
-  var originals = empty(texts) ? [] : SelectedText(ordered, true, sources)
+  if shape.need_text && !has_key(cache, 'originals')
+    cache.originals = SelectedText(ordered, true, sources)
+  endif
+  var originals: list<string> = get(cache, 'originals', [])
+  if count
+    if !has_key(cache, 'totals')
+      cache.totals = TemplateTotals(originals, cache)
+    endif
+    if empty(cache.totals)
+      return []
+    endif
+  endif
+  var seen: dict<number> = {}
   var values: list<string> = []
-  var remaining = TEMPLATE_BYTES
-  var at = {line: 0, col: 0, i: 0}
+  var remaining = report ? TEMPLATE_BYTES : TEMPLATE_PREVIEW_BYTES
+  var at = {line: 0, col: 0, i: 0, row: 0, occurrence: 0, count: 0}
   for i in range(len(ordered))
-    if !empty(positions)
+    if !empty(positions) || !empty(references)
       # Advance once per original selection, including insertion cursors.
       # The preview keeps all selections of each sampled line in file order.
       var item = ordered[i]
-      at.i = at.line == item.lnum ? at.i + 1 : 1
-      at.line = item.lnum
+      if at.line != item.lnum
+        at.row += 1
+        at.i = 0
+        at.line = item.lnum
+        if !empty(references)
+          var stop = cache.columns.ends[at.row - 1]
+          for ref in references
+            var target = ref.column > 0 ? i + ref.column - 1 : stop + ref.column
+            parts[ref.index] = originals[target]
+          endfor
+        endif
+      endif
+      at.i += 1
       at.col = get(item, 'source_col', item.col)
+      if occurrence
+        at.occurrence = get(seen, originals[i], 0) + 1
+        seen[originals[i]] = at.occurrence
+      endif
+      if count
+        at.count = cache.totals[originals[i]]
+      endif
       for slot in positions
         parts[slot.index] = printf('%0*d', slot.width, at[slot.name])
       endfor
@@ -1980,7 +2094,7 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
     var replacement = join(parts, '')
     remaining -= strlen(replacement)
     if remaining < 0
-      return TemplateError(too_large, report)
+      return TemplateError('Template output exceeds 16 MiB', report)
     endif
     add(values, replacement)
   endfor

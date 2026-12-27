@@ -41,7 +41,9 @@ def Draw()
     Close()
     return
   endif
-  var rows = prompt.Plan(prompt.sample, prompt.kind, [getcmdline()], prompt.sources)
+  var rows = prompt.kind ==# 'template'
+    ? prompt.Plan(prompt.sample, getcmdline(), prompt.sources, {}, prompt.cache)
+    : prompt.Plan(prompt.sample, prompt.kind, [getcmdline()], prompt.sources)
   if empty(rows)
     Close()
     return
@@ -87,7 +89,11 @@ enddef
 export def Prompt(kind: string, state: dict<any>, items: list<dict<any>>, Plan: func): string
   var label = $'SimpleMulti {kind}: '
   if kind ==# 'template'
-    label = &columns >= 80 ? 'Template {n:3} {text} {line} {col} {i}: ' : 'Template {n:3} {text}: '
+    label = &columns >= 120
+      ? 'Template {n:3} {text} {line} {col} {i} {row} {field:1} {occurrence} {count}: '
+      : &columns >= 96 ? 'Template {n:3} {text} {line} {col} {i} {row} {field:1}: '
+      : &columns >= 80 ? 'Template {n:3} {text} {line} {col} {i}: '
+      : 'Template {n:3} {text}: '
   endif
   var configured: any = get(g:, 'simplemulti_preview_lines', 4)
   var limit = min([(&lines - &cmdheight - 4) / 2, 12,
@@ -140,7 +146,8 @@ export def Prompt(kind: string, state: dict<any>, items: list<dict<any>>, Plan: 
     limit -= 1
   endwhile
   prompt = {buf: bufnr(), win: win_getid(), tick: b:changedtick,
-    state: state, kind: kind, items: items, sample: sample, sources: sources, Plan: Plan}
+    state: state, kind: kind, items: items, sample: sample, sources: sources,
+    cache: {all: ordered, sample: {}}, Plan: Plan}
   var answer = ""
   try
     augroup SimpleMultiPreview
