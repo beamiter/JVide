@@ -110,27 +110,39 @@ keys. Example for copying distinct matching lines to register a >
     substitute command is changed.
 
                                                 *:SimpleMultiFromQuickfix*
-:SimpleMultiFromQuickfix[!]
+:[range]SimpleMultiFromQuickfix[!] [pattern]
     Select the current buffer's exact matches from quickfix. With ! read
     this window's location list. Run in the editable source buffer.
     Other buffers are ignored. The lists, windows, cursor and registers
-    are unchanged. If the current result targets this buffer, its first
-    match becomes primary. Example >
+    are unchanged. The first surviving match in the current result becomes
+    primary. Example >
         :vimgrep /old_name/gj %
         :SimpleMultiFromQuickfix
         :SimpleMultiReplace new_name
+<
+    A range limits the source lines, independent of the list order.
+    The pattern tests each match's original text, including individual
+    hits on the same line. It keeps the entire matching span. Pattern
+    syntax and case rules follow |:SimpleMultiSearch|. Only the retained
+    matches count towards g:simplemulti_max_selections. Examples >
+        :SimpleMultiFromQuickfix ^TODO$
+        :10,32SimpleMultiFromQuickfix! ^FIXME$
 <
     Use :SimpleMultiUndo before editing to undo the selection change, or
     |u| after replacing text. Native |:vimgrep| and |:lvimgrep| results
     carry one range per entry. Supported Vimrc project searches can have
     multiple matches on the same row. Diagnostics also require the exact
-    buffer version. A stale source line, duplicate, overlap, incomplete
-    entry, invalid character boundary or selection limit violation cancels
-    the entire import. SimpleMulti exports use |:SimpleMultiFromLoclist|.
+    buffer version. Every in-scope span must be valid, even if excluded
+    by the pattern. Stale lines, duplicates, overlaps, incomplete entries
+    and split characters (including joined emoji and skin-tone modifiers)
+    cancel the import. An invalid pattern, an empty result or too many
+    matches also leave existing selections intact. SimpleMulti exports
+    use |:SimpleMultiFromLoclist|.
 
     Optional Normal targets are <Plug>(simplemulti-from-quickfix) and
     <Plug>(simplemulti-from-location). The corresponding function
-    simplemulti#FromQuickfix([location]) returns true on success.
+    simplemulti#FromQuickfix([location [, pattern [, first [, last]]]])
+    returns true on success.
 
     Providers can use native fields with one-based byte columns, exclusive
     end_col, end_lnum equal to lnum, and the complete line in text. For

@@ -268,7 +268,8 @@ def WordPattern(word: string): string
   return '\C\V\<' .. escape(word, '\') .. '\>'
 enddef
 
-def MaximumSelections(): number
+# Providers can check the effective selection limit before switching buffers.
+export def MaximumSelections(): number
   # This value sits in a loop boundary and in the cache key.  A typo in a vimrc
   # must not turn `0` into the surprising cap of one (the first hit made
   # len(out) >= 0), or make a comparison throw halfway through a keypress.
@@ -784,9 +785,15 @@ enddef
 def Boundary(text: string, offset: number): bool
   if offset < 0 || offset > strlen(text)
     return false
+  elseif offset == 0 || offset == strlen(text)
+    return true
   endif
-  return offset == strlen(text) || char2nr(strpart(text, offset, 1)) < 128
-    || byteidx(text, charidx(text, offset)) == offset
+  # Vim treats joiners and emoji modifiers as separate characters. Reject
+  # both edges of a joiner and the gap before an attached skin tone.
+  var next = char2nr(strpart(text, offset, 4))
+  return (next < 128 || byteidx(text, charidx(text, offset)) == offset)
+    && next != 0x200d && (next < 0x1f3fb || next > 0x1f3ff)
+    && (offset < 3 || strpart(text, offset - 3, 3) !=# "\u200d")
 enddef
 
 def ComparePosition(left: dict<any>, right: dict<any>): number
@@ -999,15 +1006,18 @@ def InstallRanges(ranges: list<any>, preferred: dict<any>): bool
     add(source, {lnum: item.lnum, col: item.col, length: item.length})
   endfor
   source = FileOrder(source)
-  var focus_row = get(preferred, 'lnum', line('.'))
-  var focus_col = get(preferred, 'col', col('.'))
-  var primary = 0
+  return CheckRanges(source) && ActivateRanges(source, preferred)
+enddef
+
+# Check ordered spans, using only the gap after the previous boundary.
+# A text filter can keep a subset but cannot hide invalid source spans.
+def CheckRanges(source: list<dict<any>>, pattern: string = '',
+    selected: list<dict<any>> = [], cap: number = 0): bool
   var row = 0
   var text = ''
   var size = 0
   var stop = 0
-  for i in range(len(source))
-    var item = source[i]
+  for item in source
     if item.lnum != row
       row = item.lnum
       text = getline(row)
@@ -1022,19 +1032,45 @@ def InstallRanges(ranges: list<any>, preferred: dict<any>): bool
     if gap < 0 || item.length > size - start
         || (gap > 0 && !Boundary(strpart(text, stop, gap + 6), gap))
         || !Boundary(strpart(text, start, item.length + 6), item.length)
+      echo '[SimpleMulti] Ranges overlap or split a character'
       return false
     endif
     stop = start + item.length
-    if row == focus_row && focus_col > start && focus_col <= stop
+    if cap > 0 && (pattern ==# '' || match(strpart(text, start, item.length), pattern) >= 0)
+      if len(selected) >= cap
+        echo $'[SimpleMulti] More than {cap} matches. Narrow the pattern or line range'
+        return false
+      endif
+      add(selected, item)
+    endif
+  endfor
+  return true
+enddef
+
+def ActivateRanges(selected: list<dict<any>>, preferred: dict<any>): bool
+  var focus_row = get(preferred, 'lnum', line('.'))
+  var focus_col = get(preferred, 'col', col('.'))
+  var primary = 0
+  var from_list = false
+  for i in range(len(selected))
+    var item = selected[i]
+    if has_key(item, 'current_result')
+      remove(item, 'current_result')
+      if !from_list
+        primary = i
+        from_list = true
+      endif
+    elseif !from_list && item.lnum == focus_row && focus_col >= item.col
+        && focus_col < item.col + item.length
       primary = i
     endif
   endfor
   Remember()
   var state = EmptyState()
   state.kind = 'ranges'
-  state.ranges = source
+  state.ranges = selected
   b:simplemulti_state = state
-  ReplaceSelections(state, source, primary)
+  ReplaceSelections(state, selected, primary)
   return true
 enddef
 
@@ -1501,19 +1537,24 @@ enddef
 
 # Explicitly import only rows for the current buffer. Filtering may have
 # changed the title, ordering and context, so validate each retained row.
-export def FromQuickfix(location: bool = false): bool
+export def FromQuickfix(location: bool = false, query: string = '',
+    first: number = 1, last: number = line('$')): bool
   if &l:readonly || !&l:modifiable || &l:buftype ==# 'quickfix'
     echo '[SimpleMulti] Run this command in the editable source buffer'
     return false
   endif
+  if first < 1 || last < first || last > line('$')
+      || (!empty(query) && !SingleLinePattern(query))
+    return false
+  endif
+  var pattern = empty(query) ? '' : SearchFlags(query)
   var fields = {items: 0, idx: 0}
   var info = location ? getloclist(0, fields) : getqflist(fields)
   var buf = bufnr()
   var cap = MaximumSelections()
-  var ranges: list<dict<any>> = []
-  var preferred: dict<any> = {}
-  var lnum = 0
-  var text = ''
+  # Preserve each entry's original position while grouping one line's
+  # submatches at a time. Do not build a range table for the entire list.
+  var groups: dict<list<number>> = {}
   var index = 0
   for row in info.items
     index += 1
@@ -1524,45 +1565,61 @@ export def FromQuickfix(location: bool = false): bool
       echo $'[SimpleMulti] Invalid line number in result {index}'
       return false
     endif
-    if row.lnum != lnum
-      lnum = row.lnum
-      text = getline(lnum)
+    if row.lnum < first || row.lnum > last
+      continue
     endif
-    var spans = ResultSpans(row, text)
-    if empty(spans)
-      echo $'[SimpleMulti] Result {index} is stale, truncated or lacks an exact single-line range'
-      return false
+    if !has_key(groups, row.lnum)
+      groups[row.lnum] = []
     endif
-    if len(spans) > cap - len(ranges)
-      echo '[SimpleMulti] Too many matches in this buffer. Narrow the result list'
-      return false
-    endif
-    var first = true
-    for span in spans
-      if type(span) != v:t_list || len(span) != 2
-          || type(span[0]) != v:t_number || type(span[1]) != v:t_number
-          || span[0] < 0 || span[1] <= span[0] || span[1] > strlen(text)
-          || (first && (row.col != span[0] + 1 || row.end_col != span[1] + 1))
-        echo $'[SimpleMulti] Invalid byte range in result {index}'
+    add(groups[row.lnum], index)
+  endfor
+  var selected: list<dict<any>> = []
+  for [key, indexes] in items(groups)
+    var lnum = str2nr(key)
+    var text = getline(lnum)
+    var ranges: list<dict<any>> = []
+    for result in indexes
+      var row = info.items[result - 1]
+      var spans = ResultSpans(row, text)
+      if empty(spans)
+        echo $'[SimpleMulti] Result {result} is stale, truncated or lacks an exact single-line range'
         return false
       endif
-      var item = {lnum: lnum, col: span[0] + 1, length: span[1] - span[0]}
-      if first && index == info.idx
-        preferred = item
+      if empty(pattern) && len(spans) > cap - len(selected) - len(ranges)
+        echo '[SimpleMulti] Too many matches. Narrow the pattern or line range'
+        return false
       endif
-      add(ranges, item)
-      first = false
+      var first_span = true
+      for span in spans
+        if type(span) != v:t_list || len(span) != 2
+            || type(span[0]) != v:t_number || type(span[1]) != v:t_number
+            || span[0] < 0 || span[1] <= span[0] || span[1] > strlen(text)
+            || (first_span && (row.col != span[0] + 1 || row.end_col != span[1] + 1))
+          echo $'[SimpleMulti] Invalid byte range in result {result}'
+          return false
+        endif
+        var item: dict<any> = {lnum: lnum, col: span[0] + 1, length: span[1] - span[0]}
+        if result == info.idx
+          item.current_result = true
+        endif
+        add(ranges, item)
+        first_span = false
+      endfor
     endfor
+    try
+      if !CheckRanges(FileOrder(ranges), pattern, selected, cap)
+        return false
+      endif
+    catch /^Vim/
+      echo '[SimpleMulti] ' .. v:exception
+      return false
+    endtry
   endfor
-  if empty(ranges)
-    echo '[SimpleMulti] No results for this buffer'
+  if empty(selected)
+    echo '[SimpleMulti] No matching results in this buffer'
     return false
   endif
-  if !InstallRanges(ranges, preferred)
-    echo '[SimpleMulti] Results overlap or split a character'
-    return false
-  endif
-  return true
+  return ActivateRanges(FileOrder(selected), {})
 enddef
 
 const NAME_STYLES = ['snake', 'camel', 'pascal', 'kebab', 'constant']
