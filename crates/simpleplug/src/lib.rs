@@ -1073,10 +1073,26 @@ const CHECKOUT_BUSY: &str =
     "checkout busy in another SimplePlug operation; retry after it finishes";
 
 #[cfg(unix)]
+struct CheckoutGuard(tokio::fs::File);
+
+#[cfg(unix)]
+impl Drop for CheckoutGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A concurrent fork on another worker can briefly share this
+        // description until exec. Closing our descriptor alone would keep
+        // the next check blocked until the child closed its copy too.
+        // SAFETY: the guard owns the file until after this call returns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(unix)]
 async fn checkout_lock(
     dir: &Path,
     batch: Option<(&EventTx, u64, &str)>,
-) -> Result<tokio::fs::File, String> {
+) -> Result<CheckoutGuard, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     let failure = |e| format!("cannot lock checkout: {e}");
@@ -1118,7 +1134,7 @@ async fn checkout_lock(
     loop {
         // SAFETY: file owns an open descriptor throughout this nonblocking call.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
+            return Ok(CheckoutGuard(file));
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::WouldBlock {
@@ -2808,6 +2824,24 @@ mod tests {
         assert_eq!(git_out(&dest, &["rev-parse", "HEAD"]), before);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkout_guard_releases_lock_even_with_an_inherited_descriptor() {
+        let temp = TestDir::new("checkout-guard");
+        let path = temp.0.join("plugin");
+        let guard = checkout_lock(&path, None).await.unwrap();
+        // A concurrent fork duplicates the open file description until
+        // exec closes its copy. Model that window without a real child.
+        let inherited = guard.0.try_clone().await.unwrap();
+        assert!(matches!(checkout_lock(&path, None).await, Err(e) if e == CHECKOUT_BUSY));
+        drop(guard);
+        let next = checkout_lock(&path, None).await.unwrap();
+        drop(inherited);
+        assert!(matches!(checkout_lock(&path, None).await, Err(e) if e == CHECKOUT_BUSY));
+        drop(next);
+        checkout_lock(&path, None).await.unwrap();
+    }
+
     /// A check must answer "is there anything to update" without becoming an
     /// update: no working-tree write, no hook, and — the part that is easy to
     /// get wrong — no change to the shape of the repository that would stop
@@ -2900,7 +2934,7 @@ mod tests {
             .find(|e| e["type"] == "check_result")
             .expect("check produced no result")["items"]
             .clone();
-        assert_eq!(items[0]["state"], "frozen");
+        assert_eq!(items[0]["state"], "frozen", "{items:?}");
 
         // A plugin that is not there is a reported error, not a panic.
         let absent = spec(
