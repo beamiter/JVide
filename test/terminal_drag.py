@@ -132,6 +132,9 @@ function! Watch(timer) abort
     let s.tree_marks = simpletree#ExternalMarkedPaths()
     let s.tree_filter = simpletree#FilterSource()
     let s.tree_redo = simpletree#CanRedoMarks()
+    if exists('g:watch_tree_rows')
+      let s.tree_rows = join(getbufline('SimpleTree', 1, '$'), "\n")
+    endif
   endif
   if exists('g:watch_finder')
     let s.results = bufname() ==# 'SimpleFinder' ? getline(4, 5) : []

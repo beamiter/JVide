@@ -1085,6 +1085,30 @@ call writefile(['one hit', 'two hit', 'three hit'], 'result.txt')
             result = self.pty.wait(lambda s: len(s["exported"]) == 3)
             self.assertEqual([point[1:] for point in result["exported"]], [[2, 5], [1, 5], [3, 7]])
 
+    def test_finder_review_sort_toggles_and_replays_after_manual_moves(self):
+        setup = self.setup + """
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+call writefile(['one hit', 'two hit', 'three hit'], 'result.txt')
+"""
+        sort = "\x1b[1;2S"
+        with self.pty.editor("anvil", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleFinderIGrep hit\r")
+            self.pty.wait(lambda s: "3 results" in s["finder_status"] and "searching" not in s["finder_status"])
+            self.pty.send("\x1b[21~\x1bOS\x1b[1;2B")
+            self.pty.wait(lambda s: "标记复核" in s["finder_status"] and s["line"] == 5 and "one hit" in s["text"])
+            self.pty.send(sort)
+            self.pty.wait(lambda s: s["line"] == 4 and "one hit" in s["text"])
+            self.pty.send(sort)
+            self.pty.wait(lambda s: s["line"] == 6 and "one hit" in s["text"])
+            self.pty.send("\x1b[20;2~")
+            self.pty.wait(lambda s: s["line"] == 4 and "one hit" in s["text"])
+            self.pty.send("\x1b[21;2~\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual([point[1:] for point in result["exported"]], [[3, 7], [2, 5], [1, 5]])
+
     def test_finder_mark_history_restores_empty_review_and_handoff(self):
         setup = self.setup + self.multi + """
 let g:watch_finder = 1
@@ -1437,6 +1461,35 @@ call writefile(['TODO'], 'outside.py')
             self.pty.wait(lambda s: s["text"] == "乙=banana,x02;C")
             self.pty.send("ugg")
             self.pty.wait(lambda s: not s["modified"] and s["text"] == before[0])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_merged_review_selects_unique_rows_without_editing_originals(self):
+        before = ["甲=apple,A;1", "乙=梨,B;2", "丙=banana,A;3"]
+
+        def launch(home):
+            cli = terminal_drag.ROOT / "utils/jvide"
+            (home / "数据:1").write_text("\n".join(before) + "\n")
+            for page, lines in [("first", "1:2"), ("second", "2:3")]:
+                data = subprocess.check_output([cli, "--grep", "[^=,;]+", "--path", "数据:1", "--lines",
+                                                lines, "--print-review"], cwd=home, timeout=10)
+                (home / page).write_bytes(data)
+            return [cli, "--review-from", "first", "--review-from", "second", "--unique-items"]
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual(start["argc"], 12)
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: len(s["multi"]) == 12)
+            self.pty.send(":SimpleMultiSlice line 2:\r")
+            fields = ["apple", "A", "1", "梨", "B", "2", "banana", "A", "3"]
+            self.pty.wait(lambda s: s["multi"] == fields)
+            self.pty.send(" xz2\r")
+            self.pty.wait(lambda s: s["multi"] == fields[:6] and not s["modified"])
+            self.pty.send(" xU")
+            self.pty.wait(lambda s: s["multi"] == fields)
+            self.pty.send(" xZ-2\r")
+            self.pty.wait(lambda s: s["multi"] == fields[3:] and not s["modified"])
+            self.pty.send(" xU")
+            self.pty.wait(lambda s: s["multi"] == fields and not s["modified"])
 
     def test_transpose_selected_columns_reselect_inverse_and_undo(self):
         before = ["甲=apple,猫;003", "乙=β,🍀;end"]

@@ -153,6 +153,56 @@ runtime plugin/simplefinder.vim
             self.assertEqual([point[1:] for point in result["exported"]], [[2, 2], [3, 2]])
             self.assertEqual(result["tree_marks"], [cart])
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_review_paths_file_register_and_filtered_arguments_keep_tree_marks(self):
+        def launch(home):
+            cli = terminal_drag.ROOT / "utils/jvide"
+            (home / "src").mkdir()
+            (home / "src/cart.txt").write_text("cart\nitem 1\nitem 2\n")
+            (home / "src/checkout.txt").write_text("checkout\nItem A\nItem B\nItem C\n")
+            for name in ("cart", "checkout"):
+                data = subprocess.check_output([cli, "--grep", "item", "--ignore-case", "--path",
+                                                f"src/{name}.txt", "--print-review"], cwd=home, timeout=10)
+                (home / name).write_bytes(data)
+            reviews = [cli, "--review-from", "cart", "--review-from", "checkout"]
+            paths = subprocess.check_output([*reviews, "--items", "3:", "--print-paths"], cwd=home, timeout=10)
+            (home / "my list").write_bytes(paths)
+            return reviews
+
+        setup = SETUP + """
+let g:watch_arguments = 1
+let g:watch_tree_marks = 1
+let g:watch_tree_rows = 1
+let g:watch_excerpts = 1
+"""
+        with self.pty.editor("forge", setup, launch=launch) as start:
+            self.assertEqual(start["argc"], 5)
+            self.pty.send(":SimpleTree .\r")
+            self.pty.wait(lambda s: s["name"] == "SimpleTree" and "cart.txt" in s["tree_rows"])
+            self.pty.send(":SimpleTreeMarkPattern ^src/cart\r")
+            marked = self.pty.wait(lambda s: len(s["tree_marks"]) == 1)
+            self.pty.send(":VimrcAction simple_tree_filter_file\rmy list\r")
+            self.pty.wait(lambda s: s["tree_filter"] == "file" and "checkout.txt" in s["tree_rows"]
+                          and "cart.txt" not in s["tree_rows"])
+            self.pty.send(":call setreg('\"', ['src/cart.txt', 'src/checkout.txt'], 'V')\r")
+            self.pty.send(":VimrcAction simple_tree_filter_marked_register\r")
+            scoped = self.pty.wait(lambda s: s["tree_filter"] == "register-marked" and "cart.txt" in s["tree_rows"]
+                                   and "checkout.txt" not in s["tree_rows"])
+            self.pty.send("\x17p bacheckout")
+            menu = self.pty.wait(lambda s: len(s["args"]) == 3)
+            self.assertIn("F6 文件树", menu["title"])
+            self.pty.send("\x1b[17~")
+            filtered = self.pty.wait(lambda s: s["tree_filter"] == "paths" and "checkout.txt" in s["tree_rows"]
+                                     and "cart.txt" not in s["tree_rows"])
+            self.pty.send("\x15cart\x04\x15checkout\x1b[17~")
+            hidden = self.pty.wait(lambda s: "cart.txt" in s["tree_rows"] and "checkout.txt" not in s["tree_rows"])
+            self.assertTrue(all("checkout.txt" in row for row in hidden["args"]))
+            for state in (filtered, hidden):
+                self.assertEqual(state["tree_marks"], marked["tree_marks"])
+                self.assertEqual(state["copied"], scoped["copied"])
+                self.assertEqual((state["origin"], state["index"], len(state["args"])), (menu["origin"], 0, 3))
+                self.assertFalse(state["exported"] or state["local"])
+
     def test_argument_filter_uses_mark_intersection_without_changing_arguments(self):
         setup = SETUP + "\nlet g:watch_arguments = 1\nlet g:watch_tree_marks = 1\n"
         with self.pty.editor("forge", setup):
