@@ -160,6 +160,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderMarkSort	simplefinder.txt	/*:SimpleFinderMarkSort*
 :SimpleFinderMarkTree	simplefinder.txt	/*:SimpleFinderMarkTree*
 :SimpleFinderMarkUndo	simplefinder.txt	/*:SimpleFinderMarkUndo*
+:SimpleFinderMarkUnique	simplefinder.txt	/*:SimpleFinderMarkUnique*
 :SimpleFinderMarkUp	simplefinder.txt	/*:SimpleFinderMarkUp*
 :SimpleFinderMarks	simplefinder.txt	/*:SimpleFinderMarks*
 :SimpleFinderQuickfix	simplefinder.txt	/*:SimpleFinderQuickfix*
@@ -291,6 +292,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiNext	simplemulti.txt	/*:SimpleMultiNext*
 :SimpleMultiNumber	simplemulti.txt	/*:SimpleMultiNumber*
 :SimpleMultiPaste	simplemulti.txt	/*:SimpleMultiPaste*
+:SimpleMultiRedo	simplemulti.txt	/*:SimpleMultiRedo*
 :SimpleMultiRemove	simplemulti.txt	/*:SimpleMultiRemove*
 :SimpleMultiReplace	simplemulti.txt	/*:SimpleMultiReplace*
 :SimpleMultiReselect	simplemulti.txt	/*:SimpleMultiReselect*
@@ -361,8 +363,10 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeColumns	simpletree.txt	/*:SimpleTreeColumns*
 :SimpleTreeDebug	simpletree.txt	/*:SimpleTreeDebug*
 :SimpleTreeFilterArgs	simpletree.txt	/*:SimpleTreeFilterArgs*
+:SimpleTreeFilterBack	simpletree.txt	/*:SimpleTreeFilterBack*
 :SimpleTreeFilterBookmarks	simpletree.txt	/*:SimpleTreeFilterBookmarks*
 :SimpleTreeFilterFile	simpletree.txt	/*:SimpleTreeFilterFile*
+:SimpleTreeFilterForward	simpletree.txt	/*:SimpleTreeFilterForward*
 :SimpleTreeFilterGit	simpletree.txt	/*:SimpleTreeFilterGit*
 :SimpleTreeFilterMarked	simpletree.txt	/*:SimpleTreeFilterMarked*
 :SimpleTreeFilterQuickfix	simpletree.txt	/*:SimpleTreeFilterQuickfix*
@@ -868,6 +872,7 @@ g:simplewhichkey_show_builtins	simplewhichkey.txt	/*g:simplewhichkey_show_builti
 g:simplewhichkey_sort	simplewhichkey.txt	/*g:simplewhichkey_sort*
 g:simplewhichkey_width	simplewhichkey.txt	/*g:simplewhichkey_width*
 jvide	jvide.txt	/*jvide*
+jvide-argument-history	jvide.txt	/*jvide-argument-history*
 jvide-color-mouse	jvide.txt	/*jvide-color-mouse*
 jvide-colors	jvide.txt	/*jvide-colors*
 jvide-daemon	jvide.txt	/*jvide-daemon*
@@ -880,6 +885,7 @@ jvide-per-file	jvide.txt	/*jvide-per-file*
 jvide-print-paths	jvide.txt	/*jvide-print-paths*
 jvide-review	jvide.txt	/*jvide-review*
 jvide-review-merge	jvide.txt	/*jvide-review-merge*
+jvide-review-order	jvide.txt	/*jvide-review-order*
 jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
 jvide-terminal-preview	jvide.txt	/*jvide-terminal-preview*
@@ -973,6 +979,7 @@ simplefinder-keys	simplefinder.txt	/*simplefinder-keys*
 simplefinder-mappings	simplefinder.txt	/*simplefinder-mappings*
 simplefinder-mark-history	simplefinder.txt	/*simplefinder-mark-history*
 simplefinder-mark-order	simplefinder.txt	/*simplefinder-mark-order*
+simplefinder-mark-unique	simplefinder.txt	/*simplefinder-mark-unique*
 simplefinder-plugs	simplefinder.txt	/*simplefinder-plugs*
 simplefinder-preview	simplefinder.txt	/*simplefinder-preview*
 simplefinder-remote	simplefinder.txt	/*simplefinder-remote*

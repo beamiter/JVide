@@ -284,10 +284,26 @@ entire operation, including when the affected items would be filtered out.
 Items are numbered from 1 across inputs, in command-line order, before
 filtering. Repeat --items or --exclude-items with N, FIRST:LAST, :LAST
 or FIRST: for inclusive ranges. Exclusion wins. Use --lines for source
-line numbers. After filtering, --unique-items keeps the first copy of
-each identical record, then applies per-file skips and limits. Different
-match lengths at the same byte position remain distinct. Duplicates are
-kept by default.
+line numbers. All duplicates are kept by default.
+
+                                                    *jvide-review-order*
+After filtering, use --unique-by with one of these keys to keep the
+first surviving item per group. Add --keep-last to retain the last.
+
+  item       Entire record, including range and checksum. --unique-items
+             is shorthand for --unique-by item.
+  position   File, line and starting byte column, regardless of length.
+  line       File and starting line, including deletion anchors.
+  file       One item per file.
+
+Survivors stay in their original order. To sort them by relative path
+bytes, line and byte column, add --sort-review asc or --sort-review desc.
+Equal positions retain their relative order in both directions. Per-file
+skips and limits apply last. For example, take the last match on each
+line, then open the first ten matching lines in each file >
+    jvide --review-from combined.json --unique-by line --keep-last \
+      --sort-review asc --limit-per-file 10
+<
 
 Use --print-review to save just the selected records and the checksums
 of files they refer to, --print-locations to export jumps or --print-paths
@@ -395,6 +411,9 @@ tree to the marked arguments, including hidden marks. With no marks,
 the current results are used. The menu remains open. To view a list of
 paths directly use |:SimpleTreeFilterFile| or |:SimpleTreeFilterRegister|.
 Add ! to intersect with explicit file marks.
+In the tree, [F and ]F revisit previous and next path sets, even after
+gF. The original list, register or Git query is not read again. See
+|:SimpleTreeFilterBack| and |:SimpleTreeFilterForward|.
 
 To mark visible files by root-relative path, use |:SimpleTreeMarkPattern|
 with a Vim pattern. Add ! to remove matching marks. For example >
@@ -442,8 +461,9 @@ single-line hits in the focused file. With the api_ query above, press
 Space xE and enter ^api_\zs\w\+$ to select just the suffixes. Space xS
 splits selections at a pattern. Use Space xi with line 2 to keep the
 second selection per line, or Space xI with line -1 to exclude the last.
-Space xU restores the previous selections. See |:SimpleMultiExtract|
-and |:SimpleMultiSlice|. To switch whole words on or off during live
+Space xU restores the previous selections. Space xY redoes the change
+even from an empty selection. See |:SimpleMultiUndo|, |:SimpleMultiRedo|,
+|:SimpleMultiExtract| and |:SimpleMultiSlice|. For whole words during live
 grep in Vim, press CTRL-] in |:SimpleFinderIGrep|.
 
 Press F6 in local Files, Grep, IGrep or Symbols to narrow the search by
@@ -458,8 +478,9 @@ file's matching rows or F10 to mark all current results. Repeat to clear
 the group. Press F4 to review marks, Tab to remove one row and Esc to
 return. Shift+Up and Shift+Down move the focused mark in the export order
 used by CTRL-Q and CTRL-L. Shift-F4 sorts all marks by path, line and
-byte column, descending if already ascending. See |:SimpleFinderMarkSort|,
-|simplefinder-mark-order|,
+byte column, descending if already ascending. Shift-F6 keeps the first
+mark on each line of each file in the current review order. See
+|:SimpleFinderMarkSort|, |:SimpleFinderMarkUnique|, |simplefinder-mark-order|,
 |:SimpleFinderReview| and |simplefinder-keys|.
 Shift-F9 undoes a mark change, including clearing the entire review.
 Shift-F10 redoes it. See |:SimpleFinderMarkUndo| and |:SimpleFinderMarkRedo|.
@@ -611,6 +632,20 @@ press CTRL-L again to mark the displayed position and return to the
 list. Unmarking restores the original position. If the file changes,
 choose a fresh preview position or unmark the entry before exporting.
 Esc in the list discards the marks.
+
+                                                   *jvide-argument-history*
+In the list, Shift-F6 keeps the first visible mark per file and starting
+line. Hidden marks are untouched. Shift-F9 undoes one mark change,
+including a batch, a preview selection or deduplication. Shift-F10
+redoes it. The filter stays in place. Restoring excerpts and positions
+seen in code search checks their contents before changing any marks.
+If a check fails, the entire step remains available for retry.
+
+Each menu keeps up to 32 steps, 8192 changed entries and 8 MiB of exact
+match line text across both directions. A single CTRL-B changing more
+than 8192 entries in a large manual argument list applies the change
+and clears history with a notice. Shift-F6 refuses to drop more than
+8192 entries at once.
 
 In a direct local terminal on the five hosts, use V in a preview to
 select whole lines. CTRL-L carries the range back to the list. Preview
