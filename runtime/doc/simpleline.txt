@@ -216,7 +216,13 @@ A daemon advertising the "watch" capability is asked to report a directory's
 changes instead of being asked for them every g:simpleline_git_interval. A
 watched directory is not polled at all: the daemon watches the worktree,
 ignores read-only access, coalesces bursts of modifications, and pushes
-an unsolicited git_info event when the result changes. A submodule edit
+an unsolicited git_info event when the result changes. Watched directories
+in one checkout share a single Git query per burst. The daemon checks
+repository roots again before each push, so a newly initialized repository
+below the original checkout receives its own status. Each directory keeps
+its own file-mark preference. If the operating system reports dropped
+events, the daemon schedules a refresh for every watched checkout.
+A submodule edit
 can affect the parent too, so both watched checkouts are refreshed
 independently if they contain the changed path. Buffer entry,
 write, directory change and focus still request a refresh, so a repository
@@ -376,7 +382,12 @@ This needs a daemon that advertises the "git-status" capability, which means a
 binary built from this version. Run :JVideBuild and restart Vim. An
 older binary is never asked for the data and everything else keeps working;
 :SimpleLineHealth reports "git file status: on/unavailable" in that case. Paths
-are capped at 2000 per repository, after which health says "(truncated)".
+are relative to the worktree root, including for buffers in subdirectories.
+The daemon reads status incrementally and keeps marks for up to 2000 paths
+per repository, after which health says "(truncated)". The statusline
+counts still cover every change Git reports. Quoted or invalid UTF-8 names
+contribute to the counts but do not produce a tab mark. After a rename,
+only the current name determines whether the mark can be shown.
 
 The paths are only requested while something can paint them. With
 g:simpletabline_git_status off — or with g:simpleline_tabline off, which means

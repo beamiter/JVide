@@ -11,7 +11,9 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::{self, AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{
+    self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader,
+};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
@@ -32,6 +34,9 @@ const PROTOCOL_VERSION: u32 = 2;
 // says so, which is honest about the tabline showing fewer marks than there are
 // changes.
 const MAX_TRACKED_PATHS: usize = 2000;
+// Leave room for two quoted paths and a porcelain header on a rename.
+const MAX_STATUS_LINE_BYTES: usize = 64 * 1024;
+const MAX_GIT_MESSAGE_BYTES: usize = 8 * 1024;
 // Watching is what lets a client stop polling, so the daemon must be the one
 // paying for it — and it pays in inotify watch descriptors, a finite per-user
 // resource shared with every other program on the machine.  A session that
@@ -92,7 +97,7 @@ enum Request {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
-enum Event {
+enum Event<'a> {
     #[serde(rename = "version")]
     Version {
         id: u64,
@@ -107,23 +112,8 @@ enum Event {
     GitInfo {
         id: u64,
         path: String,
-        branch: String,
-        dirty: bool,
-        added: u32,
-        modified: u32,
-        deleted: u32,
-        conflicts: u32,
-        stash: u32,
-        operation: String,
-        ahead: u32,
-        behind: u32,
-        is_git: bool,
-        // Repository-relative path -> one of 'M', 'A', 'D', 'U'. Empty unless
-        // the request asked for it.
-        files: BTreeMap<String, char>,
-        files_truncated: bool,
-        // Absolute worktree root the paths above are relative to.
-        repo_root: String,
+        #[serde(flatten)]
+        status: &'a GitStatus,
     },
     /// Whether `path` is being watched. Sent as the reply to a watch/unwatch
     /// request, and unsolicited with `id: 0` when the daemon withdraws a watch
@@ -166,7 +156,7 @@ fn capabilities(watching: bool) -> BTreeMap<&'static str, bool> {
     BTreeMap::from([("git-status", true), ("watch", watching)])
 }
 
-async fn send_event(out: &EventTx, evt: &Event) {
+async fn send_event(out: &EventTx, evt: &Event<'_>) {
     if out.is_stalled() {
         return;
     }
@@ -184,7 +174,7 @@ async fn send_event(out: &EventTx, evt: &Event) {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 struct GitStatus {
     branch: String,
     dirty: bool,
@@ -258,52 +248,42 @@ fn track_path(status: &mut GitStatus, path: Option<&str>, mark: char) {
     if path.starts_with('"') {
         return;
     }
-    if status.files.len() >= MAX_TRACKED_PATHS {
+    if status.files.len() >= MAX_TRACKED_PATHS && !status.files.contains_key(path) {
         status.files_truncated = true;
         return;
     }
     status.files.insert(path.to_string(), mark);
 }
 
-/// Parse one `git status --porcelain=v2 --branch [--show-stash]` response.
-///
-/// Rename/copy records are counted as modified because each record represents
-/// one logical worktree entry, untracked entries are added, and unmerged
-/// records are reported separately as conflicts.
-///
-/// With `collect_files` the same records also yield a repository-relative path
-/// -> mark map. Every path was already being parsed and thrown away; keeping it
-/// is what lets a client say *which* of the open buffers is dirty.
-fn parse_git_status(stdout: &str, is_git: bool, collect_files: bool) -> GitStatus {
-    if !is_git {
-        return GitStatus::default();
-    }
+/// Count the whole worktree, but retain only the requested tab marks. A
+/// detached branch may arrive before its OID, so finish it at end of stream.
+#[derive(Default)]
+struct StatusParser {
+    status: GitStatus,
+    oid: String,
+}
 
-    let mut status = GitStatus {
-        is_git: true,
-        ..GitStatus::default()
-    };
-    let mut oid = "";
-    let mut head = "";
-
-    for line in stdout.lines() {
+impl StatusParser {
+    fn record(&mut self, line: &str, collect_files: bool) {
+        let status = &mut self.status;
+        let collect_files = collect_files && !status.files_truncated;
         if let Some(value) = line.strip_prefix("# branch.oid ") {
-            oid = value.trim();
-            continue;
+            self.oid = value.trim().to_owned();
+            return;
         }
         if let Some(value) = line.strip_prefix("# branch.head ") {
-            head = value.trim();
-            continue;
+            status.branch = value.trim().to_owned();
+            return;
         }
         if let Some(value) = line.strip_prefix("# branch.ab ") {
             let mut counts = value.split_ascii_whitespace();
             status.ahead = parse_ab_count(counts.next(), '+');
             status.behind = parse_ab_count(counts.next(), '-');
-            continue;
+            return;
         }
         if let Some(value) = line.strip_prefix("# stash ") {
             status.stash = value.trim().parse().unwrap_or(0);
-            continue;
+            return;
         }
 
         // Field counts before the path: 7 for an ordinary record, 8 for a
@@ -311,41 +291,105 @@ fn parse_git_status(stdout: &str, is_git: bool, collect_files: bool) -> GitStatu
         // one, and none for an untracked path.
         if let Some(record) = line.strip_prefix("1 ") {
             let xy = record.split_ascii_whitespace().next().unwrap_or_default();
-            count_ordinary_change(&mut status, xy);
+            count_ordinary_change(status, xy);
             if collect_files {
-                track_path(
-                    &mut status,
-                    record_path(record, 7),
-                    ordinary_change_mark(xy),
-                );
+                track_path(status, record_path(record, 7), ordinary_change_mark(xy));
             }
         } else if let Some(record) = line.strip_prefix("2 ") {
             status.modified = status.modified.saturating_add(1);
             status.dirty = true;
             if collect_files {
-                track_path(&mut status, record_path(record, 8), 'M');
+                track_path(status, record_path(record, 8), 'M');
             }
         } else if let Some(record) = line.strip_prefix("u ") {
             status.conflicts = status.conflicts.saturating_add(1);
             status.dirty = true;
             if collect_files {
-                track_path(&mut status, record_path(record, 9), 'U');
+                track_path(status, record_path(record, 9), 'U');
             }
         } else if let Some(record) = line.strip_prefix("? ") {
             status.added = status.added.saturating_add(1);
             status.dirty = true;
             if collect_files {
-                track_path(&mut status, record_path(record, 0), 'A');
+                track_path(status, record_path(record, 0), 'A');
             }
         }
     }
 
-    status.branch = if head == "(detached)" {
-        short_detached_oid(oid)
-    } else {
-        head.to_string()
-    };
-    status
+    fn finish(mut self) -> GitStatus {
+        self.status.is_git = true;
+        if self.status.branch == "(detached)" {
+            self.status.branch = short_detached_oid(&self.oid);
+        }
+        self.status
+    }
+}
+
+#[cfg(test)]
+fn parse_git_status(stdout: &str, is_git: bool, collect_files: bool) -> GitStatus {
+    if !is_git {
+        return GitStatus::default();
+    }
+    let mut parser = StatusParser::default();
+    for line in stdout.lines() {
+        parser.record(line, collect_files);
+    }
+    parser.finish()
+}
+
+async fn read_status(
+    mut reader: impl AsyncBufRead + Unpin,
+    want_files: bool,
+) -> io::Result<GitStatus> {
+    let mut parser = StatusParser::default();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let len = (&mut reader)
+            .take(MAX_STATUS_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .await?;
+        if len == 0 {
+            return Ok(parser.finish());
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        if buf.len() > MAX_STATUS_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "git status record too long",
+            ));
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        // A rename carries the old name after a literal tab. Its encoding
+        // cannot affect whether the new name is safe to mark.
+        if buf.starts_with(b"2 ")
+            && let Some(tab) = buf.iter().position(|b| *b == b'\t')
+        {
+            buf.truncate(tab);
+        }
+        // Count a change even when its filename cannot be represented in
+        // JSON, but never map it onto a different buffer through U+FFFD.
+        let line = String::from_utf8_lossy(&buf);
+        parser.record(
+            &line,
+            want_files && matches!(line, std::borrow::Cow::Borrowed(_)),
+        );
+    }
+}
+
+// Keep a short diagnostic or version prefix, then drain to avoid blocking Git.
+async fn read_message(mut pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    (&mut pipe)
+        .take(MAX_GIT_MESSAGE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    io::copy(&mut pipe, &mut io::sink()).await?;
+    Ok(bytes)
 }
 
 fn command_dir(path: &str) -> PathBuf {
@@ -479,6 +523,10 @@ fn git_status_command(path: &str, show_stash: bool) -> tokio::process::Command {
             // buffer name, and a CJK file name is not an edge case.
             "-c",
             "core.quotePath=false",
+            // Vim resolves marks against repo_root, even when invoked from
+            // a nested buffer directory.
+            "-c",
+            "status.relativePaths=false",
             "status",
             "--porcelain=v2",
             "--branch",
@@ -519,10 +567,17 @@ async fn show_stash_supported() -> bool {
             command
                 .stdin(std::process::Stdio::null())
                 .arg("--version")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
-            match tokio::time::timeout(GIT_TIMEOUT, command.output()).await {
-                Ok(Ok(output)) if output.status.success() => {
-                    git_version_supports_show_stash(&String::from_utf8_lossy(&output.stdout))
+            let probe = async {
+                let mut child = command.spawn()?;
+                let version = read_message(child.stdout.take().expect("piped stdout")).await?;
+                Ok::<_, io::Error>((child.wait().await?, version))
+            };
+            match tokio::time::timeout(GIT_TIMEOUT, probe).await {
+                Ok(Ok((exit, version))) if exit.success() => {
+                    git_version_supports_show_stash(&String::from_utf8_lossy(&version))
                 }
                 _ => true,
             }
@@ -561,20 +616,31 @@ fn interpret_status_failure(
 
 async fn query_git_status(path: &str, want_files: bool) -> Result<GitStatus, String> {
     let mut command = git_status_command(path, show_stash_supported().await);
-    let output = tokio::time::timeout(GIT_TIMEOUT, command.output())
+    let run = async {
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        tokio::try_join!(
+            read_status(BufReader::new(stdout), want_files),
+            read_message(stderr),
+            child.wait(),
+        )
+    };
+    let (mut status, message, exit) = tokio::time::timeout(GIT_TIMEOUT, run)
         .await
         .map_err(|_| format!("git status timed out after 5 seconds for {path}"))?
         .map_err(|error| format!("failed to run git status for {path}: {error}"))?;
-
-    if !output.status.success() {
+    if !exit.success() {
         return interpret_status_failure(
             discover_repo(path).is_some(),
             path,
-            &String::from_utf8_lossy(&output.stderr),
+            &String::from_utf8_lossy(&message),
         );
     }
 
-    let mut status = parse_git_status(&String::from_utf8_lossy(&output.stdout), true, want_files);
     if let Some(repo) = discover_repo(path) {
         status.operation = detect_git_operation(&repo.git_dir);
         // Reported unconditionally: the client needs it to resolve a buffer
@@ -585,27 +651,11 @@ async fn query_git_status(path: &str, want_files: bool) -> Result<GitStatus, Str
     Ok(status)
 }
 
-/// The one place a `GitStatus` becomes a wire event, so a solicited reply and a
-/// watch push cannot drift into reporting different fields.
-fn git_info_event(id: u64, path: String, status: GitStatus) -> Event {
-    Event::GitInfo {
-        id,
-        path,
-        branch: status.branch,
-        dirty: status.dirty,
-        added: status.added,
-        modified: status.modified,
-        deleted: status.deleted,
-        conflicts: status.conflicts,
-        stash: status.stash,
-        operation: status.operation,
-        ahead: status.ahead,
-        behind: status.behind,
-        is_git: status.is_git,
-        files: status.files,
-        files_truncated: status.files_truncated,
-        repo_root: status.repo_root,
-    }
+// Capture the subscription before spawning a query. Even a task that has not
+// yet started can be overtaken by an unwatch and a new watch of the same path.
+fn subscription(dirs: &WatchDirs, path: &str) -> Option<(WatchDirs, Arc<()>)> {
+    let identity = dirs.lock().ok()?.dirs.get(path)?.identity.clone();
+    Some((dirs.clone(), identity))
 }
 
 async fn handle_git_info(
@@ -613,10 +663,32 @@ async fn handle_git_info(
     path: String,
     want_files: bool,
     tx: EventTx,
+    watch: Option<(WatchDirs, Arc<()>)>,
     _permit: OwnedSemaphorePermit,
 ) {
     match query_git_status(&path, want_files).await {
-        Ok(status) => send_event(&tx, &git_info_event(id, path, status)).await,
+        Ok(status) => {
+            let status = Arc::new(status);
+            // Explicit refreshes also change what Vim is displaying. Without
+            // this, a pushed A, requested B, then reverted A loses the revert.
+            if let Some((watches, identity)) = watch
+                && let Ok(mut state) = watches.lock()
+                && let Some(entry) = state.dirs.get_mut(&path)
+                && Arc::ptr_eq(&entry.identity, &identity)
+                && entry.want_files == want_files
+            {
+                entry.last = Some(status.clone());
+            }
+            send_event(
+                &tx,
+                &Event::GitInfo {
+                    id,
+                    path,
+                    status: &status,
+                },
+            )
+            .await
+        }
         Err(message) => send_event(&tx, &Event::Error { id, message }).await,
     }
 }
@@ -635,16 +707,49 @@ async fn handle_git_info(
 /// One watched client directory: the worktree root notify actually watches
 /// (several client directories in one repository share it) and whether that
 /// client asked for per-file marks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct WatchEntry {
     root: PathBuf,
     want_files: bool,
+    // Identity changes on unwatch/re-watch and renegotiation, so a late
+    // result cannot populate the cache for a replacement subscription.
+    identity: Arc<()>,
+    last: Option<Arc<GitStatus>>,
 }
 
-/// Shared with the notify callback thread and the debounce task: the callback
-/// maps an event path back to a root through it, the debounce task turns a root
-/// back into the client directories that must be re-queried.
-type WatchDirs = Arc<Mutex<HashMap<String, WatchEntry>>>;
+#[derive(Default)]
+struct WatchState {
+    dirs: HashMap<String, WatchEntry>,
+    // Per-root quiet and hard deadlines. At most one slot per live checkout,
+    // including while the previous Git command is still running.
+    pending: HashMap<PathBuf, (Instant, Instant)>,
+}
+
+type WatchDirs = Arc<Mutex<WatchState>>;
+
+impl WatchState {
+    fn changed(&mut self, event: &notify::Event, now: Instant) -> bool {
+        let roots = if event.need_rescan() {
+            // Queue overflow notifications may carry no paths.
+            self.dirs
+                .values()
+                .map(|entry| entry.root.as_path())
+                .collect()
+        } else {
+            affected_roots(&self.dirs, &event.paths)
+        };
+        for &root in &roots {
+            let quiet = now + WATCH_QUIET_WINDOW;
+            if let Some(slot) = self.pending.get_mut(root) {
+                slot.0 = quiet;
+            } else {
+                self.pending
+                    .insert(root.to_owned(), (quiet, now + WATCH_HARD_DEADLINE));
+            }
+        }
+        !roots.is_empty()
+    }
+}
 
 /// Opening files is not a change. In particular, the daemon's own Git
 /// status reads must not schedule another Git status on Linux. Keep close
@@ -672,17 +777,22 @@ fn affected_roots<'a>(
 /// them either, and a link pointing back up the tree would not terminate.
 fn count_dirs_bounded(root: &Path, limit: usize) -> usize {
     let mut stack = vec![root.to_path_buf()];
-    let mut seen = 0usize;
+    let mut seen = 1usize;
+    if seen > limit {
+        return seen;
+    }
     while let Some(dir) = stack.pop() {
-        seen += 1;
-        if seen > limit {
-            return seen;
-        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                // Count before enqueueing so one very wide directory cannot
+                // leave an arbitrarily large stack waiting for the next pop.
+                seen += 1;
+                if seen > limit {
+                    return seen;
+                }
                 stack.push(entry.path());
             }
         }
@@ -707,24 +817,18 @@ impl WatchService {
     /// inotify quota left, a filesystem that supports no notifications. The
     /// caller must then leave the `watch` capability unadvertised.
     fn start(out: EventTx) -> Option<WatchService> {
-        let dirs: WatchDirs = Arc::new(Mutex::new(HashMap::new()));
-        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<PathBuf>();
+        let dirs = WatchDirs::default();
+        let (raw_tx, raw_rx) = mpsc::channel(1);
         let callback_dirs = Arc::clone(&dirs);
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            // The callback runs on notify's own thread; an unbounded channel is
-            // what lets it hand work to the runtime without blocking it.
-            let Ok(event) = event else {
-                return;
-            };
-            if !changes_status(event.kind) {
-                return;
-            }
-            let Ok(map) = callback_dirs.lock() else {
-                return;
-            };
-            for root in affected_roots(&map, &event.paths) {
-                // A send failure means the daemon is shutting down.
-                let _ = raw_tx.send(root.to_path_buf());
+            let Ok(event) = event else { return };
+            if changes_status(event.kind)
+                && let Ok(mut state) = callback_dirs.lock()
+                && state.changed(&event, Instant::now())
+            {
+                // The deadlines live in WatchState. One wakeup suffices for
+                // every edit that arrives before the debouncer runs again.
+                let _ = raw_tx.try_send(());
             }
         })
         .ok()?;
@@ -738,7 +842,9 @@ impl WatchService {
     }
 
     fn is_watched(&self, path: &str) -> bool {
-        self.dirs.lock().is_ok_and(|map| map.contains_key(path))
+        self.dirs
+            .lock()
+            .is_ok_and(|state| state.dirs.contains_key(path))
     }
 
     /// Grant a watch, returning whether it was granted plus the directories
@@ -777,11 +883,12 @@ impl WatchService {
             }
             return (false, Vec::new());
         };
-        map.insert(
+        map.dirs.insert(
             path.to_string(),
             WatchEntry {
                 root: root.clone(),
                 want_files,
+                ..WatchEntry::default()
             },
         );
         drop(map);
@@ -804,9 +911,12 @@ impl WatchService {
 
     fn set_want_files(&self, path: &str, want_files: bool) {
         if let Ok(mut map) = self.dirs.lock()
-            && let Some(entry) = map.get_mut(path)
+            && let Some(entry) = map.dirs.get_mut(path)
+            && entry.want_files != want_files
         {
             entry.want_files = want_files;
+            entry.identity = Arc::new(());
+            entry.last = None;
         }
     }
 
@@ -814,7 +924,7 @@ impl WatchService {
     /// directory in the same repository still needs it.
     fn drop_dir(&mut self, path: &str) -> bool {
         let removed = match self.dirs.lock() {
-            Ok(mut map) => map.remove(path),
+            Ok(mut map) => map.dirs.remove(path),
             Err(_) => return false,
         };
         let Some(entry) = removed else {
@@ -825,6 +935,9 @@ impl WatchService {
             *remaining -= 1;
             if *remaining == 0 {
                 self.roots.remove(&entry.root);
+                if let Ok(mut state) = self.dirs.lock() {
+                    state.pending.remove(&entry.root);
+                }
                 let _ = self.watcher.unwatch(&entry.root);
             }
         }
@@ -835,84 +948,116 @@ impl WatchService {
 /// Coalesce raw filesystem events per repository root and re-query Git once the
 /// tree has been quiet for `WATCH_QUIET_WINDOW`, or once `WATCH_HARD_DEADLINE`
 /// has passed for a tree that never goes quiet.
-async fn debounce_watch_events(
-    mut rx: mpsc::UnboundedReceiver<PathBuf>,
-    dirs: WatchDirs,
-    out: EventTx,
-) {
-    // root -> (earliest time it may fire, latest time it may wait)
-    let mut pending: HashMap<PathBuf, (Instant, Instant)> = HashMap::new();
-    // Only a *changed* status is worth a line on the wire: `git status` runs
-    // after every burst, and a build touching files it does not track would
-    // otherwise push an identical payload every second.
-    let mut last: HashMap<String, GitStatus> = HashMap::new();
-
+async fn debounce_watch_events(mut rx: mpsc::Receiver<()>, dirs: WatchDirs, out: EventTx) {
     loop {
-        let wake = pending
-            .values()
-            .map(|(quiet, hard)| (*quiet).min(*hard))
-            .min();
+        let wake = {
+            let Ok(state) = dirs.lock() else { return };
+            state
+                .pending
+                .values()
+                .map(|(quiet, hard)| (*quiet).min(*hard))
+                .min()
+        };
         tokio::select! {
-            received = rx.recv() => match received {
-                Some(root) => {
-                    let now = Instant::now();
-                    let slot = pending
-                        .entry(root)
-                        .or_insert((now, now + WATCH_HARD_DEADLINE));
-                    slot.0 = now + WATCH_QUIET_WINDOW;
-                }
-                // The service was dropped: the daemon is shutting down.
-                None => return,
-            },
+            received = rx.recv() => if received.is_none() { return },
             _ = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {}
         }
 
-        let now = Instant::now();
-        let ready: Vec<PathBuf> = pending
-            .iter()
-            .filter(|(_, (quiet, hard))| *quiet <= now || *hard <= now)
-            .map(|(root, _)| root.clone())
-            .collect();
+        let ready = {
+            let Ok(mut state) = dirs.lock() else { return };
+            let now = Instant::now();
+            state
+                .pending
+                .extract_if(|_, (quiet, hard)| *quiet <= now || *hard <= now)
+                .map(|(root, _)| root)
+                .collect::<Vec<_>>()
+        };
         for root in ready {
-            pending.remove(&root);
-            flush_watched_root(&root, &dirs, &out, &mut last).await;
+            if rx.is_closed() || out.is_stalled() {
+                return;
+            }
+            flush_watched_root(&root, &dirs, &out).await;
         }
     }
 }
 
-async fn flush_watched_root(
-    root: &Path,
-    dirs: &WatchDirs,
-    out: &EventTx,
-    last: &mut HashMap<String, GitStatus>,
-) {
-    // The lock is taken and released around the awaits, never held across one:
-    // the notify callback thread must never wait on a `git status`.
-    let targets: Vec<(String, bool)> = match dirs.lock() {
-        Ok(map) => map
+async fn flush_watched_root(root: &Path, dirs: &WatchDirs, out: &EventTx) {
+    // One status command covers every client directory in the checkout.
+    // Snapshot only subscription identity and preferences across the await.
+    let targets = {
+        let Ok(state) = dirs.lock() else { return };
+        state
+            .dirs
             .iter()
             .filter(|(_, entry)| entry.root == root)
-            .map(|(path, entry)| (path.clone(), entry.want_files))
-            .collect(),
-        Err(_) => return,
+            .map(|(path, entry)| (path.clone(), entry.identity.clone(), entry.want_files))
+            .collect::<Vec<_>>()
     };
-    for (path, want_files) in targets {
-        match query_git_status(&path, want_files).await {
-            Ok(status) => {
-                if last.get(&path) == Some(&status) {
-                    continue;
-                }
-                last.insert(path.clone(), status.clone());
-                send_event(out, &git_info_event(0, path, status)).await;
-            }
-            Err(message) => send_event(out, &Event::Error { id: 0, message }).await,
-        }
+    // A watched subdirectory can become its own checkout after git init
+    // or submodule installation. Regroup outside the lock, without spawning
+    // Git. If discovery fails, keep the original per-path query semantics.
+    let mut checkouts = HashMap::new();
+    for target in targets {
+        let current = discover_repo(&target.0)
+            .and_then(|repo| repo.worktree_root.into_os_string().into_string().ok())
+            .unwrap_or_else(|| target.0.clone());
+        checkouts
+            .entry(current)
+            .or_insert_with(Vec::new)
+            .push(target);
     }
-    let live: Vec<String> = match dirs.lock() {
-        Ok(map) => map.keys().cloned().collect(),
-        Err(_) => return,
+    for (checkout, targets) in checkouts {
+        flush_checkout(&checkout, targets, dirs, out).await;
+    }
+}
+
+async fn flush_checkout(
+    checkout: &str,
+    targets: Vec<(String, Arc<()>, bool)>,
+    dirs: &WatchDirs,
+    out: &EventTx,
+) {
+    let want_files = targets.iter().any(|(_, _, files)| *files);
+    let result = query_git_status(checkout, want_files).await;
+    let mut status = match result {
+        Ok(status) => status,
+        Err(message) => {
+            send_event(out, &Event::Error { id: 0, message }).await;
+            return;
+        }
     };
-    last.retain(|path, _| live.contains(path));
+    // Share both views of the same snapshot. Summary clients see neither a
+    // file map nor a truncation flag, even when another tab requested marks.
+    let files = std::mem::take(&mut status.files);
+    let truncated = std::mem::take(&mut status.files_truncated);
+    let summary = Arc::new(status.clone());
+    let detailed = Arc::new(GitStatus {
+        files,
+        files_truncated: truncated,
+        ..status
+    });
+    for (path, identity, want_files) in targets {
+        let snapshot = if want_files { &detailed } else { &summary };
+        {
+            let Ok(mut state) = dirs.lock() else { return };
+            let Some(entry) = state.dirs.get_mut(&path) else {
+                continue;
+            };
+            if !Arc::ptr_eq(&entry.identity, &identity) || entry.last.as_ref() == Some(snapshot) {
+                continue;
+            }
+            entry.last = Some(snapshot.clone());
+        }
+        send_event(
+            out,
+            &Event::GitInfo {
+                id: 0,
+                path,
+                status: snapshot,
+            },
+        )
+        .await;
+    }
 }
 
 fn validate_request_path(path: &str) -> Result<(), String> {
@@ -1030,8 +1175,11 @@ where
                     }
                 };
                 let tx = out_tx.clone();
+                let watch = watch_service
+                    .as_ref()
+                    .and_then(|service| subscription(&service.dirs, &path));
                 requests.spawn(async move {
-                    handle_git_info(id, path, want_files, tx, permit).await;
+                    handle_git_info(id, path, want_files, tx, watch, permit).await;
                 });
             }
             Request::Watch {
@@ -1214,6 +1362,66 @@ mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn status_stream_handles_split_rows_and_never_aliases_invalid_names() {
+        let input = b"# branch.head (detached)\r\n# branch.oid 012345678\n? bad-\xff\n? \xe6\x96\x87\n? last";
+        for want_files in [true, false] {
+            let reader = BufReader::with_capacity(1, input.as_slice());
+            let status = super::read_status(reader, want_files).await.unwrap();
+            assert_eq!(status.branch, ":0123456");
+            assert_eq!(status.added, 3);
+            assert!(!status.files_truncated);
+            if want_files {
+                assert_eq!(
+                    status.files,
+                    BTreeMap::from([("文".into(), 'A'), ("last".into(), 'A')])
+                );
+            } else {
+                assert!(status.files.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_current_rename_path_needs_to_be_utf8() {
+        let rows = b"2 R. N... 100644 100644 100644 abc abc R100 good.rs\tbad-\xff\n\
+                     2 R. N... 100644 100644 100644 abc abc R100 bad-\xff\told.rs\n";
+        let status = super::read_status(rows.as_slice(), true).await.unwrap();
+        assert_eq!(status.modified, 2);
+        assert_eq!(status.files, BTreeMap::from([("good.rs".to_owned(), 'M')]));
+    }
+
+    #[tokio::test]
+    async fn streaming_counts_continue_after_the_mark_limit_and_pipe_reads_are_bounded() {
+        let mut data = Vec::new();
+        for index in 0..MAX_TRACKED_PATHS {
+            data.extend_from_slice(format!("? {index}\n").as_bytes());
+        }
+        data.extend_from_slice(b"? 0\n");
+        let status = super::read_status(data.as_slice(), true).await.unwrap();
+        assert!(!status.files_truncated);
+        data.extend_from_slice(b"? extra\nu UU conflict\n# stash 3\n");
+        let status = super::read_status(data.as_slice(), true).await.unwrap();
+        assert_eq!(status.added as usize, MAX_TRACKED_PATHS + 2);
+        assert_eq!(status.files.len(), MAX_TRACKED_PATHS);
+        assert!(status.files_truncated);
+        assert_eq!(status.conflicts, 1);
+        assert_eq!(status.stash, 3);
+
+        let oversized = vec![b'x'; 2 * super::MAX_STATUS_LINE_BYTES];
+        let mut reader = oversized.as_slice();
+        assert!(super::read_status(&mut reader, false).await.is_err());
+        assert_eq!(
+            oversized.len() - reader.len(),
+            super::MAX_STATUS_LINE_BYTES + 1
+        );
+        assert_eq!(
+            super::read_message(&mut reader).await.unwrap().len(),
+            super::MAX_GIT_MESSAGE_BYTES
+        );
+        assert!(reader.is_empty());
+    }
 
     #[test]
     fn parses_normal_branch_and_change_counts() {
@@ -1619,20 +1827,22 @@ u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 conflict.txt
         let json = serde_json::to_value(Event::GitInfo {
             id: 42,
             path: "/work/project".to_string(),
-            branch: "main".to_string(),
-            dirty: false,
-            added: 0,
-            modified: 0,
-            deleted: 0,
-            conflicts: 2,
-            stash: 1,
-            operation: "MERGE".to_string(),
-            ahead: 0,
-            behind: 0,
-            is_git: true,
-            files: BTreeMap::from([("src/main.rs".to_string(), 'M')]),
-            files_truncated: true,
-            repo_root: "/work/project".to_string(),
+            status: &GitStatus {
+                branch: "main".to_string(),
+                dirty: false,
+                added: 0,
+                modified: 0,
+                deleted: 0,
+                conflicts: 2,
+                stash: 1,
+                operation: "MERGE".to_string(),
+                ahead: 0,
+                behind: 0,
+                is_git: true,
+                files: BTreeMap::from([("src/main.rs".to_string(), 'M')]),
+                files_truncated: true,
+                repo_root: "/work/project".to_string(),
+            },
         })
         .unwrap();
 
@@ -1883,7 +2093,7 @@ u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 conflict.txt
     fn entry(root: &str) -> WatchEntry {
         WatchEntry {
             root: PathBuf::from(root),
-            want_files: false,
+            ..WatchEntry::default()
         }
     }
 
@@ -1931,6 +2141,193 @@ u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 conflict.txt
             HashSet::from([Path::new("/work/outer")])
         );
         assert!(affected_roots(&dirs, &[PathBuf::from("/elsewhere/file")]).is_empty());
+    }
+
+    #[test]
+    fn watch_bursts_extend_only_the_quiet_deadline_and_rescans_cover_every_root() {
+        let mut state = super::WatchState::default();
+        state.dirs.insert("/work/a".into(), entry("/work"));
+        state.dirs.insert("/work/b".into(), entry("/work"));
+        state.dirs.insert("/other".into(), entry("/other"));
+        let change = notify::Event::new(notify::EventKind::Any).add_path("/work/file".into());
+        let start = super::Instant::now();
+        let later = start + super::WATCH_QUIET_WINDOW;
+        assert!(state.changed(&change, start));
+        for _ in 0..1_000 {
+            assert!(state.changed(&change, later));
+        }
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(
+            state.pending[Path::new("/work")],
+            (
+                later + super::WATCH_QUIET_WINDOW,
+                start + super::WATCH_HARD_DEADLINE
+            )
+        );
+        let rescan =
+            notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(state.changed(&rescan, later));
+        assert_eq!(state.pending.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_watch_snapshots_respect_file_preferences_and_subscription_lifetimes() {
+        use super::{WatchDirs, flush_watched_root, handle_git_info, query_git_status};
+        use std::sync::Arc;
+
+        let root = scratch_dir("shared-push").canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dirs = WatchDirs::default();
+        let paths = ["first", "second", "summary"].map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.to_str().unwrap().to_owned();
+            dirs.lock().unwrap().dirs.insert(
+                path.clone(),
+                WatchEntry {
+                    root: root.clone(),
+                    want_files: name != "summary",
+                    ..WatchEntry::default()
+                },
+            );
+            path
+        });
+        let (sender, mut rx) = tokio::sync::mpsc::channel(16);
+        let tx = EventTx::new(sender);
+        std::fs::write(root.join("changed.txt"), "x").unwrap();
+        let direct = query_git_status(&paths[0], true).await.unwrap();
+        assert_eq!(direct.files.get("changed.txt"), Some(&'A'));
+
+        flush_watched_root(&root, &dirs, &tx).await;
+        for _ in &paths {
+            let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(event["id"], 0);
+            assert_eq!(event["added"], 1);
+            if event["path"] == paths[2] {
+                assert!(event["files"].as_object().unwrap().is_empty());
+                assert_eq!(event["files_truncated"], false);
+            } else {
+                assert_eq!(event["files"]["changed.txt"], "A");
+            }
+        }
+        {
+            let state = dirs.lock().unwrap();
+            let first = state.dirs[&paths[0]].last.as_ref().unwrap();
+            let second = state.dirs[&paths[1]].last.as_ref().unwrap();
+            assert!(Arc::ptr_eq(first, second));
+            assert_eq!(first.as_ref(), &direct);
+        }
+        // Even a delayed reply for a previous subscription with identical
+        // preferences must not suppress the replacement's first push.
+        let stale = super::subscription(&dirs, &paths[2]);
+        dirs.lock()
+            .unwrap()
+            .dirs
+            .insert(paths[2].clone(), entry(root.to_str().unwrap()));
+        let limiter = Arc::new(super::Semaphore::new(1));
+        handle_git_info(
+            8,
+            paths[2].clone(),
+            false,
+            tx.clone(),
+            stale,
+            limiter.clone().acquire_owned().await.unwrap(),
+        )
+        .await;
+        let reply: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["id"], 8);
+        assert!(dirs.lock().unwrap().dirs[&paths[2]].last.is_none());
+        flush_watched_root(&root, &dirs, &tx).await;
+        let fresh: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(fresh["path"], paths[2]);
+        assert!(rx.try_recv().is_err());
+
+        // A direct refresh on one client changes its last visible state.
+        // Reverting to the previous snapshot must produce exactly one push.
+        std::fs::remove_file(root.join("changed.txt")).unwrap();
+        let permit = limiter.acquire_owned().await.unwrap();
+        handle_git_info(
+            9,
+            paths[0].clone(),
+            true,
+            tx.clone(),
+            super::subscription(&dirs, &paths[0]),
+            permit,
+        )
+        .await;
+        let reply: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["dirty"], false);
+        std::fs::write(root.join("changed.txt"), "x").unwrap();
+        flush_watched_root(&root, &dirs, &tx).await;
+        let reverted: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(reverted["path"], paths[0]);
+        assert_eq!(reverted["dirty"], true);
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn watched_subdirectories_can_become_an_independent_checkout() {
+        let root = scratch_dir("nested-push").canonicalize().unwrap();
+        let child = root.join("sub");
+        let nested = child.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let init = |path: &Path| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q"])
+                    .current_dir(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        init(&root);
+        let dirs = super::WatchDirs::default();
+        for path in [&root, &child, &nested] {
+            let path = path.to_str().unwrap();
+            let original = discover_repo(path).unwrap().worktree_root;
+            assert_eq!(original, root);
+            dirs.lock().unwrap().dirs.insert(
+                path.to_owned(),
+                WatchEntry {
+                    root: original,
+                    want_files: true,
+                    ..WatchEntry::default()
+                },
+            );
+        }
+        init(&child);
+        std::fs::write(root.join("parent.txt"), "x").unwrap();
+        std::fs::write(child.join("child.txt"), "x").unwrap();
+        let (sender, mut rx) = tokio::sync::mpsc::channel(8);
+        super::flush_watched_root(&root, &dirs, &EventTx::new(sender)).await;
+        let state = dirs.lock().unwrap();
+        for path in [&root, &child, &nested] {
+            let output = state.dirs[path.to_str().unwrap()].last.as_ref().unwrap();
+            let (repo, file) = if path == &root {
+                (&root, "parent.txt")
+            } else {
+                (&child, "child.txt")
+            };
+            assert_eq!(output.repo_root, repo.to_str().unwrap());
+            assert_eq!(output.files.get(file), Some(&'A'));
+            assert!(rx.try_recv().is_ok());
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            state.dirs[child.to_str().unwrap()].last.as_ref().unwrap(),
+            state.dirs[nested.to_str().unwrap()].last.as_ref().unwrap(),
+        ));
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
