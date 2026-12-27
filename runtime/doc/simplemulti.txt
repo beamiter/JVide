@@ -17,6 +17,7 @@
 |:SimpleMultiSubstitute|       Substitute within each selection.
 |:SimpleMultiSort|             Sort selected text by bytes or natural order.
 |:SimpleMultiAlign|            Align selected fields across lines.
+|:SimpleMultiTranspose|        Read fields down columns and fill across rows.
 |:SimpleMultiReverse|          Reverse the order of selected values.
 |:SimpleMultiRotate|           Shift selected values with wraparound.
 *:SimpleMultiInsert* [text]    Insert before all selections/cursors.
@@ -408,6 +409,38 @@ keys. Example for copying distinct matching lines to register a >
     An insertion cursor, invalid argument, zero shift or unchanged result
     keeps both the text and selections intact.
 
+                                                  *:SimpleMultiTranspose*
+:SimpleMultiTranspose[!]
+    Read the selected fields down each column from left to right, then
+    put them back across the same rows. Each line with selections must
+    have the same number of nonempty fields. Use at least two lines and
+    two fields per line. Lines without selections are skipped. The order
+    follows the file, independent of which field was selected first.
+
+    Given two lines "a,b,c" and "d,e,f", run >
+        :SimpleMultiSearch [^,]\+
+        :SimpleMultiTranspose
+<
+    The fields are read in the order a, d, b, e, c, f. The two lines
+    become "a,d,b" and "e,c,f". Only selected text moves. The original
+    line breaks, delimiters and other unselected text remain in place.
+
+    Add ! for the inverse permutation. The inverse works directly on
+    the current selections. To reverse the example before saving, run >
+        :SimpleMultiReselect
+        :SimpleMultiTranspose!
+<
+    Reselect keeps the new byte ranges even for adjacent fields or
+    fields of different widths. Each edit takes one |u| to undo.
+
+    Requires an editable buffer with undo enabled. The selection count
+    must fit both g:simplemulti_max_selections and 10000 fields. All
+    lines containing selections together must fit 1 MiB. Insertion
+    cursors, uneven field counts, an unchanged result or a boundary
+    that would split a character leave text and selections intact.
+    Normal-mode mapping targets are <Plug>(simplemulti-transpose) and
+    <Plug>(simplemulti-transpose-inverse).
+
                                                       *:SimpleMultiAlign*
 :SimpleMultiAlign[!]
     Add spaces before selected fields to line up their starts. The first
@@ -542,6 +575,13 @@ selection when supported. Clipboard reads may be asynchronous. Replacing
 the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
+simplemulti#CanTranspose()
+    Check the selection counts, shape and editable state without
+    reading any text. The byte limit and result boundaries are checked
+    when applying the edit.
+simplemulti#Transpose([{inverse}])
+    Apply |:SimpleMultiTranspose|. Pass true to apply the inverse as
+    with !. Return true only if the text changed.
 simplemulti#CanAlign()
     Return whether the current editable buffer has text selections on
     multiple lines within the count limit, with undo enabled. No lines

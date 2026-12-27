@@ -47,6 +47,7 @@ command! -nargs=1 -complete=customlist,simplemulti#CompleteTransform SimpleMulti
 command! -bang -nargs=* -complete=customlist,simplemulti#CompleteOrder SimpleMultiSort simplemulti#Sort(<q-args>, '<bang>' ==# '!')
 command! -nargs=* -complete=customlist,simplemulti#CompleteOrder SimpleMultiReverse simplemulti#Reverse(<q-args>)
 command! -nargs=* -complete=customlist,simplemulti#CompleteOrder SimpleMultiRotate simplemulti#Rotate(<q-args>)
+command! -bang SimpleMultiTranspose simplemulti#Transpose('<bang>' ==# '!')
 command! -bang SimpleMultiAlign simplemulti#Align('<bang>' ==# '!')
 command! -nargs=* SimpleMultiNumber simplemulti#Number(<q-args>)
 command! -nargs=* SimpleMultiTemplate simplemulti#Template(<q-args>)
@@ -80,6 +81,8 @@ nnoremap <silent> <Plug>(simplemulti-lines) <Cmd>SimpleMultiLines<CR>
 nnoremap <silent> <Plug>(simplemulti-unique) <Cmd>SimpleMultiUnique<CR>
 nnoremap <silent> <Plug>(simplemulti-rotate-right) <ScriptCmd>simplemulti#Rotate(string(v:count1))<CR>
 nnoremap <silent> <Plug>(simplemulti-rotate-left) <ScriptCmd>simplemulti#Rotate(string(-v:count1))<CR>
+nnoremap <silent> <Plug>(simplemulti-transpose) <Cmd>SimpleMultiTranspose<CR>
+nnoremap <silent> <Plug>(simplemulti-transpose-inverse) <Cmd>SimpleMultiTranspose!<CR>
 nnoremap <silent> <Plug>(simplemulti-align) <Cmd>SimpleMultiAlign<CR>
 nnoremap <silent> <Plug>(simplemulti-align-end) <Cmd>SimpleMultiAlign!<CR>
 nnoremap <silent> <Plug>(simplemulti-number) <Cmd>SimpleMultiNumber<CR>

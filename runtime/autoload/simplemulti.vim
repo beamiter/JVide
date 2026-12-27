@@ -1598,10 +1598,10 @@ def Apply(ordered: list<dict<any>>, kind: string, values: list<string>,
     endif
     return false
   endif
-  # Alignment promises to retain every field. An isolated combining
-  # mark at column one could otherwise attach to the last added space.
-  if kind ==# 'align' && len(result.items) != len(ordered)
-    echo '[SimpleMulti] Padding would split a character'
+  # Alignment and transposition must retain every field for Reselect.
+  # Moving text can join two regional indicators into a single flag.
+  if (kind ==# 'align' || kind ==# 'transpose') && len(result.items) != len(ordered)
+    echo '[SimpleMulti] Editing would split a character'
     return false
   endif
   s_applying = true
@@ -1764,35 +1764,43 @@ export def SelectionTexts(): list<string>
   return empty(state) ? [] : SelectedText(FileOrder(state.items))
 enddef
 
-# A line can carry hundreds of matches. Copy it once for the whole run.
+# Read each line once. A large suffix can be just as costly as a large
+# prefix when many fields share the line. Window those reads as in Plan().
 def SelectedText(ordered: list<dict<any>>, cursors: bool = false,
-    sources: dict<string> = {}): list<string>
+    sources: dict<string> = {}, byte_limit: number = 0): list<string>
   var rows: list<string> = []
   var lnum = 0
+  var source = ''
   var text = ''
-  var first = 1
-  var limit = 8193
+  var base = 0
+  var limit = 0
+  var remaining = byte_limit
   for item in ordered
     if item.length == 0 && !cursors
       return []
     endif
     if lnum != item.lnum
       lnum = item.lnum
-      text = empty(sources) ? getline(lnum) : sources[lnum]
-      first = 1
-      limit = 8193
-    endif
-    # Avoid measuring the line on the short path. Like CheckRanges(),
-    # drop a consumed prefix only when it halves the remaining text.
-    if item.col > limit
-      limit = first + strlen(text) / 2
-      if item.col >= limit
-        text = strpart(text, item.col - first)
-        first = item.col
-        limit = first + 8192
+      source = empty(sources) ? getline(lnum) : sources[lnum]
+      var size = strlen(source)
+      if byte_limit > 0
+        remaining -= size
+        if remaining < 0
+          return []
+        endif
       endif
+      text = size > FIELD_WINDOW * 2 ? '' : source
+      base = 0
+      limit = strlen(text)
     endif
-    add(rows, strpart(text, item.col - first, item.length))
+    var start = item.col - 1
+    # Imported location-list entries can revisit an earlier field.
+    if start < base || start + item.length > limit
+      base = start
+      text = strpart(source, base, max([FIELD_WINDOW, item.length]))
+      limit = base + strlen(text)
+    endif
+    add(rows, strpart(text, start - base, item.length))
   endfor
   return rows
 enddef
@@ -2317,11 +2325,78 @@ export def CanReorder(per_line: bool = false): bool
   return !empty(OrderState(per_line))
 enddef
 
+const FIELD_LIMIT = 10000
+const FIELD_BYTES = 1024 * 1024
+
+# The live list can wrap around the buffer or contain out-of-order fields
+# on one line. Count by line without reading text or sorting for the menu.
+def TransposeShape(state: dict<any>): list<number>
+  if empty(state) || len(state.items) < 4 || len(state.items) > FIELD_LIMIT
+    return []
+  endif
+  var counts: dict<number> = {}
+  for item in state.items
+    if item.length <= 0
+      return []
+    endif
+    counts[item.lnum] = get(counts, item.lnum, 0) + 1
+  endfor
+  var rows = len(counts)
+  var cols = len(state.items) / rows
+  if rows < 2 || cols < 2 || len(state.items) % rows != 0
+    return []
+  endif
+  for count in values(counts)
+    if count != cols
+      return []
+    endif
+  endfor
+  return [rows, cols]
+enddef
+
+export def CanTranspose(): bool
+  return !empty(TransposeShape(EditableState()))
+enddef
+
+export def Transpose(inverse: bool = false): bool
+  var state = EditableState()
+  if empty(state)
+    return false
+  endif
+  var shape = TransposeShape(state)
+  if empty(shape)
+    echo len(state.items) > FIELD_LIMIT ? '[SimpleMulti] Transpose at most 10000 fields'
+      : '[SimpleMulti] Select equal numbers of fields on multiple lines (at least 2 by 2)'
+    return false
+  endif
+  var ordered = FileOrder(state.items)
+  var fields = SelectedText(ordered, false, {}, FIELD_BYTES)
+  if empty(fields)
+    echo '[SimpleMulti] Transposition exceeds 1 MiB of source lines'
+    return false
+  endif
+  if state.kind !=# 'ranges' && !CheckRanges(ordered)
+    return false
+  endif
+  # Read down the columns, leaving every physical slot in place. The
+  # inverse reads the same flat list with the two dimensions exchanged.
+  var stride = inverse ? shape[0] : shape[1]
+  var result: list<string> = []
+  for col in range(stride)
+    var index = col
+    while index < len(fields)
+      add(result, fields[index])
+      index += stride
+    endwhile
+  endfor
+  return result !=# fields && Apply(ordered, 'transpose', result)
+enddef
+
 # Matching columns belong to physical lines, not the potentially wrapped
 # order of the selection session. Eligibility needs no sorting or text.
 export def CanAlign(): bool
   var state = EditableState()
-  if empty(state) || len(state.items) < 2 || len(state.items) > 10000
+  if empty(state) || len(state.items) < 2 || len(state.items) > FIELD_LIMIT
     return false
   endif
   var first = state.items[0].lnum
@@ -2353,7 +2428,6 @@ def TabPadding(text: string, start: number, target: number): number
   return low + strdisplaywidth(text, low) == target ? low - start : -1
 enddef
 
-const ALIGN_BYTES = 1024 * 1024
 const ALIGN_CELLS = 4096
 
 def Alignment(ordered: list<dict<any>>, right: bool): list<string>
@@ -2362,7 +2436,7 @@ def Alignment(ordered: list<dict<any>>, right: bool): list<string>
   # alignment measure end-to-end, keeping the field itself separate.
   var columns: list<list<dict<any>>> = []
   var i = 0
-  var remaining = ALIGN_BYTES
+  var remaining = FIELD_BYTES
   while i < len(ordered)
     var stop = GroupEnd(ordered, i, true)
     var before = getline(ordered[i].lnum)
@@ -2398,7 +2472,7 @@ def Alignment(ordered: list<dict<any>>, right: bool): list<string>
 
   var spaces = repeat([''], len(ordered))
   var base = 0
-  var budget = ALIGN_BYTES
+  var budget = FIELD_BYTES
   for slots in columns
     # Once a field has no peer, no subsequent field can have one either.
     if len(slots) < 2
@@ -2436,7 +2510,7 @@ def Alignment(ordered: list<dict<any>>, right: bool): list<string>
     endfor
     base = target
   endfor
-  return budget == ALIGN_BYTES ? [] : spaces
+  return budget == FIELD_BYTES ? [] : spaces
 enddef
 
 export def Align(end_align: bool = false): bool
