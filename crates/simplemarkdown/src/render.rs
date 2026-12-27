@@ -853,8 +853,11 @@ impl Renderer<'_> {
         } else {
             0
         };
+        // In a narrow split even the continuation marker, a space and
+        // one wide glyph must fit. Drop the gutter before shrinking the box.
+        let digits = if digits + 1 + 4 <= inner { digits } else { 0 };
         let gutter = if digits > 0 { digits + 1 } else { 0 };
-        let body_width = inner.saturating_sub(gutter).max(4);
+        let body_width = inner - gutter;
 
         for (offset, line) in lines.iter().enumerate() {
             let empty: &[(usize, usize, &'static str)] = &[];
@@ -903,7 +906,20 @@ impl Renderer<'_> {
                 let body = &line[chunk.clone()];
                 text.push_str(body);
                 let used = body.width() + gutter + if continued { 2 } else { 0 };
-                text.push_str(&" ".repeat(inner.saturating_sub(used)));
+                let padding = inner.saturating_sub(used);
+                if !self.opts.code_wrap && chunk.end < line.len() {
+                    // clip() reserves the marker's cells. A wide glyph at
+                    // the cut can leave an extra cell before the marker.
+                    text.push_str(&" ".repeat(padding.saturating_sub(glyphs.code_clip.width())));
+                    props.push(Prop(
+                        text.len() + 1,
+                        glyphs.code_clip.len(),
+                        classes::CODE_CONT,
+                    ));
+                    text.push_str(glyphs.code_clip);
+                } else {
+                    text.push_str(&" ".repeat(padding));
+                }
 
                 for (offset, len, class) in intersect(spans, chunk) {
                     props.push(Prop(base + offset + 1, len, class));
@@ -1329,7 +1345,7 @@ fn split_by_width(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
     let mut width = 0usize;
     let mut budget = first.max(1);
     for (offset, ch) in line.char_indices() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        let cw = inline::glyph_width(line, offset, ch);
         if width + cw > budget && offset > start {
             chunks.push(start..offset);
             start = offset;
@@ -1350,7 +1366,7 @@ fn clip(line: &str, width: usize, marker: &str) -> Range<usize> {
     let limit = width.saturating_sub(marker.width()).max(1);
     let mut used = 0usize;
     for (offset, ch) in line.char_indices() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        let cw = inline::glyph_width(line, offset, ch);
         if used + cw > limit {
             return 0..offset;
         }
@@ -1637,6 +1653,53 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_code_frame_hides_numbers_only_when_needed() {
+        let source = "```\n123456789\n中文内容测试\n12❤️long\n```\n";
+        for code_wrap in [false, true] {
+            let opts = Options {
+                code_numbers: true,
+                code_wrap,
+                ..Options::default()
+            };
+            for width in 8..=10 {
+                let out = render(source, width, &opts);
+                assert!(out.lines.iter().all(|row| row.text.width() == width));
+                assert_eq!(out.lines[1].text.starts_with("│ 1 "), width == 10);
+                if !code_wrap {
+                    assert!(out.lines[1].text.ends_with("› │"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_code_marks_only_truncated_lines_at_the_frame_edge() {
+        let source = "```\n1234567890\n12345678901\n中文内容测试\n```\n";
+        for (unicode, marker) in [(true, "›"), (false, ">")] {
+            let opts = Options {
+                unicode,
+                code_numbers: true,
+                code_wrap: false,
+                ..Options::default()
+            };
+            let out = render(source, 16, &opts);
+            assert_eq!(out.lines.len(), 5);
+            assert!(out.lines.iter().all(|row| row.text.width() == 16));
+            assert!(out.lines[1].text.contains("1 1234567890"));
+            assert!(!out.lines[1].text.contains(marker));
+            assert!(out.lines[2].text.contains(&format!("2 123456789{marker}")));
+            assert!(out.lines[3].text.contains(&format!("3 中文内容 {marker}")));
+            for row in &out.lines[2..=3] {
+                let offset = row.text.find(marker).unwrap();
+                assert!(
+                    row.props
+                        .contains(&Prop(offset + 1, marker.len(), classes::CODE_CONT))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn code_is_syntax_highlighted() {
         let out = render("```rust\nfn main() {}\n```\n", 40, &Options::default());
         assert!(
@@ -1751,6 +1814,20 @@ mod tests {
         assert_eq!(link.href, "https://example.com");
         let text = &out.lines[link.row as usize - 1].text;
         assert_eq!(&text[link.col - 1..link.col - 1 + link.len], "docs");
+    }
+
+    #[test]
+    fn link_spaces_keep_their_own_style_and_target() {
+        let out = checked("[first](a) [**中文**   docs](b) end\n", 60);
+        let row = &out.lines[0];
+        assert_eq!(row.text, "first 中文 docs end");
+        assert_eq!(out.links.len(), 2);
+        let link = &out.links[1];
+        assert_eq!(link.href, "b");
+        assert_eq!(link.col, 7);
+        assert_eq!(link.len, "中文 docs".len());
+        assert!(row.props.contains(&Prop(7, link.len, classes::LINK)));
+        assert!(row.props.contains(&Prop(7, "中文".len(), classes::BOLD)));
     }
 
     #[test]

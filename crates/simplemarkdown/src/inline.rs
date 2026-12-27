@@ -29,29 +29,25 @@ pub struct Style {
 impl Style {
     /// The classes this style contributes, most general first so that the
     /// later, more specific ones win on equal property priority.
-    fn classes(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if let Some(base) = self.base {
-            out.push(base);
-        }
-        match (self.bold, self.italic) {
-            (true, true) => out.push(classes::BOLD_ITALIC),
-            (true, false) => out.push(classes::BOLD),
-            (false, true) => out.push(classes::ITALIC),
-            (false, false) => {}
-        }
-        if self.strike {
-            out.push(classes::STRIKE);
-        }
-        if self.image {
-            out.push(classes::IMAGE);
-        } else if self.link {
-            out.push(classes::LINK);
-        }
-        if self.code {
-            out.push(classes::CODE);
-        }
-        out
+    fn classes(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.base,
+            match (self.bold, self.italic) {
+                (true, true) => Some(classes::BOLD_ITALIC),
+                (true, false) => Some(classes::BOLD),
+                (false, true) => Some(classes::ITALIC),
+                (false, false) => None,
+            },
+            self.strike.then_some(classes::STRIKE),
+            if self.image {
+                Some(classes::IMAGE)
+            } else {
+                self.link.then_some(classes::LINK)
+            },
+            self.code.then_some(classes::CODE),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -91,229 +87,163 @@ pub struct Laid {
     pub links: Vec<(usize, usize, String)>,
 }
 
-/// A breakable unit: either a run of whitespace or an unbreakable word, both
-/// possibly spanning several style runs.
-#[derive(Debug)]
-enum Token {
-    Word(Vec<Run>),
-    Space,
-    HardBreak,
-}
-
 /// The sentinel a hard break (`Event::HardBreak`, i.e. two trailing spaces)
-/// is encoded as in the run stream, so tokenising stays a single pass.
+/// is encoded as in the run stream.
 pub const HARD_BREAK: char = '\u{0}';
+
+/// A variation selector can change the preceding glyph's width. Account
+/// for it before a wrap or a clip decides whether that glyph fits.
+pub fn glyph_width(text: &str, offset: usize, ch: char) -> usize {
+    let end = offset + ch.len_utf8();
+    if let Some(selector @ '\u{fe00}'..='\u{fe0f}') = text[end..].chars().next() {
+        return text[offset..end + selector.len_utf8()].width();
+    }
+    ch.width().unwrap_or(0)
+}
 
 /// Lay out `runs` into rows no wider than `avail` display columns.
 ///
 /// `avail` of 0 means "do not wrap": everything lands on one row, hard breaks
-/// excepted.  Rows are returned with no trailing whitespace.
+/// excepted. Rows are returned with no trailing whitespace.
 pub fn wrap(runs: &[Run], avail: usize) -> Vec<Laid> {
-    let tokens = tokenize(runs);
-    let mut rows: Vec<Laid> = Vec::new();
-    let mut current: Vec<Run> = Vec::new();
-    let mut width = 0usize;
-    let mut pending_space = false;
-
-    for token in tokens {
-        match token {
-            Token::HardBreak => {
-                rows.push(finish(std::mem::take(&mut current)));
-                width = 0;
-                pending_space = false;
-            }
-            Token::Space => {
-                // Leading whitespace on a row is dropped, not carried.
-                pending_space = !current.is_empty();
-            }
-            Token::Word(word) => {
-                let word_width = word.iter().map(|run| run.text.width()).sum::<usize>();
-                let gap = usize::from(pending_space);
-                let fits = avail == 0 || width + gap + word_width <= avail;
-
-                if !fits && !current.is_empty() {
-                    rows.push(finish(std::mem::take(&mut current)));
-                    width = 0;
-                    pending_space = false;
-                }
-
-                if pending_space {
-                    let style = word.first().map(|run| run.style).unwrap_or_default();
-                    // A space carrying `code` keeps the inline-code background
-                    // continuous across a break inside `` `a b` ``.
-                    current.push(Run::new(
-                        " ",
-                        Style {
-                            base: None,
-                            ..style
-                        },
-                        0,
-                    ));
-                    width += 1;
-                    pending_space = false;
-                }
-
-                // Still too wide on an empty row: the word itself exceeds the
-                // column, so split it by display width.  URLs and unspaced CJK
-                // both land here.
-                if avail > 0 && word_width > avail {
-                    for chunk in split_word(&word, avail, width) {
-                        let chunk_width = chunk.iter().map(|run| run.text.width()).sum::<usize>();
-                        if width + chunk_width > avail && !current.is_empty() {
-                            rows.push(finish(std::mem::take(&mut current)));
-                            width = 0;
-                        }
-                        current.extend(chunk);
-                        width += chunk_width;
-                    }
-                } else {
-                    current.extend(word);
-                    width += word_width;
-                }
-            }
-        }
-    }
-
-    if !current.is_empty() {
-        rows.push(finish(current));
-    }
-    if rows.is_empty() {
-        rows.push(Laid::default());
-    }
-    rows
-}
-
-fn tokenize(runs: &[Run]) -> Vec<Token> {
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut word: Vec<Run> = Vec::new();
-
-    let flush = |word: &mut Vec<Run>, tokens: &mut Vec<Token>| {
-        if !word.is_empty() {
-            tokens.push(Token::Word(std::mem::take(word)));
-        }
+    let mut layout = Layout {
+        avail,
+        ..Default::default()
     };
-
+    // Only the current word needs lookahead, even when a paragraph fills
+    // thousands of rows. Borrow its pieces across style seams and reuse the
+    // allocation. CJK text can have a break opportunity after every glyph.
+    let mut word = Vec::new();
     for run in runs {
-        // From the fields, not from `..run.clone()`; see `split_word`, where
-        // the same shape was measurably quadratic.  Here the optimiser appears
-        // to elide the cloned text today, which is a thing to stop depending
-        // on: a wide character is its own token, so a Chinese paragraph pushes
-        // one of these per glyph.
-        let piece = |text: String| Run {
-            text,
-            style: run.style,
-            src: run.src,
-            href: run.href.clone(),
-        };
-        let mut buffer = String::new();
-        for ch in run.text.chars() {
-            if ch == HARD_BREAK {
-                if !buffer.is_empty() {
-                    word.push(piece(std::mem::take(&mut buffer)));
+        let mut start = 0;
+        for (offset, ch) in run.text.char_indices() {
+            let end = offset + ch.len_utf8();
+            if ch == HARD_BREAK || ch.is_whitespace() {
+                if start < offset {
+                    word.push((run, &run.text[start..offset]));
                 }
-                flush(&mut word, &mut tokens);
-                tokens.push(Token::HardBreak);
-                continue;
-            }
-            if ch.is_whitespace() {
-                if !buffer.is_empty() {
-                    word.push(piece(std::mem::take(&mut buffer)));
+                layout.word(&word);
+                word.clear();
+                start = end;
+                if ch == HARD_BREAK {
+                    layout.new_row();
+                } else if !layout.row.text.is_empty() {
+                    // The space belongs to this run. Taking its style from
+                    // the next word would colour the gap before a link and
+                    // leave spaces inside a link without a click target.
+                    layout.space = Some(run);
                 }
-                flush(&mut word, &mut tokens);
-                tokens.push(Token::Space);
-                continue;
-            }
-            buffer.push(ch);
-            // Wide characters — CJK, most emoji — are their own break
-            // opportunity.  Without this a Chinese paragraph is one enormous
-            // "word" and every line gets hard-split mid-sentence at exactly
-            // the column, which reads far worse than breaking between glyphs.
-            if ch.width().unwrap_or(0) >= 2 {
-                word.push(piece(std::mem::take(&mut buffer)));
-                flush(&mut word, &mut tokens);
+            } else if ch.width().unwrap_or(0) >= 2 {
+                word.push((run, &run.text[start..end]));
+                layout.word(&word);
+                word.clear();
+                start = end;
             }
         }
-        if !buffer.is_empty() {
-            word.push(piece(buffer));
+        if start < run.text.len() {
+            word.push((run, &run.text[start..]));
         }
     }
-    flush(&mut word, &mut tokens);
-    tokens
+    layout.word(&word);
+    if !layout.row.text.is_empty() || layout.rows.is_empty() {
+        layout.new_row();
+    }
+    layout.rows
 }
 
-/// Break an over-wide word into chunks that fit, honouring char boundaries and
-/// double-width characters.  `used` is how much of the first row is gone.
-fn split_word(word: &[Run], avail: usize, used: usize) -> Vec<Vec<Run>> {
-    let mut chunks: Vec<Vec<Run>> = Vec::new();
-    let mut chunk: Vec<Run> = Vec::new();
-    let mut room = avail.saturating_sub(used).max(1);
-    let mut width = 0usize;
-
-    for run in word {
-        // Built from the fields rather than from `..run.clone()`.  Functional
-        // update syntax clones the *whole* source run — including a `text` it
-        // then drops unused — once per chunk emitted, which made splitting one
-        // unbroken run quadratic in its length: 75 KB cost 1.93 ms, 600 KB cost
-        // 66.57 ms.  A token that long is a pasted blob rather than a word, and
-        // a document containing one should not stop being editable.
-        let piece = |text: String| Run {
-            text,
-            style: run.style,
-            src: run.src,
-            href: run.href.clone(),
-        };
-        let mut buffer = String::new();
-        for ch in run.text.chars() {
-            let cw = ch.width().unwrap_or(0);
-            if width + cw > room && (width > 0 || !chunk.is_empty()) {
-                if !buffer.is_empty() {
-                    chunk.push(piece(std::mem::take(&mut buffer)));
-                }
-                chunks.push(std::mem::take(&mut chunk));
-                room = avail.max(1);
-                width = 0;
-            }
-            buffer.push(ch);
-            width += cw;
-        }
-        if !buffer.is_empty() {
-            chunk.push(piece(buffer));
-        }
-    }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
-    }
-    chunks
+#[derive(Default)]
+struct Layout<'a> {
+    avail: usize,
+    rows: Vec<Laid>,
+    row: Laid,
+    width: usize,
+    space: Option<&'a Run>,
+    span: Option<(&'a Run, usize)>,
 }
 
-/// Concatenate a row's runs and turn their styles into property spans.
-fn finish(runs: Vec<Run>) -> Laid {
-    let mut out = Laid::default();
-    for run in runs {
-        if run.text.is_empty() {
-            continue;
+impl<'a> Layout<'a> {
+    fn new_row(&mut self) {
+        self.finish_span();
+        self.rows.push(std::mem::take(&mut self.row));
+        self.width = 0;
+        self.space = None;
+    }
+
+    fn word(&mut self, pieces: &[(&'a Run, &str)]) {
+        if pieces.is_empty() {
+            return;
         }
-        if out.src == 0 && run.src > 0 {
-            out.src = run.src;
+        let width: usize = pieces.iter().map(|(_, text)| text.width()).sum();
+        if self.avail > 0
+            && !self.row.text.is_empty()
+            && self.width + usize::from(self.space.is_some()) + width > self.avail
+        {
+            self.new_row();
         }
-        let col = out.text.len() + 1;
-        let len = run.text.len();
-        out.text.push_str(&run.text);
+        if let Some(run) = self.space.take() {
+            self.append(run, " ");
+            self.width += 1;
+        }
+
+        if self.avail == 0 || width <= self.avail {
+            for &(run, text) in pieces {
+                self.append(run, text);
+            }
+            self.width += width;
+            return;
+        }
+
+        // Even an empty row can't fit this word. Split by display width,
+        // carrying the width across style changes and keeping UTF-8 intact.
+        for &(run, text) in pieces {
+            let mut start = 0;
+            for (offset, ch) in text.char_indices() {
+                let cw = glyph_width(text, offset, ch);
+                if self.width > 0 && self.width + cw > self.avail {
+                    if start < offset {
+                        self.append(run, &text[start..offset]);
+                    }
+                    self.new_row();
+                    start = offset;
+                }
+                self.width += cw;
+            }
+            self.append(run, &text[start..]);
+        }
+        // Ligatures can take fewer columns than their individual parts.
+        self.width = self.row.text.width();
+    }
+
+    // Emit properties once per source run on a row. A long CJK link with
+    // emphasis would otherwise emit two properties per glyph and compare the
+    // entire destination at every break opportunity.
+    fn append(&mut self, run: &'a Run, text: &str) {
+        if !self.span.is_some_and(|(prev, _)| std::ptr::eq(prev, run)) {
+            self.finish_span();
+            self.span = Some((run, self.row.text.len()));
+        }
+        self.row.text.push_str(text);
+    }
+
+    fn finish_span(&mut self) {
+        let Some((run, start)) = self.span.take() else {
+            return;
+        };
+        if self.row.src == 0 && run.src > 0 {
+            self.row.src = run.src;
+        }
+        let col = start + 1;
+        let len = self.row.text.len() - start;
         for class in run.style.classes() {
-            push_prop(&mut out.props, Prop(col, len, class));
+            push_prop(&mut self.row.props, Prop(col, len, class));
         }
-        if let Some(href) = run.href {
-            match out.links.last_mut() {
-                // Split runs inside one link text (`[**a** b](x)`) are one link.
-                Some(last) if last.2 == href && last.0 + last.1 == col => last.1 += len,
-                _ => out.links.push((col, len, href)),
+        if let Some(href) = &run.href {
+            match self.row.links.last_mut() {
+                Some(last) if last.0 + last.1 == col && last.2 == *href => last.1 += len,
+                _ => self.row.links.push((col, len, href.clone())),
             }
         }
     }
-    // Trailing whitespace would show up as a coloured gap under a link or code
-    // span, and makes `$` land past the text.
-    trim_end(&mut out);
-    out
 }
 
 fn push_prop(props: &mut Vec<Prop>, prop: Prop) {
@@ -325,22 +255,6 @@ fn push_prop(props: &mut Vec<Prop>, prop: Prop) {
         return;
     }
     props.push(prop);
-}
-
-fn trim_end(laid: &mut Laid) {
-    let trimmed = laid.text.trim_end().len();
-    if trimmed == laid.text.len() {
-        return;
-    }
-    laid.text.truncate(trimmed);
-    clamp(&mut laid.props, trimmed);
-    laid.links.retain_mut(|(col, len, _)| {
-        if *col > trimmed {
-            return false;
-        }
-        *len = (*len).min(trimmed + 1 - *col);
-        *len > 0
-    });
 }
 
 /// Drop or shorten properties that would run past `len` bytes.  `prop_add()`
@@ -394,6 +308,58 @@ mod tests {
         assert!(rows.iter().all(|r| r.text.width() <= 6));
         let joined: String = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(joined, "中文换行测试内容");
+    }
+
+    #[test]
+    fn a_split_word_keeps_emoji_presentation_width_on_its_last_row() {
+        let rows = wrap(&plain("aaaaaaaaaaaaa❤️ z"), 8);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].text, "aaaaa❤️");
+        assert_eq!(rows[2].text, "z");
+    }
+
+    #[test]
+    fn a_long_styled_link_costs_one_span_per_row_per_class() {
+        let text = "编辑文档".repeat(1000);
+        let mut run = Run::new(
+            &text,
+            Style {
+                bold: true,
+                link: true,
+                ..Default::default()
+            },
+            9,
+        );
+        run.href = Some("docs.md".into());
+        let rows = wrap(&[run], 80);
+        assert_eq!(rows.len(), 100);
+        for row in rows {
+            assert_eq!(row.text, &text[..120]);
+            assert_eq!(row.src, 9);
+            assert_eq!(row.links, [(1, 120, "docs.md".into())]);
+            assert_eq!(
+                row.props,
+                [Prop(1, 120, classes::BOLD), Prop(1, 120, classes::LINK)]
+            );
+        }
+    }
+
+    #[test]
+    fn wrapping_discards_only_spaces_at_row_boundaries() {
+        let style = Style {
+            code: true,
+            ..Default::default()
+        };
+        let runs = [
+            Run::new("before ", Style::default(), 3),
+            Run::new(format!("a   b  cd  {HARD_BREAK}  ef "), style, 3),
+        ];
+        let rows = wrap(&runs, 10);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].text, "before a b");
+        assert_eq!(rows[0].props, [Prop(8, 3, classes::CODE)]);
+        assert_eq!(rows[1].text, "cd");
+        assert_eq!(rows[2].text, "ef");
     }
 
     #[test]
