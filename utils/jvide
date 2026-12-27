@@ -50,6 +50,7 @@ and runs for up to 20 seconds. Use --grep=-name for a leading dash.
 Use --type and --type-not with names from rg --type-list. Repeated
 types are alternatives. --max-depth 1 searches only the current directory.
 --hidden includes dotfiles while skipping .git, .hg and .svn metadata.
+Hidden paths can be opened but remain excluded from preview and batch selection.
 These options limit the scan. --path and --exclude-path filter results.
 Ripgrep JSON opens one argument per match, including repeats on a line.
 Run in the search directory. Use UTF-8 text, with line numbers enabled.

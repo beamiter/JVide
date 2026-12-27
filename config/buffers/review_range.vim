@@ -7,6 +7,9 @@ import '../core/terminal_location.vim' as Location
 export def Read(path: string, search: bool = false): dict<any>
   var unavailable = search ? '匹配行不可用' : '改动块不可用'
   if !g:VimrcLocalTerminal() || !Location.Readable(path)
+    if search && !g:VimrcTerminalPath(path)
+      return {error: '隐藏或受保护路径不支持批选，可按 Enter 打开', lines: []}
+    endif
     return {error: unavailable, lines: []}
   endif
   var current = g:VimrcPreviewText(path)

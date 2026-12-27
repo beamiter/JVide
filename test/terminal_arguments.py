@@ -1075,6 +1075,23 @@ call setloclist(0, [{'filename':'text', 'lnum':2, 'col':4, 'text':'keep'}])
                 self.assertEqual(stale[key], start[key], key)
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_hidden_grep_matches_remain_navigable_but_private(self):
+        def launch(home):
+            (home / ".hidden.py").write_text("TODO\n中文 TODO\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "TODO", "--type", "py", "--hidden"]
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(" ba\t\x1bOS")
+            blocked = self.pty.wait(lambda s: "隐藏或受保护路径" in s.get("title", ""))
+            self.assertEqual((blocked["multi"], blocked["exported"], blocked["selected"]), ([], [], 2))
+            self.pty.send("\x1b\x1bOR\x11")
+            self.pty.wait(lambda s: "不支持批选" in s.get("title", "") and s["seq"] > blocked["seq"])
+            self.pty.send("\r")
+            result = self.pty.wait(lambda s: s["index"] == 1 and not s["popups"])
+            self.assertEqual((result["name"], result["line"], result["col"]), (".hidden.py", 2, 8))
+            self.assertEqual((result["multi"], result["exported"], result["modified"]), ([], [], False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
     def test_direct_multi_keeps_picker_on_readonly_target(self):
         with self.pty.editor("anvil", self.setup + self.multi, launch=self.direct_hits, VIMRC_SKIP_PLUGINS="") as start:
             self.pty.send(":call bufload(bufnr(argv(1)))\r:call setbufvar(bufnr(argv(1)), '&readonly', 1)\r")
