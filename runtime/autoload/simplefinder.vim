@@ -1914,8 +1914,12 @@ def PanelRender()
   if !empty(s_review)
     title = ConfigFlag('terminal_ui', false) ? '标记复核' : 'Review marks'
     count_str = string(len(s_mark_order)) .. ' marked'
-    if len(s_items) > 1 && strdisplaywidth(title .. s_review.move_hint .. count_str) + 3 <= width
-      title ..= s_review.move_hint
+    if len(s_items) > 1
+      for hint in [s_review.move_hint, s_review.sort_hint]
+        if strdisplaywidth(title .. hint .. count_str) + 3 <= width
+          title ..= hint
+        endif
+      endfor
     endif
   elseif !empty(s_mark_order)
     count_str = string(len(s_mark_order)) .. ' marked · ' .. count_str
@@ -3413,16 +3417,19 @@ def SetupMarkKey(lhs: string, rhs: string, enabled: bool, alias = ''): bool
   return false
 enddef
 
-# Bind shifted arrows only for review. Normal search and other users of
+# Bind ordering keys only for review. Normal search and other users of
 # the scratch buffer keep their own mappings.
 def SetupReviewKeys()
   var active = !empty(s_review)
   var up = SetupMarkKey('<S-Up>', '<Cmd>SimpleFinderMarkUp<CR>', active)
   var down = SetupMarkKey('<S-Down>', '<Cmd>SimpleFinderMarkDown<CR>', active)
+  var sort_key = SetupMarkKey('<S-F4>', '<ScriptCmd>SortMarks(ReviewAscending())<CR>', active, '<F16>')
   if active
+    var terminal = ConfigFlag('terminal_ui', false)
     var arrows = (up ? '↑' : '') .. (down ? '↓' : '')
     s_review.move_hint = arrows ==# '' ? '' : '  Shift+' .. arrows
-      .. (ConfigFlag('terminal_ui', false) ? ' 移动' : ' move')
+      .. (terminal ? ' 移动' : ' move')
+    s_review.sort_hint = sort_key ? '  Shift-F4 ' .. (terminal ? '排序' : 'sort') : ''
   endif
 enddef
 
@@ -3487,6 +3494,13 @@ export def MoveMark(direction: number): bool
     return false
   endif
   return PanelHandleKey(0, direction < 0 ? "\<S-Up>" : "\<S-Down>")
+enddef
+
+export def SortMarks(descending: bool = false): bool
+  if !FocusedPanel() || empty(s_review)
+    return false
+  endif
+  return PanelHandleKey(0, descending ? 'sort-desc' : 'sort-asc')
 enddef
 
 export def Review()
@@ -3938,6 +3952,9 @@ def PanelHandleKey(winid: number, key: string): bool
   endif
   if k ==# "\<S-Up>" || k ==# "\<S-Down>"
     return MoveReviewMark(k ==# "\<S-Up>" ? -1 : 1)
+  endif
+  if k ==# 'sort-asc' || k ==# 'sort-desc'
+    return SortReview(k ==# 'sort-desc')
   endif
   if k ==# "\<F9>" || k ==# "\<F10>"
     ToggleGrepMarks(k ==# "\<F9>")
@@ -4633,16 +4650,18 @@ def RemoteFileKey(kind: string): string
   })
 enddef
 
-def CompareRemoteLocation(left: dict<any>, right: dict<any>): number
-  if left.path !=# right.path
-    return left.path <# right.path ? -1 : 1
+def CompareGrepLocation(left: dict<any>, right: dict<any>): number
+  # Project grep records paths relative to one root. GrepBuffers records
+  # the absolute name at search time. Never sort on a clipped display name.
+  var a = has_key(left, '_simplefinder_live_path') ? left._simplefinder_live_path : left.path
+  var b = has_key(right, '_simplefinder_live_path') ? right._simplefinder_live_path : right.path
+  if a !=# b
+    return a <# b ? -1 : 1
+  elseif a ==# '' && left.bufnr != right.bufnr
+    return left.bufnr - right.bufnr
   endif
-  var left_lnum = CoerceNumber(get(left, 'lnum', 0), 0)
-  var right_lnum = CoerceNumber(get(right, 'lnum', 0), 0)
-  if left_lnum != right_lnum
-    return left_lnum - right_lnum
-  endif
-  return CoerceNumber(get(left, 'col', 0), 0) - CoerceNumber(get(right, 'col', 0), 0)
+  # All three grep providers normalize positions to numbers on input.
+  return left.lnum != right.lnum ? left.lnum - right.lnum : left.col - right.col
 enddef
 
 def RestoreRemoteCursor(anchor: string, anchor_row: number)
@@ -4669,7 +4688,7 @@ enddef
 
 def FinalizeRemoteGrep()
   var snap = SnapshotRemoteCursor()
-  sort(s_items, CompareRemoteLocation)
+  sort(s_items, CompareGrepLocation)
   s_total = s_remote_match_count
   s_capped = s_total > len(s_items) || s_remote_cap_stopped
   s_total_exact = !s_remote_cap_stopped
@@ -5425,6 +5444,77 @@ def MoveReviewMark(direction: number): bool
   return true
 enddef
 
+# The shortcut looks at the actual order, including manual moves and undo.
+def ReviewAscending(): bool
+  if empty(s_review)
+    return false
+  endif
+  var previous: dict<any> = {}
+  for row in s_items
+    if !empty(previous) && CompareGrepLocation(previous, row) > 0
+      return false
+    endif
+    previous = row
+  endfor
+  return true
+enddef
+
+# Exchange only the changed slots with the alternate order in history.
+# Walking the slots in increasing order also keeps undo and redo linear
+# for Vim's linked lists. The parked search never shares this list.
+def ExchangeSort(change: dict<any>)
+  var focus = empty(s_review) ? {} : s_items[s_cursor_idx]
+  var idx = s_cursor_idx
+  for i in range(len(change.rows))
+    var slot = change.slots[i]
+    var row = change.rows[i]
+    change.rows[i] = s_marked_items[s_mark_order[slot]]
+    s_mark_order[slot] = ItemIdentity(row)
+    if !empty(s_review)
+      s_items[slot] = row
+      if row is focus
+        idx = slot
+      endif
+    endif
+  endfor
+  if !empty(s_review)
+    s_scroll_off = max([0, s_scroll_off + idx - s_cursor_idx])
+    UpdateReview(idx, true)
+  endif
+enddef
+
+def SortReview(descending: bool): bool
+  if s_error !=# '' || GrepBusy() || empty(s_review) || len(s_items) < 2
+      || !ValidGrepBuffers(s_items, 'sort')
+    return false
+  endif
+  # Vim's sort() is stable. Swap operands for descending order so that
+  # snapshots at the same position retain their relative order both ways.
+  var sorted = copy(s_items)
+  sort(sorted, (a, b) => descending ? CompareGrepLocation(b, a) : CompareGrepLocation(a, b))
+  var rows: list<dict<any>> = []
+  var slots: list<number> = []
+  for i in range(len(sorted))
+    if sorted[i] isnot s_items[i]
+      if len(rows) == MARK_ROWS
+        s_notice = 'Too many rows for one undo step. Sort fewer marks.'
+        PanelRender()
+        return false
+      endif
+      add(slots, i)
+      add(rows, sorted[i])
+    endif
+  endfor
+  if empty(rows)
+    return false
+  endif
+  var change = {rows: rows, slots: slots}
+  ExchangeSort(change)
+  RecordMarkChange(change)
+  PanelRender()
+  return true
+enddef
+
 def RestoreMarks(rows: list<dict<any>>, positions: list<number>)
   var ids: list<string> = []
   for row in rows
@@ -5462,6 +5552,12 @@ def ReplayMarks(redo: bool)
     s_notice = 'Search was still running. Try mark history again.'
   elseif step < 0 || step >= len(s_mark_history)
     s_notice = redo ? 'No mark change to redo.' : 'No mark change to undo.'
+  elseif has_key(s_mark_history[step], 'slots')
+    if s_mode ==# 'list' && !ValidGrepBuffers(SelectedRows(), 'sort')
+      return
+    endif
+    ExchangeSort(s_mark_history[step])
+    s_mark_step += redo ? 1 : -1
   elseif has_key(s_mark_history[step], 'target')
     var swap = s_mark_history[step]
     if !ValidGrepBuffers(swap.rows)
@@ -5607,7 +5703,7 @@ def ToggleRowMarks(rows: list<dict<any>>)
   endif
 enddef
 
-def ValidGrepBuffers(rows: list<dict<any>>, require_file: bool = false): bool
+def ValidGrepBuffers(rows: list<dict<any>>, path_check: string = ''): bool
   if s_mode !=# 'list'
     return true
   endif
@@ -5625,9 +5721,10 @@ def ValidGrepBuffers(rows: list<dict<any>>, require_file: bool = false): bool
         return false
       endif
       # :file can rename a buffer without changing its text revision.
-      if require_file && (!LocalTextBuffer(row.bufnr) || get(row, '_simplefinder_live_path', '') ==# ''
-          || getbufinfo(row.bufnr)[0].name !=# row._simplefinder_live_path)
-        s_notice = 'Expected named, unchanged local files. Search again.'
+      if path_check !=# '' && (getbufinfo(row.bufnr)[0].name !=# row._simplefinder_live_path
+          || (path_check ==# 'tree' && (!LocalTextBuffer(row.bufnr) || row._simplefinder_live_path ==# '')))
+        s_notice = path_check ==# 'sort' ? 'Buffer renamed. Repeat the search.'
+          : 'Expected named, unchanged local files. Search again.'
         PanelRender()
         return false
       endif
@@ -5679,7 +5776,7 @@ def SendMarksToTree(replace: bool): bool
     s_notice = 'Open a current version of SimpleTree in this tab.'
   else
     var rows = SelectedRows()
-    if !ValidGrepBuffers(rows, true)
+    if !ValidGrepBuffers(rows, 'tree')
       return false
     endif
     var paths = MarkedFiles(rows)
@@ -5740,7 +5837,7 @@ def MarkRowsFromTree(unmark: bool): bool
   if empty(rows)
     s_notice = 'No matching rows for marked tree files.'
     return false
-  elseif !ValidGrepBuffers(rows, true)
+  elseif !ValidGrepBuffers(rows, 'tree')
     return false
   elseif (s_mode !=# 'list' && (!isdirectory(s_project_root) || resolve(s_project_root) !=# s_local_search_root))
       || !call('simpletree#ValidateMarkedFiles', [keys(matched)])

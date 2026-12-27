@@ -35,7 +35,7 @@ try
   execute 'cd ' .. fnameescape(g:simplefinder_root)
   call writefile(['中 hit hit', 'hit red', 'hit next'], 'a.txt')
   call writefile(['hit first', 'hit last'], 'b.txt')
-  call writefile(repeat(['largeA largeB'], 4096) + ['largeA'], 'large.txt')
+  call writefile(repeat(['largeA largeB'], 4096) + ['largeA', 'largeA'], 'large.txt')
   SimpleFinderIGrep hit
   call s:Wait('5 results')
   " Partial group additions must undo just the new marks. File removal
@@ -100,10 +100,17 @@ try
   " result cap. Apply the entire clear, invalidate unreachable undo steps.
   let g:simplefinder_max_results = 5000
   SimpleFinderIGrep largeA
-  call s:Wait('4097 results')
+  call s:Wait('4098 results')
   call feedkeys("\<F10>\<C-u>largeB", 'xt')
-  call s:Wait('4097 marked.*4096 results')
-  call feedkeys("\<F10>\<F4>\<F10>", 'xt')
+  call s:Wait('4098 marked.*4096 results')
+  call feedkeys("\<F10>\<F4>", 'xt')
+  " Reject a sort too large to undo without discarding earlier history.
+  call assert_false(simplefinder#SortMarks(1))
+  call assert_match('Too many rows for one undo step', getline('$'))
+  call assert_match('large.txt:1:', getline(4))
+  call feedkeys("\<S-F9>", 'xt')
+  call s:Marks(4098)
+  call feedkeys("\<S-F10>\<F10>", 'xt')
   call s:Review([])
   call assert_match('Too many rows to undo', getline('$'))
   SimpleFinderMarkUndo

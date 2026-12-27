@@ -215,6 +215,11 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                                                        *:SimpleFinderMarkDown*
 :SimpleFinderMarkDown        Move the focused mark down one row in review.
 
+                                                       *:SimpleFinderMarkSort*
+:SimpleFinderMarkSort[!]     In review, sort all marks by path, line and
+                             byte column. Use ! for descending order.
+                             See |simplefinder-mark-order|.
+
                                                        *:SimpleFinderMarkUndo*
 :SimpleFinderMarkUndo        Undo one grep mark change in the focused panel.
                              See |simplefinder-mark-history|.
@@ -564,6 +569,7 @@ Multi-select and quickfix/location lists~
   <F4>            review marked grep rows or return to the search
   <S-Up>          move the focused mark up one row in review
   <S-Down>        move the focused mark down one row in review
+  <S-F4>          sort marks in review, descending if already ascending
   <F5>            add marked grep files to the open tree
   <S-F5>          replace the tree marks with those files
   <F9>            mark matching lines in the focused file or buffer
@@ -642,16 +648,34 @@ order for locations. You can return to the search or change the query
 before exporting. The original search order stays unchanged. Unmarking
 and marking a row again appends it to the end.
 
-Each swap takes one |simplefinder-mark-history| step. Undo and redo work
-both in review and back in the search, even if both rows are hidden.
-If either GrepBuffers result has changed or become unavailable, the
-panel refuses to swap those rows or replay the move.
+Press Shift-F4 to sort all marks by file path, then by line number and
+byte column. An ascending list sorts in descending order. Any other
+list sorts in ascending order. The terminal hint is "Shift-F4 排序".
+The cursor stays on the same mark. Matches at the same position keep
+their relative order in both directions, even across different queries.
+
+Paths are case-sensitive. Grep and IGrep use project-relative paths.
+GrepBuffers uses the full path recorded at search time. In ascending
+order, unnamed buffers come first in buffer number order. If a marked
+buffer was renamed, changed or became unavailable, repeat the buffer
+search before sorting or replaying a sort.
+
+Each swap or sort takes one |simplefinder-mark-history| step. Undo and
+redo work both in review and back in the search, even if all marks are
+hidden. An unchanged order leaves history intact. Swaps and their
+replays check both participating buffers for edits or missing buffers.
 
 The shifted arrows are mapped only in review. Existing mappings take
 precedence. For custom mappings use |:SimpleFinderMarkUp| and
 |:SimpleFinderMarkDown|, or call simplefinder#MoveMark(-1) for up and
 simplefinder#MoveMark(1) for down. The function returns true only when
 the focused mark moves.
+
+Shift-F4 is also local to review. Existing mappings for <S-F4> or <F16>
+take precedence. To pick a fixed direction, map |:SimpleFinderMarkSort|
+or its ! form. simplefinder#SortMarks() sorts in ascending order and
+simplefinder#SortMarks(v:true) sorts in descending order. Both return
+true only if the order changed.
 
                                                       *simplefinder-tree-marks*
 Sending grep marks to SimpleTree~
@@ -714,7 +738,7 @@ the selection changes.
 Undoing grep marks~
 Press Shift-F9 to undo a mark change in Grep, IGrep or GrepBuffers.
 Shift-F10 redoes it. Each change with <Tab>, <S-Tab>, <F9>, <F10>,
-<F11>, <S-F11>, <S-Up> or <S-Down> counts as one step. If you marked
+<F11>, <S-F11>, <S-Up>, <S-Down> or <S-F4> counts as one step. If you marked
 two lines before <F10>, Shift-F9 leaves those two marks in place.
 In |simplefinder-review| you can undo even after removing the last mark.
 
@@ -733,7 +757,8 @@ Undo and redo share a limit of 64 steps and 8,192 changed rows. Each
 step retains only the rows it changed. The oldest steps expire first.
 A change to more than 8,192 rows with <F9> or <F10> takes effect in
 full and clears the history. The panel reports that it cannot undo this
-change. Tree imports reject a change this large.
+change. Tree imports and sorts reject a change this large. For a sort,
+only marks whose positions change count toward this limit.
 
 Existing mappings take precedence, including <F21> and <F22> on terminals
 that use those codes for shifted function keys. If the keys are unavailable,
