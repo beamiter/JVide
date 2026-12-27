@@ -12,7 +12,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+    BufReader,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 
@@ -1393,73 +1396,170 @@ struct StatusResult {
     entries: Vec<StatusEntry>,
 }
 
-/// Parse `git status --porcelain=v2 --branch -z` output into a branch name, its
-/// upstream distance and a changed-file list. With `-z`, every record and path
-/// is NUL-terminated and Git never C-quotes a path. Type-2 records therefore
-/// occupy two fields: the record ending in the new path, then the old path.
-fn parse_status(stdout: &[u8]) -> StatusResult {
-    let mut result = StatusResult::default();
-    let mut records = stdout.split(|byte| *byte == 0);
-    while let Some(record) = records.next() {
-        if record.is_empty() {
-            continue;
+const MAX_CHANGED_PATHS: usize = 256;
+const CHANGED_LIMIT: &str = "changed search requires at most 256 UTF-8 paths";
+// Leave room for the index metadata preceding a path. A command that does
+// not send its promised NUL separators must not grow the buffer indefinitely.
+const MAX_STATUS_FIELD_BYTES: usize = 64 * 1024;
+
+async fn read_nul_fields(
+    mut reader: impl AsyncBufRead + Unpin,
+    mut accept: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let len = (&mut reader)
+            .take(MAX_STATUS_FIELD_BYTES as u64 + 1)
+            .read_until(0, &mut buf)
+            .await
+            .map_err(|e| format!("failed to read git output: {e}"))?;
+        if len == 0 {
+            return Ok(());
         }
-        if let Some(value) = record.strip_prefix(b"# branch.head ") {
-            result.branch = String::from_utf8_lossy(value).trim().to_string();
-        } else if let Some(value) = record.strip_prefix(b"# branch.ab ") {
+        if buf.pop() != Some(0) {
+            return Err("oversized or unterminated Git status field".into());
+        }
+        accept(&buf)?;
+    }
+}
+
+/// Stream both status and the extra index lookup for unsaved files. Bound
+/// diagnostics separately and keep draining stderr while Git writes stdout.
+/// An early rejection drops the child (kill_on_drop); no partial result is sent.
+async fn run_git_nul(
+    target: &GitTarget,
+    args: &[&str],
+    accept: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let run = async {
+        let mut child = git_command(target, args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to run git: {e}"))?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let diagnostics = async {
+            let mut message = Vec::new();
+            (&mut stderr)
+                .take(8192)
+                .read_to_end(&mut message)
+                .await
+                .map_err(|e| e.to_string())?;
+            io::copy(&mut stderr, &mut io::sink())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(message)
+        };
+        let (_, message, exit) = tokio::try_join!(
+            read_nul_fields(BufReader::new(stdout), accept),
+            diagnostics,
+            async { child.wait().await.map_err(|e| e.to_string()) },
+        )?;
+        if !exit.success() {
+            return Err(String::from_utf8_lossy(&message)
+                .lines()
+                .next()
+                .unwrap_or("git command failed")
+                .to_owned());
+        }
+        Ok(())
+    };
+    tokio::time::timeout(GIT_TIMEOUT, run).await.map_err(|_| {
+        format!(
+            "git {} timed out after {} seconds",
+            args[0],
+            GIT_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+/// Git status -z sends the current path in a single record, then, for a
+/// rename or copy, the old path in its own NUL field. The old path can
+/// resemble a status record or branch header and still be just a filename.
+#[derive(Default)]
+struct StatusParser {
+    result: StatusResult,
+    expect_orig: bool,
+    search: bool,
+}
+
+impl StatusParser {
+    fn field(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.expect_orig {
+            self.expect_orig = false;
+            // Only the current path is actionable. An undecodable former
+            // name cannot be displayed or used to restore a cursor safely.
+            let orig = std::str::from_utf8(bytes);
+            if self.search && orig.is_err() {
+                return Err(CHANGED_LIMIT.into());
+            }
+            self.result.entries.last_mut().unwrap().orig = orig.ok().map(str::to_owned);
+            return Ok(());
+        }
+        let record = std::str::from_utf8(bytes).map_err(|_| {
+            if self.search {
+                CHANGED_LIMIT
+            } else {
+                "Git status contains a non-UTF-8 name; cannot identify the file safely"
+            }
+        })?;
+        if let Some(value) = record.strip_prefix("# branch.head ") {
+            self.result.branch = value.trim().to_owned();
+        } else if let Some(value) = record.strip_prefix("# branch.ab ") {
             // "+3 -1"; the header is emitted only when an upstream is set.
-            for field in String::from_utf8_lossy(value).split_ascii_whitespace() {
+            for field in value.split_ascii_whitespace() {
                 match field.split_at_checked(1) {
-                    Some(("+", count)) => result.ahead = count.parse().unwrap_or(0),
-                    Some(("-", count)) => result.behind = count.parse().unwrap_or(0),
+                    Some(("+", count)) => self.result.ahead = count.parse().unwrap_or(0),
+                    Some(("-", count)) => self.result.behind = count.parse().unwrap_or(0),
                     _ => {}
                 }
             }
-        } else if let Some(record) = record.strip_prefix(b"1 ") {
-            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-            let mut fields = record.splitn(8, |byte| *byte == b' ');
-            let xy = String::from_utf8_lossy(fields.next().unwrap_or(b"")).into_owned();
-            if let Some(path) = fields.nth(6) {
-                result.entries.push(StatusEntry {
-                    xy,
-                    path: String::from_utf8_lossy(path).into_owned(),
-                    orig: None,
-                });
-            }
-        } else if let Some(record) = record.strip_prefix(b"2 ") {
-            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0
-            let mut fields = record.splitn(9, |byte| *byte == b' ');
-            let xy = String::from_utf8_lossy(fields.next().unwrap_or(b"")).into_owned();
-            let path = fields.nth(7);
-            // Consume the original-path field even for a malformed type-2
-            // record, or it could be mistaken for the next status record.
-            let orig = records.next().filter(|path| !path.is_empty());
-            if let Some(path) = path {
-                result.entries.push(StatusEntry {
-                    xy,
-                    path: String::from_utf8_lossy(path).into_owned(),
-                    orig: orig.map(|path| String::from_utf8_lossy(path).into_owned()),
-                });
-            }
-        } else if let Some(record) = record.strip_prefix(b"u ") {
-            let mut fields = record.splitn(10, |byte| *byte == b' ');
-            let xy = String::from_utf8_lossy(fields.next().unwrap_or(b"")).into_owned();
-            if let Some(path) = fields.nth(8) {
-                result.entries.push(StatusEntry {
-                    xy: format!("u{xy}"),
-                    path: String::from_utf8_lossy(path).into_owned(),
-                    orig: None,
-                });
-            }
-        } else if let Some(path) = record.strip_prefix(b"? ") {
-            result.entries.push(StatusEntry {
-                xy: "??".to_string(),
-                path: String::from_utf8_lossy(path).into_owned(),
+        } else if let Some(path) = record.strip_prefix("? ") {
+            self.result.entries.push(StatusEntry {
+                xy: "??".into(),
+                path: path.to_owned(),
+                orig: None,
+            });
+        } else {
+            // Split only the fixed metadata. Leading spaces, tabs and
+            // newlines in a filename are significant to index operations.
+            let Some((kind, fields)) = record.split_once(' ') else {
+                return Ok(());
+            };
+            let count = match kind {
+                "1" => 8,
+                "2" => 9,
+                "u" => 10,
+                _ => return Ok(()),
+            };
+            let mut fields = fields.splitn(count, ' ');
+            let xy = fields.next().unwrap_or_default();
+            let path = fields.nth(count - 2).ok_or("malformed git status record")?;
+            self.expect_orig = kind == "2";
+            self.result.entries.push(StatusEntry {
+                xy: if kind == "u" {
+                    format!("u{xy}")
+                } else {
+                    xy.to_owned()
+                },
+                path: path.to_owned(),
                 orig: None,
             });
         }
+        if self.search && self.result.entries.len() > MAX_CHANGED_PATHS {
+            return Err(CHANGED_LIMIT.into());
+        }
+        Ok(())
     }
-    result
+
+    fn finish(self) -> Result<StatusResult, String> {
+        if self.expect_orig {
+            return Err("missing original path in git status".into());
+        }
+        Ok(self.result)
+    }
 }
 
 // Verify the editor's modified paths against the index. Literal, top-level
@@ -1472,10 +1572,10 @@ async fn add_modified_buffers(
     if paths.is_empty() {
         return Ok(());
     }
-    if !target.exec.is_empty() || paths.len() > 256 {
+    if !target.exec.is_empty() || paths.len() > MAX_CHANGED_PATHS {
         return Err("changed search requires at most 256 local buffers".into());
     }
-    let mut specs = Vec::new();
+    let mut needed = HashSet::new();
     for path in paths {
         if path.len() > MAX_REQUEST_PATH_BYTES
             || path.contains('\0')
@@ -1483,23 +1583,62 @@ async fn add_modified_buffers(
         {
             return Err("invalid repository-relative search path".into());
         }
-        specs.push(format!(":(top,literal){path}"));
+        needed.insert(path.as_str());
     }
+    for entry in &status.entries {
+        needed.remove(entry.path.as_str());
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let specs: Vec<_> = needed
+        .iter()
+        .map(|path| format!(":(top,literal){path}"))
+        .collect();
     let mut args = vec!["ls-files", "--cached", "--full-name", "-z", "--"];
     args.extend(specs.iter().map(String::as_str));
-    let tracked = run_git_bytes(target, &args).await?;
-    for name in tracked.split(|byte| *byte == 0) {
-        if let Some(path) = paths.iter().find(|path| path.as_bytes() == name)
-            && !status.entries.iter().any(|entry| entry.path == *path)
+    run_git_nul(target, &args, |name| {
+        if let Ok(path) = std::str::from_utf8(name)
+            && needed.remove(path)
         {
+            if status.entries.len() >= MAX_CHANGED_PATHS {
+                return Err(CHANGED_LIMIT.into());
+            }
             status.entries.push(StatusEntry {
                 xy: "buffer".into(),
-                path: path.clone(),
+                path: path.to_owned(),
                 orig: None,
             });
         }
+        Ok(())
+    })
+    .await
+}
+
+async fn query_status(
+    target: &GitTarget,
+    grep_buffers: Option<Vec<String>>,
+) -> Result<StatusResult, String> {
+    let mut parser = StatusParser {
+        search: grep_buffers.is_some(),
+        ..StatusParser::default()
+    };
+    let untracked = if parser.search {
+        "--untracked-files=all"
+    } else {
+        "--untracked-files=normal"
+    };
+    run_git_nul(
+        target,
+        &["status", "--porcelain=v2", "--branch", untracked, "-z"],
+        |bytes| parser.field(bytes),
+    )
+    .await?;
+    let mut status = parser.finish()?;
+    if let Some(paths) = grep_buffers {
+        add_modified_buffers(target, &paths, &mut status).await?;
     }
-    Ok(())
+    Ok(status)
 }
 
 async fn handle_status(
@@ -1510,45 +1649,24 @@ async fn handle_status(
     tx: EventTx,
     _permit: OwnedSemaphorePermit,
 ) {
-    let result = run_git_bytes(
-        &target,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            if grep_buffers.is_some() {
-                "--untracked-files=all"
-            } else {
-                "--untracked-files=normal"
-            },
-            "-z",
-        ],
-    )
-    .await;
-    match result {
-        Ok(stdout) => {
-            let mut status = parse_status(&stdout);
-            if let Some(paths) = grep_buffers {
-                // Lossy path conversion can silently redirect a search to a
-                // different file on disk. Refuse the whole ambiguous set.
-                if std::str::from_utf8(&stdout).is_err() || status.entries.len() > 256 {
-                    let message = "changed search requires at most 256 UTF-8 paths".to_string();
-                    send_event(&tx, &Event::Error { id, message }).await;
-                    return;
+    match query_status(&target, grep_buffers).await {
+        Ok(status) => {
+            // Strip only Git's line terminator. A physical root can itself end
+            // in whitespace, and lossy decoding can identify another worktree.
+            let root = match run_git_bytes(&target, &["rev-parse", "--show-toplevel"]).await {
+                Ok(mut bytes) => {
+                    if bytes.last() == Some(&b'\n') {
+                        bytes.pop();
+                    }
+                    let Ok(root) = String::from_utf8(bytes) else {
+                        let message = "Git worktree root is not UTF-8".into();
+                        send_event(&tx, &Event::Error { id, message }).await;
+                        return;
+                    };
+                    root
                 }
-                if let Err(message) = add_modified_buffers(&target, &paths, &mut status).await {
-                    send_event(&tx, &Event::Error { id, message }).await;
-                    return;
-                }
-            }
-            // The entries are repository-relative, so a client that wants to
-            // open one needs the root.  It used to run its own `git rev-parse`
-            // for that, which cannot work when the repository is elsewhere;
-            // best effort, an empty root means "work it out yourself".
-            let root = run_git(&target, &["rev-parse", "--show-toplevel"])
-                .await
-                .map(|root| root.trim_end_matches('\n').to_string())
-                .unwrap_or_default();
+                Err(_) => String::new(),
+            };
             send_event(
                 &tx,
                 &Event::Status {
@@ -4069,8 +4187,20 @@ live
         );
     }
 
-    #[test]
-    fn status_v2_records_are_parsed() {
+    async fn parse_status(stdout: &[u8]) -> StatusResult {
+        let mut parser = StatusParser::default();
+        // Deliberately split field separators and multi-byte characters
+        // across reads, as can happen with remote transports.
+        read_nul_fields(BufReader::with_capacity(2, stdout), |field| {
+            parser.field(field)
+        })
+        .await
+        .unwrap();
+        parser.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_v2_records_are_parsed() {
         let stdout = b"# branch.oid deadbeef\0\
 # branch.head main\0\
 1 .M N... 100644 100644 100644 aaaa bbbb src/line\nbreak.rs\0\
@@ -4078,7 +4208,7 @@ live
 old:123:\"name.txt\0\
 u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.rs\0\
 ? untracked\n\xe5\x90\x8d\xe5\xad\x97.txt\0";
-        let result = parse_status(stdout);
+        let result = parse_status(stdout).await;
         assert_eq!(result.branch, "main");
         assert_eq!(result.entries.len(), 4);
         // No `# branch.ab` header: no upstream, not "unknown".
@@ -4096,22 +4226,99 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.rs\0\
         assert_eq!(result.entries[3].path, "untracked\n\u{540d}\u{5b57}.txt");
     }
 
-    #[test]
-    fn status_reports_upstream_distance() {
+    #[tokio::test]
+    async fn status_reports_upstream_distance() {
         let stdout = b"# branch.oid deadbeef\0\
 # branch.head feature\0\
 # branch.upstream origin/feature\0\
 # branch.ab +12 -3\0\
 1 .M N... 100644 100644 100644 aaaa bbbb src/lib.rs\0";
-        let result = parse_status(stdout);
+        let result = parse_status(stdout).await;
         assert_eq!(result.branch, "feature");
         assert_eq!((result.ahead, result.behind), (12, 3));
         assert_eq!(result.entries.len(), 1);
 
         // A malformed count must not poison the rest of the header.
         let broken = b"# branch.head main\0# branch.ab +x -2\0";
-        let result = parse_status(broken);
+        let result = parse_status(broken).await;
         assert_eq!((result.ahead, result.behind), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn changed_search_stops_at_the_first_excess_entry_without_waiting_for_eof() {
+        let mut parser = StatusParser {
+            search: true,
+            ..Default::default()
+        };
+        let (reader, mut writer) = tokio::io::duplex(8192);
+        writer
+            .write_all(&b"? path\0".repeat(MAX_CHANGED_PATHS + 1))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_nul_fields(BufReader::new(reader), |record| parser.field(record)),
+        )
+        .await
+        .expect("the producer still has its pipe open");
+        assert_eq!(result.unwrap_err(), CHANGED_LIMIT);
+        drop(writer);
+        // An ordinary status view still carries all entries.
+        let status = parse_status(&b"? path\0".repeat(MAX_CHANGED_PATHS + 1)).await;
+        assert_eq!(status.entries.len(), MAX_CHANGED_PATHS + 1);
+    }
+
+    #[tokio::test]
+    async fn status_rejects_truncated_fields_and_never_aliases_non_utf8_names() {
+        let mut parser = StatusParser::default();
+        parser.field("? name-\u{fffd}".as_bytes()).unwrap();
+        assert!(parser.field(b"? name-\xff").unwrap_err().contains("UTF-8"));
+        let renamed = b"2 R. N... 100644 100644 100644 aaaa bbbb R100  file ";
+        parser.field(renamed).unwrap();
+        parser.field(b"# branch.head fake").unwrap();
+        parser.field(renamed).unwrap();
+        parser.field(b"former-\xff").unwrap();
+        let status = parser.finish().unwrap();
+        assert!(status.branch.is_empty());
+        assert_eq!(
+            status.entries[1].orig.as_deref(),
+            Some("# branch.head fake")
+        );
+        assert_eq!(status.entries[2].path, " file ");
+        assert!(status.entries[2].orig.is_none());
+
+        let mut truncated = StatusParser::default();
+        truncated.field(renamed).unwrap();
+        assert!(truncated.finish().is_err());
+        for field in [
+            b"? partial".to_vec(),
+            vec![b'x'; MAX_STATUS_FIELD_BYTES + 1],
+        ] {
+            assert!(
+                read_nul_fields(field.as_slice(), |_| panic!("no partial records"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_search_applies_the_limit_to_the_union_with_modified_buffers() {
+        let repo = pathspec_repo();
+        std::fs::write(repo.join("clean"), "before\n").unwrap();
+        pathspec_git(&repo, &["add", "clean"]);
+        pathspec_git(&repo, &["commit", "-qm", "initial"]);
+        for n in 0..MAX_CHANGED_PATHS {
+            std::fs::write(repo.join(format!("file{n}")), "").unwrap();
+        }
+        let target = GitTarget::local(repo.clone());
+        let existing = query_status(&target, Some(vec!["file0".into()]))
+            .await
+            .unwrap();
+        assert_eq!(existing.entries.len(), MAX_CHANGED_PATHS);
+        let extra = query_status(&target, Some(vec!["clean".into()])).await;
+        assert_eq!(extra.unwrap_err(), CHANGED_LIMIT);
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     #[tokio::test]
@@ -4313,6 +4520,7 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.rs\0\
     #[tokio::test]
     async fn changed_search_expands_untracked_dirs_and_checks_buffer_paths_literally() {
         let repo = pathspec_repo();
+        pathspec_git(&repo, &["config", "status.relativePaths", "true"]);
         let sub = repo.join("sub");
         std::fs::create_dir(&sub).unwrap();
         let live = ":(glob)*";

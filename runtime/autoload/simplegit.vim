@@ -3713,7 +3713,16 @@ def StatusFileOp(op: string)
   if lnum > len(paths) || paths[lnum - 1] ==# ''
     return
   endif
-  if !Dispatch({type: 'file_op', path: dir, op: op, file: paths[lnum - 1]},
+  # Status paths start at the checkout root. The file_op protocol resolves
+  # relative paths from dir, which may be the current buffer's subdirectory.
+  # Name the file absolutely and keep dir for transport and refresh identity.
+  var root = StatusRoot(dir)
+  if root !~# '^/'
+    Warn('the daemon did not report the repository root; run :JVideBuild')
+    return
+  endif
+  var file = JoinPath(root, paths[lnum - 1])
+  if !Dispatch({type: 'file_op', path: dir, op: op, file: file},
       RequestContext('file_op', dir, lnum))
     Warn('daemon unavailable')
   endif
@@ -4010,9 +4019,9 @@ def StatusRoot(dir: string): string
   endif
   var root = system('git -C ' .. shellescape(dir) .. ' rev-parse --show-toplevel')
   if v:shell_error != 0
-    return dir
+    return ''
   endif
-  return trim(root)
+  return substitute(root, '\n$', '', '')
 enddef
 
 # The local file behind a remote path when the workspace is projected (sshfs,

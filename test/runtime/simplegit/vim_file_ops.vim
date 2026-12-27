@@ -449,6 +449,7 @@ $SIMPLEGIT_FAKE_STATUS_ENTRIES = json_encode([
 ])
 var cursor_repo = tempname()
 mkdir(cursor_repo .. '/.git', 'p')
+$SIMPLEGIT_FAKE_STATUS_ROOT = cursor_repo
 writefile(['cursor'], cursor_repo .. '/cursor.txt')
 starts = simplegit#core#Health().starts
 simplegit#Restart()
@@ -478,6 +479,7 @@ win_gotoid(cursor_status_winid)
 
 feedkeys('a', 'xt')
 WaitFor(() => len(Requests('file_op')) == 1, 'selected-path mutation starts')
+assert_equal(cursor_repo .. '/b.txt', Requests('file_op')[0].file)
 WaitFor(() => StatusHeader(cursor_status_bufnr) ==# '## fake-3',
   'mutation rename refresh')
 assert_equal(4, line('.'), 'orig path follows renamed row')
@@ -506,6 +508,7 @@ assert_equal('## fake-8', StatusHeader(cursor_status_bufnr),
 assert_equal(3, line('.'), 'late response cannot move the cursor')
 simplegit#Disable()
 WaitFor(() => !simplegit#core#IsRunning(), 'cursor-identity daemon stops')
+$SIMPLEGIT_FAKE_STATUS_ROOT = ''
 delete(cursor_repo, 'rf')
 
 # Editing after :write must never be erased by the eventual commit success,

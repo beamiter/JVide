@@ -118,6 +118,10 @@ COMMANDS                                                   *simplegit-commands*
   whole repository, `c` commits, `C` amends, `R` refreshes the list, `q`
   closes. A commit started here uses the repository the status view is
   showing, not the current working directory.
+  Paths start at the worktree root even when you run the command from a
+  subdirectory. Both `a` and `u` use the exact listed name. If a current
+  path cannot be represented as UTF-8, the request fails to avoid pointing
+  at another file. An undecodable former name is omitted from a rename.
   With |g:simplegit_status_auto_refresh| enabled, FocusGained and ShellCmdPost
   changes are coalesced and refreshed in place after
   |g:simplegit_status_refresh_delay|. The reply validates the same window,
@@ -201,7 +205,9 @@ COMMANDS                                                   *simplegit-commands*
   invalid pattern or an exceeded limit preserves the current list. So does
   changing the list, window, repository or modified buffers while Git runs.
   Search accepts up to 256 changed paths, 16 MiB, 500000 lines and 2000
-  matching lines. Paths must be UTF-8.
+  matching lines. Paths must be UTF-8. The daemon stops reading Git status
+  at the first excess entry. Tracked files changed only in Vim count
+  towards the same limit. The regular status view has no 256-path limit.
 
   With SimpleMulti, run :SimpleMultiFromQuickfix in a source buffer to
   select all matches on its result lines. The user_data field includes
