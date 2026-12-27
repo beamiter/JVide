@@ -203,6 +203,28 @@ let g:watch_excerpts = 1
                 self.assertEqual((state["origin"], state["index"], len(state["args"])), (menu["origin"], 0, 3))
                 self.assertFalse(state["exported"] or state["local"])
 
+    def test_filter_history_replays_paths_across_clear_without_reading_register(self):
+        setup = SETUP + "\nlet g:watch_tree_rows = 1\nlet g:watch_tree_marks = 1\n"
+        with self.pty.editor("forge", setup):
+            tree = self.open_tree()
+            self.pty.send(":SimpleTreeMarkPattern ^cart\r:SimpleTreeFilterMarked\r")
+            marked = self.pty.wait(lambda s: s["tree_filter"] == "marked" and "cart.txt" in s["tree_rows"])
+            self.pty.send(":call setreg('\"', ['checkout.txt'], 'V')\r:SimpleTreeFilterRegister\r")
+            register = self.pty.wait(lambda s: s["tree_filter"] == "register" and "checkout.txt" in s["tree_rows"])
+            self.pty.send(":call setreg('\"', ['cart.txt'], 'V')\rgF")
+            self.pty.wait(lambda s: not s["tree_filter"] and "checkout.txt" in s["tree_rows"])
+            self.pty.send("[F")
+            self.pty.wait(lambda s: s["tree_filter"] == "register" and "cart.txt" not in s["tree_rows"])
+            self.pty.send(":VimrcAction simple_tree_filter_back\r")
+            self.pty.wait(lambda s: s["tree_filter"] == "marked" and "checkout.txt" not in s["tree_rows"])
+            self.pty.send(":VimrcAction simple_tree_filter_forward\r")
+            replay = self.pty.wait(lambda s: s["tree_filter"] == "register" and s["tree_rows"] == register["tree_rows"])
+            self.pty.send("]F")
+            cleared = self.pty.wait(lambda s: not s["tree_filter"] and "cart.txt" in s["tree_rows"])
+            for state in (register, replay, cleared):
+                self.assertEqual(state["tree_marks"], marked["tree_marks"])
+                self.assertEqual(state["origin"], tree["origin"])
+
     def test_argument_filter_uses_mark_intersection_without_changing_arguments(self):
         setup = SETUP + "\nlet g:watch_arguments = 1\nlet g:watch_tree_marks = 1\n"
         with self.pty.editor("forge", setup):
