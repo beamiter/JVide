@@ -355,7 +355,8 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertIn("--grep failed", self.invoke("--grep", "Needle", "--type=--no-ignore", ok=False))
 
     def test_scan_options_apply_only_to_direct_search(self):
-        for option in ("--hidden", "--type=py", "--type-not=rust", "--max-depth=1"):
+        for option in ("--hidden", "--type=py", "--type-not=rust", "--max-depth=1", "--glob=*.py",
+                       "--exclude-glob=tmp/**"):
             for source in (("--rg-json", "-"), ("--git-changes",), (self.source.name,)):
                 with self.subTest(option=option, source=source):
                     self.assertIn("require --grep", self.invoke(*source, option, ok=False))
@@ -363,6 +364,94 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertIn("non-empty", self.invoke("--grep", "x", option, ok=False))
         for depth in ("0", "-1", "deep"):
             self.assertIn("--max-depth", self.invoke("--grep", "x", "--max-depth", depth, ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_globs_intersect_walk_rules_and_match_whole_path_components(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        self.git("init", "-q")
+        (self.cwd / ".gitignore").write_text("generated/\n*.skip.py\n")
+        names = ["root.py", "src/a.py", "src/sub/b.py", "src/sub/中 文.py", "src/a.rs",
+                 "src/deep/sub/c.py", "src/sub/nested/b.py", "src2/b.py", "src/.secret.py",
+                 "generated/a.py", "src/a.skip.py", "metadata/.git/b.py", "Src/A.py", "-"]
+        for name in names:
+            path = self.cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("文 API\n")
+
+        def check(indexes, *options):
+            argv, _, env = self.invoke("--grep", "API", *options)
+            self.assertCountEqual(argv[6:], [str(self.cwd / names[i]) for i in indexes])
+            self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("文 API") * len(indexes))
+            self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000003" * len(indexes))
+
+        check([0], "--glob", "./*.py")
+        check([1, 2, 5, 6], "--glob", "src/**/[a-c].py")
+        check([1, 2, 6, 7], "--glob", "[ab].py")
+        check([2, 3, 5, 6], "--glob", "src/**/sub/**/*.py")
+        check([2, 3], "--glob", "src/*/*.py", "--type", "py")
+        check([3, 4], "--glob", "src/**/? 文.py", "--glob", "*.rs")
+        check([0, 7, 12], "--exclude-glob", "src/**", "--glob", "*.py", "--glob", "*root*")
+        check([1, 8], "--hidden", "--glob", "src/*.py", "--type", "py")
+        check([1, 2, 6, 7], "--hidden", "--glob", "**/[ab].py")
+        check([1, 2], "--path", "src", "--max-depth", "3", "--glob", "?.py",
+              "--exclude-glob", "c.py")
+        check([13], "--glob=-")
+        check([4], "--path", str(self.cwd / "src"), "--exclude-path", "./src/sub",
+              "--glob", "src/**", "--type-not", "py")
+        self.assertIn("no matches", self.invoke("--grep", "API", "--glob", "src/*.rs",
+                                               "--type", "py", ok=False))
+        for bad in ("", "!*.py", "/", "src//file", "src/../top", "src/", "x" * 4097):
+            self.assertIn("glob", self.invoke("--grep", "API", "--glob=" + bad, ok=False).lower())
+        self.assertIn("256", self.invoke("--grep", "API", *(["--glob=*"] * 257), ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_glob_batches_share_the_location_limit_and_keep_local_match_order(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        # More than 128 KiB of filenames. No individual batch contains
+        # 5000 matches, but all 720 files together do.
+        directory = self.cwd / ("src-" + "p" * 200)
+        directory.mkdir()
+        targets = [directory / f"part-{n:03d}.txt" for n in range(720)]
+        for target in targets:
+            target.write_text("XX YYYYYYY\n")
+        argv, _, env = self.invoke("--grep", "X", "--glob", "*.txt")
+        self.assertCountEqual(argv[6::2], [str(path) for path in targets])
+        self.assertEqual(argv[6::2], argv[7::2])
+        self.assertEqual(argv[4], "+call JVideOpenMatches([" + ",".join(["[1,1],[1,2]"] * 720) + "], 0)")
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000001" * 1440)
+        self.assertIn("5000", self.invoke("--grep", "Y", "--glob", "*.txt", ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_scoped_grep_ignores_binary_matches_even_if_the_nul_follows_the_hit(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        for index, raw in enumerate([b"\0one\n", b"one\n\0binary\n", b"\xff\0one\n",
+                                     b"\0one" + b"x" * (1024 * 1024)]):
+            (self.cwd / f"binary-{index}.py").write_bytes(raw)
+        plain = self.invoke("--grep", "one")
+        self.assertEqual(plain[0][6:], [str(self.source)])
+        for scope in [("--path", "."), ("--glob", "*.py"), ("--exclude-glob", "*.rs")]:
+            self.assertEqual(self.invoke("--grep", "one", *scope), plain)
+        self.assertIn("no matches", self.invoke("--grep", "one", "--glob", "binary-*", ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_scoped_grep_skips_oversized_records_before_reading_any_content(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        (self.cwd / "output").mkdir()
+        (self.cwd / "output" / "huge.py").write_text("one" + "x" * (1024 * 1024))
+        self.assertIn("1 MiB", self.invoke("--grep", "one", ok=False))
+        self.assertIn("1 MiB", self.invoke("--grep", "one", "--glob", "*.py", ok=False))
+        for options in [("--path", self.source.name), ("--exclude-path", "output"),
+                        ("--glob", "./*.py"), ("--exclude-glob", "**/huge.py")]:
+            self.assertEqual(self.invoke("--grep", "one", *options)[0][6:], [str(self.source)])
+
+    def test_globs_reject_partial_and_malformed_walks_without_a_fallback_scan(self):
+        rg = self.bin / "rg"
+        for output, status in [(b"./a.py", 0), (b"../unsafe.py\0", 0), (b"a.py\0", 1), (b"b.py\0", 2)]:
+            rg.write_text("#!/usr/bin/env python3\nimport sys\n"
+                          "assert '--files' in sys.argv\n"
+                          f"sys.stdout.buffer.write({output!r})\nraise SystemExit({status})\n")
+            rg.chmod(0o700)
+            self.assertIn("--grep", self.invoke("--grep", "one", "--glob", "*.py", ok=False))
 
     def test_grep_rejects_partial_searches_and_stops_invalid_producers(self):
         rg = self.bin / "rg"
@@ -642,6 +731,9 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0)", "--", str(self.source)])
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("TODO\r"))
         self.assertIn("cannot map", self.invoke(*flags, "--staged", "--hidden", ok=False))
+        by_glob = ("--changed-lines", "--grep", "TODO", "--staged", "--hidden", "--glob", "./*.py")
+        self.assertEqual(self.invoke(*by_glob, "--exclude-glob", ".*")[0], argv)
+        self.assertIn("cannot map", self.invoke(*by_glob, ok=False))
         skipped_file = self.cwd / "other.rs"
         skipped_file.unlink()
         self.assertEqual(self.invoke(*flags, "--staged")[0], argv)

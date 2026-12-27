@@ -50,6 +50,7 @@ jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
 jvide --grep 'client.send(' --fixed-strings --ignore-case
 jvide --grep TODO --grep FIXME --word-regexp
 jvide --grep TODO --type py --type rust --max-depth 3
+jvide --grep 'api_\w+' --word-regexp --glob 'src/**/*.py' --exclude-glob 'generated*'
 jvide --grep http --ignore-case --word-regexp --changed-lines --staged
 jvide --grep TODO --changed-lines --unstaged --include-untracked --path src
 rg --json FIXME src | jvide --rg-json - --changed-lines --base origin/master --merge-base
@@ -98,8 +99,23 @@ jvide --here README.org
 =--hidden= 包含隐藏文件，仍跳过 =.git=、=.hg= 和 =.svn=，也遵守忽略规则。
 在参数列表中可按 =Enter= 打开隐藏路径的匹配。隐藏路径和常见密钥文件仍受保护，
 无法预览、批量摘录或用 =F3=、=F4= 选择原匹配。
-以上选项直接控制 =--grep= 的扫描范围。
-普通搜索中，=--path= 和 =--exclude-path= 只筛选返回的结果，扫描范围和忽略规则保持不变。
+
+用 =--path=、=--exclude-path= 按原名选取文件或目录，用 =--glob=、=--exclude-glob=
+按文件名模式筛选。指定范围后，=--grep= 先用 ripgrep 列出文件，再搜索入选文件
+的内容。未入选文件的命中不会占用 JSON 输入额度。每种包含条件可重复指定，
+同类任选其一，路径、文件名模式、类型和深度要同时满足，排除项优先。
+这些筛选也适用于 =--changed-lines=，仍遵守忽略规则和隐藏文件设置。
+
+文件名模式区分大小写，请加引号防止 shell 展开。没有斜杠时匹配任意层级的文件名，
+有斜杠时从启动目录开始匹配。单个路径段支持 =*=、=?= 和 =[a-z]=，独立的
+=**= 可跨零层或多层目录。最多 256 个模式，每个不超过 4096 字节。
+
+| 想查的文件 | 搜索选项 |
+|-
+| 任意目录下的 Python 和 Rust 文件 | =--glob '*.py' --glob '*.rs'= |
+| 仅当前目录的 Python 文件 | =--glob './*.py'= |
+| src 下的 Python 文件，排除测试文件 | =--glob 'src/**/*.py' --exclude-glob 'test_*'= |
+| 跳过任意层级的生成目录 | =--exclude-glob '**/generated/**'= |
 
 也可用 =--rg-json= 导入已有的 ripgrep 搜索结果。两种方式都为每处匹配保留
 一个位置，同一行出现多次也能分别跳转。跨行匹配定位到起点，列号按 UTF-8
@@ -818,6 +834,20 @@ JVide 打开该文件，把当前筛选结果中属于该文件的原匹配交�
 执行 =:SimpleMultiReplace! proxy= 会把 =HTTP=、=http=、=Http= 分别改成
 =PROXY=、=proxy=、=Proxy=。混合大小写（如 =hTtP=）和无大小写的文本按输入原样替换。
 省略替换文本可边输入边预览，按 =Esc= 取消。按一次 =u= 可撤销整组替换。
+
+要保留名称中的一部分，可以只在选区内做正则替换。例如先在终端运行
+
+#+begin_src sh
+jvide --grep 'api_\w+' --word-regexp --glob 'src/**/*.py' --exclude-glob 'generated*'
+#+end_src
+
+在 =Space ba= 中按 =F4= 后，运行 =:SimpleMultiSubstitute /^api_\(.*\)$/client_\1/=。
+同一行中的 =api_read= 和 =api_write= 会分别变成 =client_read= 和 =client_write=。
+这里的正则使用 Vim 语法，=^= 和 =$= 分别指每个选区的开头和结尾。
+默认每处选区只替换首个匹配。加 =g= 替换各选区内的全部匹配，加 =i= 忽略大小写，
+加 =I= 区分大小写。还可以用 =#= 或 =@= 作分隔符，例如在选中的 URL 中执行
+=:SimpleMultiSubstitute #/v1/#/v2/#g=。不支持表达式替换、换行或空光标。
+无变化时保留选区，成功时可用一次 =u= 撤销全部替换。
 
 先按 =Ctrl-D= 标记几处再按 =F4=，可只选筛选结果中属于该文件的标记项。
 如果标记都在其他文件或被筛选隐藏，列表会提示你重新选择。
@@ -2750,7 +2780,10 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 选择名称本身，点号、括号等语法字符会使整批转换取消。
 
 =:VimrcGrep= 和 =:SimpleGitGrepChanged= 虽然每个命中行只显示一条结果，
-仍会保留同一行内所有匹配范围。超过 4096 字节或 256 个匹配的行只可导航。
+仍会保留同一行内所有匹配范围。长行的列表文字会摘录命中附近的原文，
+跳转列号和选区按完整行计算。单行最多 64 KiB、256 个非空匹配。
+=:SimpleGitGrepChanged= 最多保存 8 MiB 的完整命中行供核对，=:VimrcGrep=
+沿用 16 MiB 的 ripgrep 输出限制。标为截断的结果仍可跳转。
 原生 =:vimgrep /pattern/gj=、=:lvimgrep /pattern/gj= 的精确单行结果也可导入。
 当前文件的任一范围不完整、已截断、重叠、跨行或原文已变时，整次导入会保留原选区。
 

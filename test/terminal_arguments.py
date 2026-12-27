@@ -1049,6 +1049,26 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
                                             text=True, timeout=10)
             self.assertEqual(index, staged)
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_scoped_grep_substitutes_captures_only_inside_selected_words(self):
+        initial = "中文 api_read api_write api_2 api_read2"
+
+        def launch(home):
+            (home / "src" / "库").mkdir(parents=True)
+            for name in ["other.py", "src/库/client.py", "src/test_api.py", "src/lib.rs"]:
+                (home / name).write_text(initial + "\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "api_[a-z]+", "--word-regexp",
+                    "--glob", "src/**/*.py", "--exclude-glob", "test_*"]
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual((start["argc"], start["name"], start["col"]), (2, "client.py", 8))
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["api_read", "api_write"])
+            self.pty.send(r":SimpleMultiSubstitute /^api_\(.*\)$/client_\1/" + "\r")
+            self.pty.wait(lambda s: s["modified"] and s["text"] == "中文 client_read client_write api_2 api_read2")
+            self.pty.send("u")
+            self.pty.wait(lambda s: s["text"] == initial and not s["modified"])
+
     @staticmethod
     def direct_hits(home):
         (home / "start.py").write_text("TODO outside\n")

@@ -14,6 +14,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep 'foo.bar(' --fixed-strings --ignore-case
     jvide --grep TODO --grep FIXME --word-regexp
     jvide --grep TODO --type py --type rust --max-depth 3
+    jvide --grep TODO --glob 'src/**/*.py' --exclude-glob 'test_*'
     jvide --grep TODO --changed-lines --staged
     jvide --grep FIXME --changed-lines --include-untracked --path src
     jvide --grep port --hidden --type-not log
@@ -54,7 +55,12 @@ Use --type and --type-not with names from rg --type-list. Repeated
 types are alternatives. --max-depth 1 searches only the current directory.
 --hidden includes dotfiles while skipping .git, .hg and .svn metadata.
 Hidden paths can be opened but remain excluded from preview and batch selection.
-These options limit the scan. --path and --exclude-path filter results.
+Filter files before searching with --path, --exclude-path, --glob and
+--exclude-glob. Repeat --glob for alternatives. Exclusions win. Quote
+globs in your shell. Match basenames at any depth or paths relative to
+this directory with /, e.g. './*.py' or 'src/**/*.rs'. Use *, ?, [abc]
+within a component and ** for zero or more directories. Up to 256 globs
+of 4096 bytes each. Globs cannot override ignore, type or depth rules.
 Add --changed-lines to --grep or --rg-json to keep matches entirely
 inside added or edited Git lines. The comparison options below also
 apply here. Direct search reads only changed files eligible for rg.
@@ -117,6 +123,7 @@ import venv
 from bisect import bisect_right
 from collections import deque
 from contextlib import closing, contextmanager, nullcontext
+from fnmatch import fnmatchcase
 from io import BytesIO
 from pathlib import Path
 from threading import Timer
@@ -284,13 +291,28 @@ class RgInput:
         self.remaining = 64 * 1024 * 1024
         self.number = 0
 
-    def matches(self, stream, replay=None):
+    def matches(self, stream, replay=None, *, explicit_files=False):
         limit = 1024 * 1024
+        too_large = f"{self.source} input exceeds 1 MiB per event or 64 MiB total"
+        pending = []
         while record := stream.readline(limit + 1):
             self.number += 1
             self.remaining -= len(record)
-            if len(record) > limit or self.remaining < 0:
-                raise ValueError(f"{self.source} input exceeds 1 MiB per event or 64 MiB total")
+            if self.remaining < 0:
+                raise ValueError(too_large)
+            if len(record) > limit:
+                if not explicit_files:
+                    raise ValueError(too_large)
+                # A binary blob can be a single huge "line". Drain the
+                # record without decoding it. Only a confirmed binary file
+                # may discard it, and it still counts toward the total.
+                while not record.endswith(b"\n"):
+                    record = stream.readline(limit)
+                    self.remaining -= len(record)
+                    if not record or self.remaining < 0:
+                        raise ValueError(too_large)
+                pending.append((self.number, None))
+                continue
             if replay is not None:
                 replay.write(record)
             if not record.strip():
@@ -304,8 +326,26 @@ class RgInput:
                 raise ValueError(f"{self.source} line {self.number}: invalid ripgrep event") from error
             except ValueError as error:
                 raise ValueError(f"{self.source} line {self.number}: {error}") from error
-            if kind == "match":
+            if explicit_files:
+                # Explicit operands make rg report hits even in binary
+                # files. Only the end event tells us if it saw a NUL,
+                # possibly *after* the last match. Buffer one file's raw
+                # records under the same input cap, not decoded match trees.
+                if kind == "match":
+                    pending.append((self.number, record))
+                elif kind == "end":
+                    if data.get("binary_offset") is None:
+                        for number, raw in pending:
+                            if raw is None:
+                                raise ValueError(too_large)
+                            yield number, json.loads(raw)["data"]
+                    pending.clear()
+                elif pending and kind in ("begin", "summary"):
+                    raise ValueError("--grep returned incomplete file results")
+            elif kind == "match":
                 yield self.number, data
+        if pending:
+            raise ValueError("--grep returned incomplete file results")
 
 
 def input_stream(source):
@@ -407,51 +447,92 @@ def command_output(command, deadline, env=None):
                 proc.kill()
 
 
-def changed_files(command, paths):
-    # Explicit operands bypass ripgrep's ignore rules. Intersect Git paths
-    # with rg's own walk first, without reading unchanged file contents.
-    wanted = {os.fsencode(os.path.relpath(path)): path for path in paths}
-    eligible = set()
-    if not wanted:
-        return eligible
-    with command_output([*command, "--files", "--null", "--", "."], monotonic() + 20) as proc:
+def file_glob(pattern):
+    # A bare name applies at any depth. A slash anchors the pattern at
+    # the search root, including ./name when only the root should match.
+    if not pattern or len(os.fsencode(pattern)) > 4096 or pattern.startswith(("!", "/")):
+        raise ValueError("Use a non-empty relative glob up to 4096 bytes; exclude with --exclude-glob")
+    parts = pattern.removeprefix("./").split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError("Globs require a relative file pattern without empty, . or .. components")
+    if "/" not in pattern:
+        parts.insert(0, "**")
+    if parts[-1] == "**":
+        parts.append("*")
+    return parts
+
+
+def matches_glob(parts, pattern):
+    # Match the basename first. For directories, backtrack only to the
+    # most recent **. No recursion or exponential expansion of **/**/...
+    if not fnmatchcase(parts[-1], pattern[-1]):
+        return False
+    i = j = 0
+    star = -1
+    while i < len(parts) - 1:
+        if j < len(pattern) - 1 and pattern[j] == "**":
+            star, retry = j, i
+            j += 1
+        elif j < len(pattern) - 1 and fnmatchcase(parts[i], pattern[j]):
+            i += 1
+            j += 1
+        elif star >= 0:
+            retry += 1
+            i, j = retry, star + 1
+        else:
+            return False
+    return all(p == "**" for p in pattern[j:-1])
+
+
+def rg_files(command, deadline):
+    # Keep rg's own ignore, type, depth and hidden-file rules. A positive
+    # --glob passed directly to rg would override some of these rules.
+    with command_output([*command, "--files", "--null", "--", "."], deadline) as proc:
         tail = b""
+        saw_file = False
         while chunk := proc.stdout.read(65536):
             names = (tail + chunk).split(b"\0")
             tail = names.pop()
             if len(tail) > 65536:
-                raise ValueError("--changed-lines encountered an oversized path")
+                raise ValueError("--grep encountered an oversized path")
             for name in names:
+                saw_file = True
                 relative = name.removeprefix(b"./")
-                path = wanted.pop(relative, None)
-                if path is not None:
-                    eligible.add(path)
+                if not relative or relative.startswith(b"/") or b".." in relative.split(b"/"):
+                    raise ValueError("--grep received an invalid path from ripgrep")
+                yield relative
         status = proc.wait()
-        if tail or status not in (0, 1) or (status and eligible):
-            raise ValueError("--changed-lines failed to list searchable files")
-    return eligible
+        if tail or (status and (status != 1 or saw_file)):
+            raise ValueError("--grep failed to list searchable files")
+
+
+def grep_batches(operands):
+    # Bound the argv of each invocation without collecting a whole tree.
+    batch = []
+    size = 0
+    for operand in operands:
+        batch.append(operand)
+        size += len(operand) + 1
+        if size >= 128 * 1024:
+            yield batch
+            batch, size = [], 0
+    if batch:
+        yield batch
 
 
 def grep_records(command, operands, deadline):
-    # Keep batches small enough for execve. All batches share one time,
-    # byte and result budget. Never fall back to searching stdin.
-    batch = []
-    size = 0
+    # All batches share one time, byte and result budget. An empty batch
+    # must never cause rg to fall back to scanning the current directory.
     reader = RgInput("--grep")
-    for number, operand in enumerate(operands, 1):
-        batch.append(operand)
-        size += len(operand) + 1
-        if size >= 128 * 1024 or number == len(operands):
-            with command_output([*command, "--", *batch], deadline) as proc:
-                saw_match = False
-                for record in reader.matches(proc.stdout):
-                    saw_match = True
-                    yield record
-                status = proc.wait()
-                if status and (status != 1 or saw_match):
-                    raise ValueError("--grep failed or timed out")
-            batch = []
-            size = 0
+    for batch in grep_batches(operands):
+        with command_output([*command, "--", *batch], deadline) as proc:
+            saw_match = False
+            for record in reader.matches(proc.stdout, explicit_files=batch != [b"."]):
+                saw_match = True
+                yield record
+            status = proc.wait()
+            if status and (status != 1 or saw_match):
+                raise ValueError("--grep failed or timed out")
 
 
 def grep_command(options):
@@ -468,14 +549,56 @@ def grep_command(options):
     return command
 
 
-def grep(command, patterns, paths, exclude_paths, changes):
-    # Only paths accepted by both git_changes() and rg --files can become
-    # operands. The ./ prefix keeps a file named "-" distinct from stdin.
-    operands = [b"."] if changes is None else [b"./" + os.fsencode(os.path.relpath(p)) for p in changes]
-    command = [*command, "--json", "--line-number"]
-    command.extend("--regexp=" + pattern for pattern in patterns)
-    with closing(grep_records(command, operands, monotonic() + 20)) as records:
-        return read_rg(records, paths, exclude_paths, "--grep", changes)
+class GrepSearch:
+    def __init__(self, args, options):
+        self.args = args
+        self.globs = [file_glob(p) for p in args.glob]
+        self.omit = [file_glob(p) for p in args.exclude_glob]
+        self.included = tuple(rg_path_key(location(p, literal=True)[0]) for p in args.include_path)
+        self.excluded = tuple(rg_path_key(location(p, literal=True)[0]) for p in args.exclude_path)
+        self.command = grep_command(options)
+
+    def accepts(self, name):
+        if self.included or self.excluded:
+            key = rg_path_key(name)
+            if key.startswith(self.excluded) or (self.included and not key.startswith(self.included)):
+                return False
+        if self.globs or self.omit:
+            parts = name.split("/")
+            if self.globs and not any(matches_glob(parts, p) for p in self.globs):
+                return False
+            if any(matches_glob(parts, p) for p in self.omit):
+                return False
+        return True
+
+    def changed_files(self, paths):
+        # Intersect before staged mapping or reading untracked contents.
+        wanted = {os.fsencode(os.path.relpath(path)): path for path in paths}
+        if not wanted:
+            return set()
+        return {wanted[name] for name in rg_files(self.command, monotonic() + 20)
+                if name in wanted and self.accepts(os.fsdecode(name))}
+
+    def operands(self, changes, deadline):
+        # Prefix every file with ./ so a file named "-" cannot become stdin.
+        if changes is not None:
+            for path in changes:
+                yield b"./" + os.fsencode(os.path.relpath(path))
+        elif self.included or self.excluded or self.globs or self.omit:
+            with closing(rg_files(self.command, deadline)) as names:
+                for name in names:
+                    if self.accepts(os.fsdecode(name)):
+                        yield b"./" + name
+        else:
+            yield b"."
+
+    def search(self, changes):
+        command = [*self.command, "--json", "--line-number"]
+        command.extend("--regexp=" + pattern for pattern in self.args.grep)
+        deadline = monotonic() + 20
+        with closing(self.operands(changes, deadline)) as operands:
+            with closing(grep_records(command, operands, deadline)) as records:
+                return read_rg(records, self.args.include_path, self.args.exclude_path, "--grep", changes)
 
 
 def git_paths(root, values, option):
@@ -881,7 +1004,7 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged, staged, include
         # changes or spending the content budget on untracked files.
         paths = {h[0] for h in hunks}
         paths.update(untracked)
-        eligible = changed_files(scan, paths)
+        eligible = scan.changed_files(paths)
         hunks = [h for h in hunks if h[0] in eligible]
         if untracked:
             collect(git_untracked(path for path in untracked if path in eligible))
@@ -1091,6 +1214,10 @@ def main():
                         help="search this ripgrep file type with --grep (repeatable)")
     parser.add_argument("--type-not", dest="skip_types", action="append", default=[], metavar="NAME",
                         help="exclude this ripgrep file type from --grep (repeatable)")
+    parser.add_argument("--glob", action="append", default=[], metavar="GLOB",
+                        help="search matching names or relative paths with --grep (repeatable)")
+    parser.add_argument("--exclude-glob", action="append", default=[], metavar="GLOB",
+                        help="omit matching files from --grep (repeatable, overrides --glob)")
     parser.add_argument("--max-depth", type=int, metavar="N",
                         help="limit --grep traversal depth (1 for the current directory)")
     index = parser.add_mutually_exclusive_group()
@@ -1130,7 +1257,9 @@ def main():
         if args.max_depth < 1:
             parser.error("--max-depth expects a positive integer")
         options.append(f"--max-depth={args.max_depth}")
-    if options and args.grep is None:
+    if len(args.glob) + len(args.exclude_glob) > 256:
+        parser.error("Use at most 256 file globs")
+    if (options or args.glob or args.exclude_glob) and args.grep is None:
         parser.error("Search options require --grep")
     if args.grep and "" in args.grep:
         parser.error("--grep expects a non-empty pattern")
@@ -1162,7 +1291,7 @@ def main():
         args.mode = "tui"
         try:
             changes = matches = replay = None
-            scan = grep_command(options) if args.grep is not None else None
+            scan = GrepSearch(args, options) if args.grep is not None else None
             if args.git_changes or args.changed_lines:
                 paths = args.include_path or (["."] if args.grep else [])
                 if args.rg_json is not None and (args.staged or args.include_untracked):
@@ -1184,7 +1313,7 @@ def main():
                 counts = [h[2] for h in hunks]
                 env["JVIDE_HUNK_DIGESTS"] = "".join(h[3] for h in hunks)
             elif args.grep is not None:
-                files, metadata = grep(scan, args.grep, args.include_path, args.exclude_path, changes)
+                files, metadata = scan.search(changes)
             else:
                 with replay if replay is not None else input_stream(input_source) as stream:
                     if args.rg_json is not None:
