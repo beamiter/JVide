@@ -252,6 +252,11 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
       var primary = menu.marked > 0 ? 'Ctrl-Y 复制' : 'Ctrl-S 选块'
       actions = ['F2 标命中 ' .. primary .. ' Ctrl-J 返回 Ctrl-Q 导出 F1',
         'F2 标命中 ' .. primary .. ' Ctrl-J 返回 F1', 'F2 标命中 Ctrl-J 返回 F1'] + actions
+      if menu.multi
+        add(menu.controls, ['F5', ' 多选首词'])
+        actions = ['F5 多选首词 F2 标命中 ' .. primary .. ' Ctrl-J 返回 F1',
+          'F5 多选首词 F2 标命中 Ctrl-J 返回 F1', 'F5 多选首词 Ctrl-J 返回 F1', 'F5 多选首词 F1'] + actions
+      endif
     endif
     menu.hints = actions + ['Ctrl-J 返回  F1', 'Ctrl-J 返回'] + menu.hints
   endif
@@ -459,10 +464,12 @@ def Activate(menu: dict<any>, id: number, action: string)
       return
     endif
     Update(id, menu, 1, row)
-  elseif action ==# 'F4'
-    if get(menu, 'multi', false) && !empty(row) && Active(menu, id, row)
+  elseif action ==# 'F4' || action ==# 'F5'
+    var code = action ==# 'F5'
+    if get(menu, 'multi', false) && (code ? has_key(menu, 'code') : menu.matches)
+        && !empty(row) && Active(menu, id, row)
       try
-        var error = Args.MultiSelect(menu, row)
+        var error = Args.MultiSelect(menu, row, code)
         if empty(error)
           popup_close(id)
         elseif Current(menu)
@@ -524,7 +531,7 @@ def Activate(menu: dict<any>, id: number, action: string)
 enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
-  "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3', "\<F4>": 'F4',
+  "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3', "\<F4>": 'F4', "\<F5>": 'F5',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y',
   "\<C-Q>": 'Ctrl-Q', "\<CR>": 'Enter', "\<kEnter>": 'Enter', "\<C-D>": 'Ctrl-D', "\<C-U>": '^U',
   "\<C-L>": 'Ctrl-L', "\<C-V>": 'Ctrl-V', "\<C-X>": 'Ctrl-X', "\<C-T>": 'Ctrl-T'}
@@ -576,10 +583,13 @@ def Show(menu: dict<any>, at: number)
     if menu.review
       menu.review_controls = menu.controls + [['Ctrl-S', ' 选块'], ['Ctrl-O', ' 上下文']]
       menu.matches = indexof(menu.all, (_, row) => has_key(row.pos, 'match_length')) >= 0
+      menu.multi = exists(':SimpleMultiReplace') == 2
+      if menu.multi
+        menu.help = Args.WORD_GUIDE + menu.help
+      endif
       if menu.matches
         menu.help = Args.MATCH_GUIDE + menu.help
         add(menu.review_controls, ['F3', ' 标原匹配'])
-        menu.multi = exists(':SimpleMultiReplace') == 2
         if menu.multi
           menu.help = Args.MULTI_GUIDE + menu.help
           add(menu.review_controls, ['F4', ' 直接多选'])

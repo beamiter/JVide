@@ -25,6 +25,9 @@ export const MULTI_HINTS = ['F4 直接多选 F3 标原匹配 Ctrl-J 搜代码 Ct
   'F4 直接多选 F3 标原匹配 Ctrl-J 搜代码 F1', 'F4 直接多选 F3 标原匹配 F1']
 export const MULTI_GUIDE = ['F4     直接多选焦点文件的原匹配',
   '仅取筛选结果，有标记时只取标记项', '不更改 quickfix 和位置列表']
+export const WORD_GUIDE = ['Ctrl-J 搜代码后按 F5 多选首词',
+  '只取焦点文件筛选出的原始块', '有标记时只取其中已标记的块',
+  '首词全选，其他词用于筛选块']
 export const MATCH_GUIDE = ['F3     标记单行原匹配的精确范围', 'Ctrl-Q 导出后按 Space xg 多选',
   'Ctrl-K 导出后按 Space xG 多选', '只导入当前文件，跨行用 Ctrl-S']
 const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-D 标记或取消当前项',
@@ -266,12 +269,16 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
   endif
   var picks: list<dict<any>> = []
   var blocks: list<dict<any>> = []
+  var snapshot: list<string> = []
   var entries: dict<dict<any>> = {}
   var remaining = 4 * 1024 * 1024 - retained
   for [path, indexes] in items(groups)
     var source = Hunk.Read(path, has_key(targets[indexes[0]].pos, 'match_column'))
     if !empty(source.error)
       return {error: printf('参数 %d %s', targets[indexes[0]].index + 1, source.error)}
+    endif
+    if len(groups) == 1 && (action ==# 'matches' || action ==# 'words')
+      snapshot = source.lines
     endif
     var digest = action ==# 'select' || action ==# 'matches' ? sha256(join(source.lines, "\n")) : ''
     var checked: dict<number> = {}
@@ -303,7 +310,7 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
           endif
         endif
       endif
-      if action ==# 'verify'
+      if action ==# 'verify' || action ==# 'words'
         continue
       elseif action ==# 'search'
         # Repeated hits share the source and snippet but keep distinct labels.
@@ -335,7 +342,8 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
         end: column > 0 && first == last ? column : max([1, match(source.lines[last - 1], '\S') + 1])})
     endfor
   endfor
-  return {error: '', picks: picks, deletions: deletions, rows: targets, blocks: blocks, entries: entries}
+  return {error: '', picks: picks, deletions: deletions, rows: targets, blocks: blocks,
+    entries: entries, snapshot: snapshot}
 enddef
 
 export def SelectHunks(menu: dict<any>, action: string): string
@@ -363,40 +371,115 @@ export def SelectHunks(menu: dict<any>, action: string): string
   return ''
 enddef
 
+# Import the first literal term, never the flattened snippet or preview
+# context. Folded columns may differ from source columns (e.g. K and k).
+def WordRanges(rows: list<dict<any>>, lines: list<string>, word: string, limit: number): list<dict<any>>
+  var ranges: list<dict<any>> = []
+  var width = strchars(word)
+  var seen: dict<bool> = {}
+  for row in rows
+    var [first, count] = row.pos.hunk
+    # Thousands of rg hits can share a single multiline block.
+    var key = printf('%d:%d', first, count)
+    if has_key(seen, key)
+      continue
+    endif
+    seen[key] = true
+    for n in range(first, first + count - 1)
+      if has_key(seen, string(n))
+        continue
+      endif
+      seen[string(n)] = true
+      var text = lines[n - 1]
+      var folded = tolower(text)
+      var start = stridx(folded, word)
+      if start < 0
+        continue
+      endif
+      var direct = text ==# folded || strchars(text) == strlen(text)
+      var consumed = 0
+      var source = 0
+      while start >= 0
+        var stop = start + strlen(word)
+        var left = start
+        var right = stop
+        if !direct
+          # Walk only the gap and the next match. Recounting characters
+          # from the start of a long Unicode line for each hit is quadratic.
+          var gap = strchars(strpart(folded, consumed, start - consumed))
+          var tail = strpart(text, source)
+          left = source + byteidxcomp(tail, gap)
+          right = source + byteidxcomp(tail, gap + width)
+          source = right
+          consumed = stop
+        endif
+        add(ranges, {lnum: n, col: left + 1, length: right - left})
+        if len(ranges) > limit
+          return ranges
+        endif
+        start = stridx(folded, word, stop)
+      endwhile
+    endfor
+  endfor
+  return ranges
+enddef
+
 # Work on the highlighted file within the current filter. Never silently
-# turn manual points or whole-line marks back into narrow edit ranges.
-export def MultiSelect(menu: dict<any>, selected: dict<any>): string
+# turn manual points back into ranges in the original source.
+export def MultiSelect(menu: dict<any>, selected: dict<any>, code: bool = false): string
+  var word = code ? get(menu.code.words, 0, '') : ''
+  if code && empty(word)
+    return '请先输入要多选的词'
+  endif
   var marked = menu.marked > 0
   var rows = filter(copy(menu.rows), (_, row) => row.name ==# selected.name && (!marked || row.marked))
   if empty(rows)
     return '当前筛选中此文件没有标记，请用 Ctrl-D 标记'
   endif
   var limit = call('simplemulti#MaximumSelections', [])
-  if len(rows) > limit
-    return printf('超出多选上限 %d 处，请筛选或用 Ctrl-D 标记', limit)
+  var overflow = printf('超出多选上限 %d 处，请筛选或用 Ctrl-D 标记', limit)
+  if !code && len(rows) > limit
+    return overflow
   endif
   var focus = !marked || selected.marked ? selected : rows[0]
   for row in rows
-    if !has_key(row.pos, 'match_length') || (!empty(row.digest) && empty(row.exact))
+    if code
+      if !empty(row.digest) && !row.batch
+        return '请先用 Ctrl-D 取消手选范围，再多选原始块内的首词'
+      endif
+    elseif !has_key(row.pos, 'match_length') || (!empty(row.digest) && empty(row.exact))
       return '只支持原匹配，请先用 Ctrl-D 取消其他标记'
     endif
   endfor
-  var plan = PrepareHunks(rows, 'matches')
+  var plan = PrepareHunks(rows, code ? 'words' : 'matches')
   if !empty(plan.error)
     return plan.error
   endif
   var ranges: list<dict<any>> = []
   var preferred: dict<any> = {}
-  for pick in plan.picks
-    if !empty(pick.row.digest) && pick.digest !=# pick.row.digest
-      return '标记后文件已变化，请重新打开列表'
+  var digest = code ? sha256(join(plan.snapshot, "\n")) : plan.picks[0].digest
+  if indexof(rows, (_, row) => !empty(row.digest) && row.digest !=# digest) >= 0
+    return '标记后文件已变化，请重新打开列表'
+  endif
+  if code
+    # The first hit in the focused block becomes primary even when later
+    # rows from the JSON stream cover some of the same source lines.
+    ranges = WordRanges([focus] + rows, plan.snapshot, word, limit)
+    if len(ranges) > limit
+      return overflow
+    elseif empty(ranges)
+      return '找不到首词，请重新搜索'
     endif
-    var span = {lnum: pick.first, col: pick.start, length: pick.row.pos.match_length}
-    add(ranges, span)
-    if pick.row is focus
-      preferred = span
-    endif
-  endfor
+    preferred = ranges[0]
+  else
+    for pick in plan.picks
+      var span = {lnum: pick.first, col: pick.start, length: pick.row.pos.match_length}
+      add(ranges, span)
+      if pick.row is focus
+        preferred = span
+      endif
+    endfor
+  endif
   # Stay on the same argument for repeated occurrences in this buffer.
   # A switch may run BufRead/BufEnter hooks, so check the snapshot again.
   if expand('%:p') !=# focus.name
@@ -405,20 +488,15 @@ export def MultiSelect(menu: dict<any>, selected: dict<any>): string
           && (getbufvar(info.bufnr, '&readonly') || !getbufvar(info.bufnr, '&modifiable'))) >= 0
       return '目标文件只读或不可编辑'
     endif
-    # A saved JSON stream may combine multiple searches in any order.
-    # Reject overlaps before :argument consumes a pending location.
-    sort(ranges, (a, b) => a.lnum == b.lnum ? a.col - b.col : a.lnum - b.lnum)
-    for i in range(1, len(ranges) - 1)
-      var prior = ranges[i - 1]
-      if ranges[i].lnum == prior.lnum && ranges[i].col < prior.col + prior.length
-        return '匹配范围重叠，请用 Ctrl-D 选择独立匹配'
-      endif
-    endfor
+    # Reject overlaps and split characters before consuming an argument.
+    if !call('simplemulti#ValidateRanges', [plan.snapshot, ranges])
+      return '匹配范围重叠或字符边界无效，请缩小选择'
+    endif
     if !Visit(focus, '', false)
       return '未能打开匹配文件'
     endif
-    var source = Hunk.Read(focus.name, true)
-    if !Available(menu) || !empty(source.error) || sha256(join(source.lines, "\n")) !=# plan.picks[0].digest
+    var source = Hunk.Read(focus.name, has_key(focus.pos, 'match_column'))
+    if !Available(menu) || !empty(source.error) || sha256(join(source.lines, "\n")) !=# digest
       return '打开时文件或参数已变化，请重新搜索'
     endif
   endif

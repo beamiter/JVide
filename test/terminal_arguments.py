@@ -1015,6 +1015,110 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    @classmethod
+    def code_changes(cls, home):
+        command = cls.changes(home)
+        (home / "a.txt").write_text("1\nkeep k\n3\n4\n5\n")
+        (home / "b file.txt").write_text("1\n中 KK k\nkeep\n3\n4\nkeep K\n")
+        (home / "c.txt").write_text("1\n2\n3\n4\n")
+        return command
+
+    def test_code_multi_selects_first_term_in_filtered_git_hunks_and_undoes(self):
+        with self.pty.editor("forge", self.setup + self.multi, launch=self.code_changes,
+                             VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" ba\x0ak keep\t")
+            menu = self.pty.wait(lambda s: s.get("selected") == 2 and "F5 多选首词" in s["title"])
+            self.assertEqual(len(menu["args"]), 3)
+            self.click_title(menu, "多选首词")
+            result = self.pty.wait(lambda s: s["multi"] == ["K", "K", "k", "k", "k", "K"])
+            self.assertEqual((result["name"], result["line"], result["col"]), ("b file.txt", 2, 5))
+            for key in ("exported", "local", "modified"):
+                self.assertEqual(result[key], start[key], key)
+            self.pty.send(":SimpleMultiReplace 新\r")
+            self.pty.wait(lambda s: s["text"] == "中 新新 新")
+            self.pty.send("u")
+            self.pty.wait(lambda s: s["text"] == "中 KK k" and not s["modified"])
+
+    def test_code_multi_honors_marks_and_never_selects_context(self):
+        with self.pty.editor("anvil", self.setup + self.multi, launch=self.code_changes,
+                             VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(" ba\x0ak keep\t\t\x04\x1b[15~")
+            result = self.pty.wait(lambda s: s["multi"] == ["k", "K"])
+            self.assertEqual((result["name"], result["line"], result["col"]), ("b file.txt", 6, 1))
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=self.code_changes,
+                             VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(" ba\x0ak 中\x0f\x1b[15~")
+            result = self.pty.wait(lambda s: s["multi"] == ["K", "K", "k", "k"])
+            self.assertEqual((result["line"], result["col"]), (2, 5))
+
+    def test_code_multi_does_not_switch_on_stale_hunks_cap_or_split_characters(self):
+        def launch(home):
+            command = self.code_changes(home)
+            (home / "b file.txt").write_text("1\n中 KK k\nkeep\n3\n4\nz\u0301\n")
+            return command
+
+        setup = self.setup + self.multi + "\nlet g:simplemulti_max_selections=2\n"
+        with self.pty.editor("forge", setup, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(":SimpleMultiSearch keep\r")
+            self.pty.wait(lambda s: s["multi"] == ["keep"])
+            self.pty.send(" ba\x0ak 中\x1b[15~")
+            capped = self.pty.wait(lambda s: "多选上限 2" in s.get("title", ""))
+            self.pty.send("\x15\x0az\x1b[15~")
+            partial = self.pty.wait(lambda s: "字符边界" in s.get("title", ""))
+            (self.pty.state.parent / "b file.txt").write_text("1\n2\n3\n4\n5\n6\n")
+            self.pty.send("\x1b[15~")
+            stale = self.pty.wait(lambda s: "改动块已变化" in s.get("title", ""))
+            for state in (capped, partial, stale):
+                self.assertEqual(state["multi"], ["keep"])
+                for key in ("name", "index", "pending", "exported", "local", "modified"):
+                    self.assertEqual(state[key], start[key], key)
+
+    def test_code_multi_requires_a_term_and_preserves_manual_picks(self):
+        with self.pty.editor("ember", self.setup + self.multi, launch=self.code_changes,
+                             VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" bab file\x0c:4\r\x0c\x0a\x1b[15~")
+            self.pty.wait(lambda s: "请先输入要多选的词" in s.get("title", ""))
+            self.pty.send("中\x1b[15~\x11")
+            blocked = self.pty.wait(lambda s: "取消手选范围" in s.get("title", ""))
+            self.assertIn("手选 4:1", blocked["args"][0])
+            for key in ("name", "index", "pending", "exported", "multi"):
+                self.assertEqual(blocked[key], start[key], key)
+            self.pty.send("\x04\x1b[15~")
+            result = self.pty.wait(lambda s: s["multi"] == ["中"])
+            self.assertEqual((result["line"], result["col"]), (2, 1))
+
+    def test_code_multi_tracks_unicode_width_changes_between_matches(self):
+        def launch(home):
+            command = self.changes(home)
+            (home / "b file.txt").write_text("1\nȺKkȺk\n3\n4\n🇨🇳🇨🇳\n")
+            return command
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" ba\x0a🇨\x1b[15~")
+            partial = self.pty.wait(lambda s: "字符边界" in s.get("title", ""))
+            self.assertEqual(partial["pending"], start["pending"])
+            self.pty.send("\x15\x0ak\x1b[15~")
+            result = self.pty.wait(lambda s: s["multi"] == ["K", "k", "k"])
+            self.assertEqual((result["line"], result["col"]), (2, 3))
+            self.pty.send(":SimpleMultiReplace z\r")
+            self.pty.wait(lambda s: s["text"] == "ȺzzȺz")
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_code_multi_counts_each_source_line_once_in_overlapping_json(self):
+        setup = self.setup + self.multi + "\nlet g:simplemulti_max_selections=2\n"
+        with self.pty.editor("frost", setup, launch=self.multiline, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" ba\x0aX汉 文\x1b[15~")
+            result = self.pty.wait(lambda s: s["multi"] == ["x汉", "x汉"])
+            self.assertEqual((result["line"], result["col"], result["pending"]), (3, 5, start["pending"]))
+            self.pty.send(" xiline 2\r")
+            selection = self.pty.wait(lambda s: s["multi"] == ["x汉"])
+            self.assertFalse(selection["modified"])
+            self.pty.send(" xU")
+            self.pty.wait(lambda s: s["multi"] == ["x汉", "x汉"])
+            self.pty.send(" xIline 1\r:SimpleMultiReplace 新\r")
+            self.pty.wait(lambda s: s["text"] == "文 x汉 新")
+
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_changed_lines_promote_only_mapped_staged_matches_and_preserve_case(self):
         name = "中文 [1].py"

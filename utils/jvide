@@ -111,7 +111,10 @@ filtered results. F2 marks the first occurrence of the first search term
 in each result. CTRL-S selects hunks or matches and CTRL-O includes
 three lines of context on either side.
 F3 marks original single-line grep matches for export. With SimpleMulti,
-F4 selects matches in the focused file without replacing either list.
+F4 selects original matches in the focused file. After CTRL-J, type a
+query and press F5 to select every occurrence of its first word inside
+the filtered Git hunks or matching lines in that file. Both actions
+respect marks and leave the quickfix and location lists unchanged.
 CTRL-Y copies marked excerpts in argument order, combining overlapping
 batch selections.
 """

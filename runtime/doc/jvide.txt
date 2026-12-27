@@ -331,6 +331,20 @@ Use CTRL-L to preview a range and + or - to adjust its context. Export
 with CTRL-Q or CTRL-K, or copy with CTRL-Y. Both export and copy include
 hidden marks.
 
+For a second search within these results, press CTRL-J and type, for
+example, timeout retry. Keep the focus on the file you want to edit.
+F2 marks the first timeout in each block. With SimpleMulti, F5 selects
+every non-overlapping timeout in that file's filtered blocks containing
+both terms. Terms are literal, case-insensitive substrings and can occur
+on different lines in a block. With marks, only matching marked blocks
+in that file qualify. Clear manual preview marks first with CTRL-D.
+
+F5 ignores pure deletions and extra context from CTRL-O. In ripgrep
+results, it searches the original matching lines, counting shared lines
+once. F4 selects the original single-line matches instead. Neither key
+changes the quickfix or location list. Press CTRL-J again or Esc to
+restore the original path query.
+
 Each batch checks up to 32 distinct files, with multiple hunks per file.
 If no hunk is eligible or a check fails, all marks are preserved and
 queued copy and export keys are blocked. Press Esc to clear the message
