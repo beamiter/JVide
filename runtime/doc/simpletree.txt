@@ -232,6 +232,16 @@ and rebuild all services together.
         additions and removals must also fit in one 4 MiB history step.
         A failed transfer leaves marks, history and registers intact.
 
+                                                *simpletree#MarkPaths()*
+simpletree#MarkPaths({paths} [, {mode}])
+        Give the tree in this tab a nonempty List of absolute paths.
+        The same validation and history limits apply as for
+        |:SimpleTreeMarkRegister|. Modes are 'add' (default), 'replace',
+        'intersect' and 'subtract'. This function leaves the input list,
+        registers, editor focus, view and tree filter intact. It returns
+        true for a valid batch, including one that changes no marks, and
+        false for an invalid batch or a tab without a tree.
+
                                               *:SimpleTreeMarkVisible*
 :SimpleTreeMarkVisible[!]
         Mark every readable regular file in the current tab's tree view,
@@ -245,6 +255,29 @@ and rebuild all services together.
         files and gF to return to the full tree. The command acts on
         the rows already displayed. Wait for a pending search or scan
         to finish if you want to include its remaining results.
+
+                                              *:SimpleTreeMarkPattern*
+                                              *simpletree#MarkPattern()*
+:SimpleTreeMarkPattern[!] {pattern}
+        Mark visible readable files whose path relative to the tree
+        root matches a Vim regular expression. Use ! to unmark matching
+        files. The same rows qualify as for |:SimpleTreeMarkVisible|.
+        Unmatched, collapsed and filtered-out paths keep their marks.
+        For example, mark displayed Rust files below src, then exclude
+        generated files >
+          :SimpleTreeMarkPattern ^src/.*\.rs$
+          :SimpleTreeMarkPattern! ^src/generated/
+<
+        Use / between path components and omit pattern delimiters.
+        Matching respects 'ignorecase', 'smartcase' and 'magic'. Use
+        \c to ignore case or \C for an exact case match. The search
+        register, current filter and window stay unchanged.
+
+        Use gU or gR for the entire batch. An invalid pattern or a change
+        exceeding the 4 MiB history budget preserves all marks and history.
+        simpletree#MarkPattern({pattern} [, {unmark}]) returns true on
+        success, including when nothing matches. Set {unmark} to true
+        for the ! form.
 
                                              *:SimpleTreeFilterQuickfix*
 :SimpleTreeFilterQuickfix[!]
@@ -1186,9 +1219,9 @@ history. No mark history is saved to disk.
 
 The tree retains up to 64 changes within a 4 MiB budget, counting each
 changed path as its byte length plus 64 bytes. The oldest changes expire
-first. File and register imports reject changes that exceed this budget.
-Other batches larger than the budget still change all requested marks
-and reset history.
+first. Path list imports and |:SimpleTreeMarkPattern| reject changes
+that exceed this budget. Other batches larger than the budget still
+change all requested marks and reset history.
 
 ==============================================================================
 10. TAB PAGES                                       *simpletree-tabpages*

@@ -2897,7 +2897,7 @@ def ReplayMarks(redo: bool): bool
   endwhile
   ForgetMarks(gone)
   if changed || !empty(gone)
-    Render()
+    Render(false)
   endif
   echo changed ? printf('[SimpleTree] %d marked', len(s_marked))
     : '[SimpleTree] no marks to ' .. (redo ? 'redo' : 'undo')
@@ -2994,7 +2994,7 @@ def ClearMarks(user_action: bool = false)
   s_marked = {}
   if user_action
     RecordMarks(paths)
-    Render()
+    Render(false)
   else
     ResetMarkHistory()
   endif
@@ -3051,7 +3051,7 @@ export def OnMarkToggle()
   var changed: list<string> = []
   SetMark(node.path, !IsMarked(node.path), changed)
   RecordMarks(changed)
-  Render()
+  Render(false)
   # 与书签一致：标记后往下走一行，连续标记不用手动移动光标。
   var lnum = CursorLine()
   if lnum > 0 && lnum < len(s_line_index) && WinValid()
@@ -3090,7 +3090,7 @@ export def OnMarkRange()
     SetMark(p, !all_marked, changed)
   endfor
   RecordMarks(changed)
-  Render()
+  Render(false)
   echo printf('[SimpleTree] %d marked', len(s_marked))
 enddef
 
@@ -3126,7 +3126,7 @@ export def OnMarkSiblings()
     return
   endif
   RecordMarks(added)
-  Render()
+  Render(false)
   echo printf('[SimpleTree] %d marked', len(s_marked))
 enddef
 
@@ -3148,13 +3148,66 @@ export def MarkVisible(invert: bool = false)
   endfor
   if !empty(changed)
     RecordMarks(changed)
-    Render()
+    Render(false)
   endif
   echo printf('[SimpleTree] %d marks changed, %d total', len(changed), len(s_marked))
 enddef
 
 export def InvertVisible()
   MarkVisible(true)
+enddef
+
+# match() uses 'ignorecase' but always starts in magic mode and does not
+# apply 'smartcase'. Ignore escaped directives like \V when checking case.
+def MarkPatternFlags(pattern: string): string
+  var flags = &magic ? '' : '\M'
+  if &ignorecase && &smartcase
+    var plain = substitute(pattern, '\\.', '', 'g')
+    if plain !=# tolower(plain)
+      flags ..= '\C'
+    endif
+  endif
+  if flags ==# ''
+    return pattern
+  endif
+  # An explicit regexp engine must remain at the start of the pattern.
+  var engine = matchstr(pattern, '^\\%#=[012]')
+  return engine .. flags .. strpart(pattern, strlen(engine))
+enddef
+
+export def MarkPattern(pattern: string, unmark: bool = false): bool
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
+  if pattern ==# ''
+    echo '[SimpleTree] expected a nonempty path pattern'
+    return false
+  endif
+  var query = MarkPatternFlags(pattern)
+  var prefix = TreePathPrefix()
+  var parents: dict<bool> = {}
+  var changed: list<string> = []
+  try
+    # Validate even if no displayed rows could change. Collect all changes
+    # first so an error while matching a later path leaves no partial batch.
+    match('', query)
+    for node in s_line_index
+      if !IsActionableNode(node) || node.is_dir || get(node, 'non_utf8', false)
+          || IsMarked(node.path) != unmark
+        continue
+      endif
+      var path = WINDOWS_PATHS ? substitute(node.path, '\\', '/', 'g') : node.path
+      if stridx(path, prefix) == 0 && match(strpart(path, strlen(prefix)), query) >= 0
+          && EligibleTreePath(node.path, parents)
+        add(changed, node.path)
+      endif
+    endfor
+  catch /^Vim/
+    echo '[SimpleTree] path match failed: ' .. v:exception
+    return false
+  endtry
+  return ApplyMarkChanges(changed)
 enddef
 
 export def OnMarkClear()
@@ -4980,7 +5033,7 @@ export def ScheduleLayout()
   endif
 enddef
 
-def Render()
+def Render(refit: bool = true)
   if !s_open || s_root ==# ''
     return
   endif
@@ -4992,7 +5045,11 @@ def Render()
     return
   endif
   var render_started = reltime()
-  EnsureWindowAndBuffer()
+  # Mark-only changes must respect the current layout. Reapplying the
+  # preferred width here would shrink the editor or a Finder panel.
+  if refit
+    EnsureWindowAndBuffer()
+  endif
 
   call EnsureSyntaxTree()
 
@@ -8388,7 +8445,7 @@ def AddImportedMarks(paths: list<string>)
   endfor
   if !empty(added)
     RecordMarks(added)
-    Render()
+    Render(false)
   endif
   echo printf('[SimpleTree] %d new marks, %d total', len(added), len(s_marked))
 enddef
@@ -8421,14 +8478,14 @@ const MARK_LIST_ROWS = 50000
 # List entries are literal paths, never Ex arguments, glob patterns or
 # file:line locations. Check spelling before probing the filesystem. In
 # particular, collapsing ".." could hide a traversal through a symlink.
-def MarkListPath(row: string, prefix: string): string
+def MarkListPath(row: string, prefix: string, absolute_only: bool): string
   if row ==# '' || strlen(row) > 4096 || row =~# '\m[\r\n]'
     return ''
   endif
   var key = WINDOWS_PATHS ? substitute(row, '\\', '/', 'g') : row
   if stridx(key, prefix) == 0
     key = strpart(key, strlen(prefix))
-  elseif key[0] ==# '/' || (WINDOWS_PATHS && key =~# '^\a:')
+  elseif absolute_only || key[0] ==# '/' || (WINDOWS_PATHS && key =~# '^\a:')
     return ''
   elseif stridx(key, './') == 0
     key = strpart(key, 2)
@@ -8441,7 +8498,7 @@ enddef
 
 # Validate the entire transfer before writing a register or changing marks.
 # Apply the history budget here too, so one import is always undoable.
-def CheckedMarkPaths(rows: list<string>, prefix: string): list<string>
+def CheckedMarkPaths(rows: list<string>, prefix: string, absolute_only: bool = false): list<string>
   if empty(rows) || len(rows) > MARK_LIST_ROWS
     echo '[SimpleTree] expected 1 to 50000 paths'
     return []
@@ -8451,7 +8508,7 @@ def CheckedMarkPaths(rows: list<string>, prefix: string): list<string>
   var parents: dict<bool> = {}
   var remaining = MARK_HISTORY_BUDGET
   for i in range(len(rows))
-    var path = MarkListPath(rows[i], prefix)
+    var path = MarkListPath(rows[i], prefix, absolute_only)
     var directory = path[-1 :] ==# '/'
     if directory
       path = strpart(path, 0, strlen(path) - 1)
@@ -8502,12 +8559,12 @@ export def YankMarked(register: string = '', absolute: bool = false): bool
   return false
 enddef
 
-def ImportMarkRows(rows: list<string>, mode: string): bool
+def ImportMarkRows(rows: list<string>, mode: string, absolute_only: bool = false): bool
   if index(['add', 'replace', 'intersect', 'subtract'], mode) < 0
     echo '[SimpleTree] unknown mark operation'
     return false
   endif
-  var paths = CheckedMarkPaths(rows, TreePathPrefix())
+  var paths = CheckedMarkPaths(rows, TreePathPrefix(), absolute_only)
   if empty(paths)
     return false
   endif
@@ -8532,6 +8589,10 @@ def ImportMarkRows(rows: list<string>, mode: string): bool
     endfor
     extend(changed, keys(removed))
   endif
+  return ApplyMarkChanges(changed)
+enddef
+
+def ApplyMarkChanges(changed: list<string>): bool
   # A small input can remove many marks. Check the combined undo step
   # before changing any mark or discarding the redo branch.
   if MarkCost(changed) > MARK_HISTORY_BUDGET
@@ -8543,10 +8604,20 @@ def ImportMarkRows(rows: list<string>, mode: string): bool
       SetMark(path, !IsMarked(path))
     endfor
     RecordMarks(changed)
-    Render()
+    Render(false)
   endif
   echo printf('[SimpleTree] %d marks changed, %d total', len(changed), len(s_marked))
   return true
+enddef
+
+# Callers such as SimpleFinder may have a different root. Require absolute
+# names so that a relative hit cannot silently mark an unrelated file.
+export def MarkPaths(paths: list<string>, mode: string = 'add'): bool
+  if s_root ==# '' || !WinValid()
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
+  return ImportMarkRows(paths, mode, true)
 enddef
 
 export def MarkRegister(register: string = '', mode: string = 'add'): bool

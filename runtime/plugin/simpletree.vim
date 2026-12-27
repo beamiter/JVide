@@ -436,6 +436,7 @@ command! -nargs=? SimpleTreeMarkSubtractRegister call simpletree#MarkRegister(<q
 command! -nargs=1 -complete=file SimpleTreeMarkSubtractFile call simpletree#MarkFile(<q-args>, 'subtract')
 command! -bang SimpleTreeMarkQuickfix call simpletree#MarkQuickfix(<bang>0)
 command! -bang SimpleTreeMarkVisible call simpletree#MarkVisible(<bang>0)
+command! -bang -nargs=1 SimpleTreeMarkPattern call simpletree#MarkPattern(<q-args>, <bang>0)
 command! -bang SimpleTreeFilterQuickfix call simpletree#FilterQuickfix(<bang>0)
 command! SimpleTreeFilterMarked call simpletree#FilterMarked()
 command! SimpleTreeFilterBookmarks call simpletree#FilterBookmarks()
