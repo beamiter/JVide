@@ -248,6 +248,25 @@ are skipped. Each list must supply at least one path. Control characters
 are invalid. All lists together can contain up to 50000 paths and 8 MiB,
 with at most 4096 bytes per path. Git path checks have a 20-second limit.
 
+                                                    *jvide-print-paths*
+Use --print-paths with --grep, --rg-json or --git-changes to write a
+path list to stdout without opening Vim. For example >
+    jvide --grep FIXME --changed-lines --print-paths > review.txt &&
+      jvide --grep TODO --paths-from review.txt
+<
+Paths are relative to the launch directory, one per line, in first-hit
+order. Repeated names are collapsed. Use -0 for NUL separators in both
+input and output path lists. Output has the same limits as input lists.
+All results are checked before printing. Exit status 0 means success,
+1 means no results and 2 indicates an input or usage error. The 5000
+location limit applies to launching Vim. Export allows up to 50000 Git
+hunks or 50000 distinct match ranges for worktree verification.
+
+With the tree rooted at the launch directory, import a newline list
+using |:SimpleTreeMarkFile| review.txt. In the tree gY copies marked
+paths relative to the root and gP marks paths from a register. See
+|:SimpleTreeYankMarked| and |:SimpleTreeMarkRegister|.
+
 To limit a search or import to Git changes, choose one of the following.
 See |jvide-git-changes| for --base, --merge-base and index options.
 
@@ -293,11 +312,14 @@ Press F6 in local Files, Grep, IGrep or Symbols to narrow the search by
 path. Enter src/** first, then press F6 again and enter *.py. To remove
 temporary filters, enter - at the F6 prompt. In Grep and IGrep, CTRL-B
 selects the focused file's matches. Use Space xt and enter {text}_{n}
-to preview numbered names. See |:SimpleMultiTemplate|.
+to preview numbered names. Try {line:3}_{col}_{i} to include the original
+line number, byte column and index within the line. See |:SimpleMultiTemplate|.
 
 After a Grep, IGrep or GrepBuffers search, press F9 to mark the focused
 file's matching rows or F10 to mark all current results. Repeat to clear
-the group. See |simplefinder-keys|. To reorder selections press Space xo.
+the group. Press F4 to review marks in first-mark order, Tab to remove
+one row and Esc to return. See |:SimpleFinderReview| and |simplefinder-keys|.
+To reorder selections press Space xo.
 Use |:SimpleMultiSort| with line natural to keep the rows independent.
 Space x[ and Space x] rotate all selections left and right respectively.
 

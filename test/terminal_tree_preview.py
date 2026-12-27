@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise tree-owned previews in terminal Vim with the real JVide daemon."""
 
+import shutil
+import subprocess
 import unicodedata
 import unittest
 
@@ -89,6 +91,26 @@ class TreePreview(unittest.TestCase):
             self.pty.wait(lambda s: s["tree_marks"] == marked["tree_marks"] and s["tree_redo"])
             self.pty.send("gF")
             self.pty.wait(lambda s: not s["tree_filter"] and s["tree_marks"] == marked["tree_marks"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_print_paths_to_tree_and_named_register_round_trip(self):
+        with self.pty.editor("forge", SETUP + "\nlet g:watch_tree_marks = 1\n"):
+            home = self.pty.state.parent
+            tree = self.open_tree()
+            paths = subprocess.check_output([terminal_drag.ROOT / "utils/jvide", "--grep", "item|nested",
+                                             "--print-paths"], cwd=home / "src", timeout=10)
+            (home / "review.txt").write_bytes(paths)
+            self.pty.send(":SimpleTreeMarkFile review.txt\r")
+            marked = self.pty.wait(lambda s: len(s["tree_marks"]) == 2)
+            self.assertEqual(set(marked["tree_marks"]),
+                             {str(home / "src/cart.txt"), str(home / "src/nested/other.txt")})
+            self.pty.send('"agYgU')
+            self.pty.wait(lambda s: not s["tree_marks"] and s["tree_redo"])
+            self.pty.send('"agP')
+            restored = self.pty.wait(lambda s: s["tree_marks"] == marked["tree_marks"] and not s["tree_redo"])
+            self.assertEqual(restored["origin"], tree["origin"])
+            self.pty.send("gU")
+            self.pty.wait(lambda s: not s["tree_marks"] and s["tree_redo"])
 
     def test_title_skips_binary_and_opens_only_selected_neighbor(self):
         with self.pty.editor("anvil", SETUP):

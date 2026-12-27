@@ -1015,6 +1015,41 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    def test_finder_review_prunes_marks_before_handoff_and_restores_search(self):
+        setup = self.setup + self.multi + """
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+call writefile(['cost A', 'cost B', 'cost C cost'], 'prices.txt')
+"""
+        f4, f10 = "\x1bOS", "\x1b[21~"
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleFinderIGrep cost\r")
+            original = self.pty.wait(lambda s: "3 results" in s["finder_status"]
+                                     and "searching" not in s["finder_status"])
+            self.pty.send(f10 + f4)
+            self.pty.wait(lambda s: "标记复核" in s["finder_status"] and "3 marked" in s["finder_status"])
+            self.pty.send(f10 + "\x02")
+            empty = self.pty.wait(lambda s: "0 marked" in s["finder_status"])
+            self.assertFalse(empty["multi"])
+            self.pty.send(f4)
+            restored = self.pty.wait(lambda s: "3 results" in s["finder_status"])
+            self.assertEqual(restored["results"], original["results"])
+            self.assertEqual(restored["finder_query"], original["finder_query"])
+            self.pty.send(f10 + f4 + "\t")
+            pruned = self.pty.wait(lambda s: "2 marked" in s["finder_status"])
+            self.assertIn("cost B", pruned["results"][0])
+            self.pty.send("\x02")
+            selected = self.pty.wait(lambda s: s["multi"] == ["cost"] * 3)
+            self.assertEqual((selected["name"], selected["line"]), ("prices.txt", 2))
+            self.pty.send(":SimpleMultiTemplate {line}_{i}\r")
+            self.pty.wait(lambda s: s["text"] == "2_1 B")
+            self.pty.send("G")
+            self.pty.wait(lambda s: s["text"] == "3_1 C 3_2")
+            self.pty.send("gg")
+            self.pty.wait(lambda s: s["text"] == "cost A")
+
     def test_finder_file_and_global_marks_then_rotate_in_the_focused_file(self):
         setup = self.setup + self.multi + """
 let g:watch_finder = 1
@@ -1228,6 +1263,37 @@ call writefile(['TODO'], 'outside.py')
             self.pty.wait(lambda s: s["multi"] == ["x汉", "x汉"])
             self.pty.send(" xIline 1\r:SimpleMultiReplace 新\r")
             self.pty.wait(lambda s: s["text"] == "文 x汉 新")
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_print_paths_to_line_aware_template_keeps_original_byte_columns(self):
+        initial = "中文 id id"
+
+        def launch(home):
+            name = "client [1]:3"
+            (home / name).write_text(initial + "\nid\n")
+            (home / "skip.py").write_text("id\n")
+            cli = terminal_drag.ROOT / "utils/jvide"
+            paths = subprocess.check_output([cli, "--grep", "中文", "--glob", "client*", "--print-paths", "-0"],
+                                            cwd=home, timeout=10)
+            self.assertEqual(paths, os.fsencode(name) + b"\0")
+            (home / "scope").write_bytes(paths)
+            return [cli, "--grep", "id", "--paths-from", "scope", "-0"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual((start["name"], start["argc"]), ("client [1]:3", 3))
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["id"] * 3)
+            self.pty.send(" xt{text}_{line:2}_{col}_{i}")
+            preview = self.pty.wait(lambda s: "2 + id_02_1_1" in s["multi_preview"])
+            first = "中文 id_01_8_1 id_01_11_2"
+            self.assertIn("1 + " + first, preview["multi_preview"])
+            self.assertFalse(preview["modified"])
+            self.pty.send("\r")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == first)
+            self.pty.send("G")
+            self.pty.wait(lambda s: s["text"] == "id_02_1_1")
+            self.pty.send("u")
+            self.pty.wait(lambda s: not s["modified"] and not s["multi_preview"])
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_template_previews_selected_path_list_hits_and_undoes_in_one_step(self):

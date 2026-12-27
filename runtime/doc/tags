@@ -161,6 +161,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderRemoteWorkspaces	simplefinder.txt	/*:SimpleFinderRemoteWorkspaces*
 :SimpleFinderRestart	simplefinder.txt	/*:SimpleFinderRestart*
 :SimpleFinderResume	simplefinder.txt	/*:SimpleFinderResume*
+:SimpleFinderReview	simplefinder.txt	/*:SimpleFinderReview*
 :SimpleFinderRoot	simplefinder.txt	/*:SimpleFinderRoot*
 :SimpleFinderSymbols	simplefinder.txt	/*:SimpleFinderSymbols*
 :SimpleFinderWindows	simplefinder.txt	/*:SimpleFinderWindows*
@@ -355,8 +356,10 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeHealth	simpletree.txt	/*:SimpleTreeHealth*
 :SimpleTreeLog	simpletree.txt	/*:SimpleTreeLog*
 :SimpleTreeMarkClear	simpletree.txt	/*:SimpleTreeMarkClear*
+:SimpleTreeMarkFile	simpletree.txt	/*:SimpleTreeMarkFile*
 :SimpleTreeMarkQuickfix	simpletree.txt	/*:SimpleTreeMarkQuickfix*
 :SimpleTreeMarkRedo	simpletree.txt	/*:SimpleTreeMarkRedo*
+:SimpleTreeMarkRegister	simpletree.txt	/*:SimpleTreeMarkRegister*
 :SimpleTreeMarkUndo	simpletree.txt	/*:SimpleTreeMarkUndo*
 :SimpleTreeMarkVisible	simpletree.txt	/*:SimpleTreeMarkVisible*
 :SimpleTreeMarkedQuickfix	simpletree.txt	/*:SimpleTreeMarkedQuickfix*
@@ -372,6 +375,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeToggleAutoFollow	simpletree.txt	/*:SimpleTreeToggleAutoFollow*
 :SimpleTreeToggleAutoRefresh	simpletree.txt	/*:SimpleTreeToggleAutoRefresh*
 :SimpleTreeVersion	simpletree.txt	/*:SimpleTreeVersion*
+:SimpleTreeYankMarked	simpletree.txt	/*:SimpleTreeYankMarked*
 :SimpleWhichKey	simplewhichkey.txt	/*:SimpleWhichKey*
 :SimpleWhichKeyConflicts	simplewhichkey.txt	/*:SimpleWhichKeyConflicts*
 :SimpleWhichKeyDisable	simplewhichkey.txt	/*:SimpleWhichKeyDisable*
@@ -847,6 +851,7 @@ jvide-daemon	jvide.txt	/*jvide-daemon*
 jvide-excerpts	jvide.txt	/*jvide-excerpts*
 jvide-git-batch	jvide.txt	/*jvide-git-batch*
 jvide-git-changes	jvide.txt	/*jvide-git-changes*
+jvide-print-paths	jvide.txt	/*jvide-print-paths*
 jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
 jvide-terminal-preview	jvide.txt	/*jvide-terminal-preview*
@@ -941,6 +946,7 @@ simplefinder-plugs	simplefinder.txt	/*simplefinder-plugs*
 simplefinder-preview	simplefinder.txt	/*simplefinder-preview*
 simplefinder-remote	simplefinder.txt	/*simplefinder-remote*
 simplefinder-remote-root	simplefinder.txt	/*simplefinder-remote-root*
+simplefinder-review	simplefinder.txt	/*simplefinder-review*
 simplefinder-simplecore	simplefinder.txt	/*simplefinder-simplecore*
 simplefinder-validation	simplefinder.txt	/*simplefinder-validation*
 simplefinder.txt	simplefinder.txt	/*simplefinder.txt*
