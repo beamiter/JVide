@@ -169,6 +169,93 @@ call assert_equal(1, s:ChangeText(s:ChangeFor(s:uri_a)) =~# 'let third',
 call assert_equal(1, s:ChangeText(s:ChangeFor(s:uri_b)) =~# 'let other',
       \ 'and editing b.rs does not cancel it')
 
+" After version 2 the mode depends on the running providers, including
+" starts and restarts between edits. Exercise the actual listener and wire.
+execute 'noautocmd buffer ' .. s:bufa
+function! s:Provider(name, caps, primary) abort
+  call s:Call('OnServerStatus', {'server': a:name, 'status': 'running',
+        \ 'filetypes': ['rust'], 'primary_filetypes': a:primary ? ['rust'] : [],
+        \ 'capabilities': a:caps})
+endfunction
+
+function! s:Sync() abort
+  call writefile([], s:trace)
+  call s:Call('SendDidChange', s:bufa)
+  call assert_equal(1, s:Wait('!empty(s:Changes())', 2000))
+  return s:ChangeFor(s:uri_a)
+endfunction
+
+call s:Provider('other', {'incremental_sync': v:true}, 0)
+call setline(1, ['let waiting = 1;', 'tail'])
+call assert_equal("let waiting = 1;\ntail\n", get(s:Sync(), 'text', ''))
+for s:caps in [{}, {'incremental_sync': v:false}]
+  call s:Provider('primary', s:caps, 1)
+  call setline(1, 'let value = "中文🌐";')
+  call assert_equal("let value = \"中文🌐\";\ntail\n", get(s:Sync(), 'text', ''))
+endfor
+call s:Provider('primary', {'incremental_sync': v:true}, 1)
+call s:Provider('other', {'incremental_sync': v:false}, 0)
+call setline(1, 'updated')
+call assert_equal("updated\ntail\n", get(s:Sync(), 'text', ''))
+
+call s:Provider('other', {'incremental_sync': v:true}, 0)
+for s:i in range(100)
+  call setline(1, 'let n = ' .. s:i .. ';')
+  call listener_flush(s:bufa)
+endfor
+call append(1, 'inserted')
+call listener_flush(s:bufa)
+call setline(2, 'replaced')
+let s:edits = get(s:Sync(), 'changes', [])
+call assert_equal(["let n = 99;\n", "inserted\n", "replaced\n"],
+      \ map(copy(s:edits), {_, edit -> edit.text}))
+call assert_equal([[0, 1], [1, 1], [1, 2]],
+      \ map(copy(s:edits), {_, edit -> [edit.range.start.line, edit.range.end.line]}))
+
+" A second synchronous flush at this tick must not burn a version. The
+" following real edit acts as the ordering barrier for the fake daemon.
+let s:version = s:ChangeFor(s:uri_a).version
+call s:Call('SendDidChange', s:bufa)
+call setline(2, 'last')
+call assert_equal(s:version + 1, s:Sync().version)
+
+" Reopening a document after a server restart snapshots edits which the
+" existing listener has yet to deliver. Never replay that insertion.
+call append(0, 'already in snapshot')
+call s:Call('SendDidOpen', s:bufa)
+call s:Call('SendDidChange', s:bufa)
+call setline(3, 'next')
+let s:changes = get(s:Sync(), 'changes', [])
+call assert_equal(["next\n"], map(copy(s:changes), {_, edit -> edit.text}))
+
+" Replay a batch as the server would. Vim can group several changes into
+" one callback or flush them separately, depending on its version.
+function! s:CheckBatch(before) abort
+  let l:rows = copy(a:before)
+  for l:edit in s:Sync().changes
+    let l:first = l:edit.range.start.line
+    let l:end = l:edit.range.end.line
+    call assert_inrange(l:first, len(l:rows), l:end)
+    if l:end > l:first
+      call remove(l:rows, l:first, l:end - 1)
+    endif
+    call extend(l:rows, split(l:edit.text, "\n", 1)[:-2], l:first)
+  endfor
+  call assert_equal(getline(1, '$'), l:rows)
+endfunction
+
+let s:before = getline(1, '$')
+call deletebufline(s:bufa, 1)
+call setline(line('$'), '末行🌐')
+call s:CheckBatch(s:before)
+let s:before = getline(1, '$')
+call append(0, 'head')
+call setline(line('$'), 'tail')
+call s:CheckBatch(s:before)
+let s:before = getline(1, '$')
+call deletebufline(s:bufa, 1, '$')
+call s:CheckBatch(s:before)
+
 call simplecc#Stop()
 call s:Wait("g:simplecc_status ==# ''", 2000)
 call delete(s:daemon)

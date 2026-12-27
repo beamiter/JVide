@@ -556,7 +556,11 @@ g:SimpleCCTabExpansionProvider  Funcref default: none
 
                                               *g:simplecc_change_delay*
 g:simplecc_change_delay          number  default: 120
-        Document-change debounce in milliseconds.
+        Document-change debounce in milliseconds. Repeated edits on one line
+        are combined within this interval. After the initial full sync Vim
+        sends ranges only if all providers for the filetype advertise
+        incremental_sync in |:SimpleCCHealth|. During startup and with older
+        daemons or full-sync servers Vim sends a complete snapshot.
 
                                             *g:simplecc_complete_delay*
 g:simplecc_complete_delay        number  default: 80

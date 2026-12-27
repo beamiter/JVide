@@ -1187,7 +1187,7 @@ async fn handle_request(
         }
 
         Request::DidChange {
-            id: _,
+            id,
             uri,
             version,
             text,
@@ -1196,10 +1196,15 @@ async fn handle_request(
             let ft = uri_ft.lock().await.get(&uri).cloned();
             if let Some(ft) = ft {
                 for client in filetype_clients(&registry, &ft).await {
-                    let c = client;
-                    let _ = c
-                        .did_change(&uri, version, text.as_deref(), changes.clone())
-                        .await;
+                    if let Err(err) = client
+                        .did_change(&uri, version, text.as_deref(), changes.as_deref())
+                        .await
+                    {
+                        send_event!(
+                            &out,
+                            json!({"type": "error", "id": id, "message": err.to_string()})
+                        );
+                    }
                 }
             }
         }

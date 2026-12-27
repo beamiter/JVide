@@ -906,11 +906,13 @@ impl LspClient {
 
     /// Send a JSON-RPC notification (no response expected).
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let msg = json!({
+        let mut msg = json!({
             "jsonrpc": "2.0",
             "method": method,
-            "params": params,
         });
+        // Move the payload into the envelope. A document notification can
+        // contain the entire buffer, which json! would otherwise copy.
+        msg["params"] = params;
         self.send_message(&msg).await
     }
 
@@ -1054,34 +1056,30 @@ impl LspClient {
         uri: &str,
         version: i32,
         text: Option<&str>,
-        changes: Option<Vec<Value>>,
+        changes: Option<&[Value]>,
     ) -> Result<()> {
         // Text can change while codeLens/resolve is in flight. An editor-side
         // changedtick check at the original click cannot protect that await.
         self.cached_code_lenses.lock().await.invalidate_uri(uri);
         self.cached_actions.lock().await.invalidate_uri(uri);
-        let content_changes = if let Some(changes) = changes {
-            if self.incremental_sync.load(Ordering::Acquire) {
-                json!(changes)
-            } else if let Some(text) = text {
-                json!([{ "text": text }])
-            } else {
-                json!([{ "text": "" }])
-            }
+        let content_changes = if let Some(changes) =
+            changes.filter(|c| !c.is_empty() && self.incremental_sync.load(Ordering::Acquire))
+        {
+            Value::Array(changes.to_vec())
         } else if let Some(text) = text {
             json!([{ "text": text }])
         } else {
-            json!([{ "text": "" }])
+            // An older editor may send only ranges to a full-sync server.
+            // An omitted snapshot is never an instruction to erase the file.
+            bail!(
+                "{} requires full document text for didChange",
+                self.server_name
+            );
         };
 
-        self.notify(
-            "textDocument/didChange",
-            json!({
-                "textDocument": { "uri": uri, "version": version },
-                "contentChanges": content_changes
-            }),
-        )
-        .await
+        let mut params = json!({ "textDocument": { "uri": uri, "version": version } });
+        params["contentChanges"] = content_changes;
+        self.notify("textDocument/didChange", params).await
     }
 
     pub async fn did_save(&self, uri: &str, text: Option<&str>) -> Result<()> {
@@ -1716,6 +1714,7 @@ impl LspClient {
             return json!({});
         };
         json!({
+            "incremental_sync": self.incremental_sync.load(Ordering::Acquire),
             "completion": caps.completion_provider.is_some(),
             "definition": provides(&caps.definition_provider),
             "references": provides(&caps.references_provider),
@@ -3809,13 +3808,13 @@ while True:
 }
 
 #[cfg(all(test, unix))]
-mod watched_file_tests {
+mod outbound_notification_tests {
     use super::*;
 
     // Capture notifications through a real framed LSP transport. The request
     // after the batches is an ordering barrier, with no sleeps or OS watcher
     // timing involved in the assertions.
-    async fn capture(kind: u32, batches: &[&[(&str, u32)]]) -> Value {
+    async fn capture_client(sync: Value) -> (LspClient, mpsc::Receiver<ServerEvent>) {
         let server = r#"
 import json, sys
 changes = []
@@ -3836,7 +3835,9 @@ while True:
     msg = json.loads(sys.stdin.buffer.read(int(headers['content-length'])))
     method = msg.get('method')
     if method == 'initialize':
-        send(dict(id=msg['id'], result={'capabilities': {}}))
+        send(dict(id=msg['id'], result={'capabilities': {'textDocumentSync': json.loads(sys.argv[1])}}))
+    elif method == 'textDocument/didChange':
+        changes.append(msg['params']['contentChanges'])
     elif method == 'workspace/didChangeWatchedFiles':
         changes.extend(msg['params']['changes'])
     elif method == 'test/changes':
@@ -3846,10 +3847,10 @@ while True:
     elif method == 'exit':
         break
 "#;
-        let (client, _events) = LspClient::start(
-            "watched-files-test",
+        LspClient::start(
+            "notifications-test",
             "python3",
-            &["-u".into(), "-c".into(), server.into()],
+            &["-u".into(), "-c".into(), server.into(), sync.to_string()],
             "file:///tmp/",
             "/tmp",
             Some("/tmp"),
@@ -3858,7 +3859,51 @@ while True:
             Some(std::process::id()),
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn document_changes_respect_negotiated_sync_without_inventing_empty_text() {
+        let uri = "file:///tmp/main.rs";
+        let edits = [json!({
+            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}},
+            "text": "中🌐\n"
+        })];
+        for (mode, incremental) in [
+            (json!(1), false),
+            (json!(2), true),
+            (json!({"change": 2}), true),
+        ] {
+            let (client, _events) = capture_client(mode).await;
+            assert_eq!(
+                client.editor_capabilities().await["incremental_sync"],
+                incremental
+            );
+            client
+                .did_open(uri, "rust", 1, "head\nold\n")
+                .await
+                .unwrap();
+            client
+                .did_change(uri, 2, Some("head\n中🌐\n"), Some(&edits))
+                .await
+                .unwrap();
+            let result = client.did_change(uri, 3, None, Some(&edits)).await;
+            assert_eq!(result.is_ok(), incremental);
+            assert!(client.did_change(uri, 4, None, None).await.is_err());
+            client.did_change(uri, 5, Some(""), None).await.unwrap();
+            let captured = client.request("test/changes", Value::Null).await.unwrap();
+            let expected = if incremental {
+                json!([edits, edits, [{"text": ""}]])
+            } else {
+                json!([[{"text": "head\n中🌐\n"}], [{"text": ""}]])
+            };
+            assert_eq!(captured, expected);
+            client.shutdown().await.unwrap();
+        }
+    }
+
+    async fn capture(kind: u32, batches: &[&[(&str, u32)]]) -> Value {
+        let (client, _events) = capture_client(Value::Null).await;
         let registrations = json!({ "registrations": [{
             "id": "sources",
             "method": WATCHED_FILES_METHOD,

@@ -1449,6 +1449,10 @@ def SendDidOpen(bufnr: number)
       bufnr, getbufvar(bufnr, '&buftype', ''), bufname(bufnr)))
     return
   endif
+  # Drain edits already in this snapshot before installing or resetting
+  # our listener. Vim 9.1 can also deliver another listener's queued edits
+  # to a newly registered callback.
+  listener_flush(bufnr)
   var text = join(getbufline(bufnr, 1, '$'), "\n") .. "\n"
   var version = DocVersion(uri)
   Log(printf('SendDidOpen: sending didOpen, uri=%s, ft=%s, version=%d, text_len=%d', uri, ft, version, len(text)))
@@ -1530,6 +1534,22 @@ def FlushDidChange(bnr: number)
   SendDidChange(bnr)
 enddef
 
+# The daemon fans one notification out to every provider. Do not send
+# ranges until the primary has started and every provider can consume them.
+# This also covers older daemons that don't report their sync mode.
+def CanSyncRanges(ft: string): bool
+  var primary = false
+  for name in ServersFor(ft)
+    if !get(s_server_caps[name], 'incremental_sync', false)
+      return false
+    endif
+    if index(s_server_primary_filetypes[name], ft) >= 0
+      primary = true
+    endif
+  endfor
+  return primary
+enddef
+
 # Flush one buffer's edits to the server.
 #
 # Every read here is against `bnr` and never against the current buffer: this
@@ -1552,10 +1572,16 @@ def SendDidChange(bnr: number)
     return
   endif
   listener_flush(bnr)
+  var tick = getbufvar(bnr, 'changedtick', 0)
+  if get(s_doc_changedticks, uri, -1) == tick
+    # A synchronous completion can beat TextChanged's timer for this edit.
+    return
+  endif
   var version = DocVersion(uri)
   # For newly opened documents (version <= 2), always send full text to avoid
   # incremental sync issues when large content is pasted into an empty file
-  var use_incremental = has_key(s_pending_changes, uri) && !empty(s_pending_changes[uri]) && version > 2
+  var use_incremental = version > 2 && !empty(get(s_pending_changes, uri, []))
+    && CanSyncRanges(ft)
   if use_incremental
     var changes = s_pending_changes[uri]
     s_pending_changes[uri] = []
@@ -1582,7 +1608,7 @@ def SendDidChange(bnr: number)
       text: text,
     })
   endif
-  s_doc_changedticks[uri] = getbufvar(bnr, 'changedtick', 0)
+  s_doc_changedticks[uri] = tick
 enddef
 
 export def OnBufOpen()
@@ -8918,7 +8944,18 @@ def RegisterListener(bufnr: number)
   if has_key(s_listener_ids, key)
     return
   endif
-  var lid = listener_add((bnr, start, end, added, changes) => {
+  var line_count = getbufinfo(bufnr)[0].linecount
+  var lid = listener_add((bnr, start, _end, _added, changes) => {
+    # Each end is relative to the text at that step. Map it back to the
+    # start of this batch before taking the widest replacement range.
+    var end = start
+    var added = 0
+    for change in changes
+      end = max([end, change.end - added])
+      # Vim 9.1 may report all lines deleted while retaining one blank line.
+      added = max([1 - line_count, added + change.added])
+    endfor
+    line_count += added
     OnBufferChange(bnr, start, end, added)
   }, bufnr)
   s_listener_ids[key] = lid
@@ -8937,18 +8974,24 @@ def OnBufferChange(bufnr: number, start: number, end: number, added: number)
   if !has_key(s_pending_changes, uri)
     s_pending_changes[uri] = []
   endif
-  # start is 1-based first changed line, end is 1-based line after last changed (before)
-  # added is lines added (negative means removed)
-  var new_end = start + (end - start) + added
-  if new_end < start
-    new_end = start
-  endif
-  var text_lines = getbufline(bufnr, start, new_end - 1)
+  var text_lines = getbufline(bufnr, start, end + added - 1)
   var text = join(text_lines, "\n")
   if !empty(text_lines)
     text ..= "\n"
   endif
-  add(s_pending_changes[uri], {
+  # Redraw may flush the listener for every keystroke. Consecutive whole
+  # replacements of the same single line supersede each other. Keep inserts,
+  # deletes and different lines in order as subsequent ranges depend on them.
+  var pending = s_pending_changes[uri]
+  if added == 0 && end == start + 1 && !empty(pending)
+    var last = pending[-1]
+    if last.range.start.line == start - 1 && last.range.end.line == end - 1
+        && count(last.text, "\n") == 1
+      last.text = text
+      return
+    endif
+  endif
+  add(pending, {
     range: {
       start: {line: start - 1, character: 0},
       end: {line: end - 1, character: 0},
