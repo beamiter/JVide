@@ -90,6 +90,9 @@ enddef
 
 def Prefix(row: dict<any>): string
   var prefix = empty(row.note) ? '' : row.note .. ' '
+  if !empty(get(row, 'exact', ''))
+    prefix ..= '原匹配 '
+  endif
   return get(row, 'marked', false) ? '*' .. prefix : prefix
 enddef
 
@@ -130,7 +133,8 @@ enddef
 def CodeLabel(row: dict<any>, width: number, entry: dict<any>): dict<any>
   var block = entry.block
   var prefix = Prefix(row)
-  var target = empty(row.digest) ? row.at : (!row.batch ? '手选 ' : row.anchor == 0 ? '命中 ' : '') .. row.at
+  var target = empty(row.digest) || !empty(row.exact) ? row.at
+    : (!row.batch ? '手选 ' : row.anchor == 0 ? '命中 ' : '') .. row.at
   # Refining the first word only changes the property's length until
   # the hit moves or reaches the ellipsis.
   var length = strlen(block.hit)
@@ -226,6 +230,9 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
   if menu.args && menu.review
     menu.controls = menu.review_controls + [['Ctrl-J', code ? ' 返回' : ' 搜代码']]
     menu.hints = (menu.marked > 0 ? Args.REVIEW_MARKED : Args.REVIEW_HINTS) + menu.hints
+    if menu.matches && !menu.marked
+      menu.hints = Args.MATCH_HINTS + menu.hints
+    endif
     if get(menu, 'skipped', 0) > 0
       menu.name ..= printf(' · 跳过 %d 纯删', remove(menu, 'skipped'))
     endif
@@ -452,11 +459,10 @@ def Activate(menu: dict<any>, id: number, action: string)
       return
     endif
     Update(id, menu, 1, row)
-  elseif action ==# 'Ctrl-S' || action ==# 'Ctrl-O' || action ==# 'F2'
-    if menu.args && menu.review && (action !=# 'F2' || has_key(menu, 'code')) && Active(menu, id, row)
-      var context = action ==# 'Ctrl-O' ? get(g:, 'jvide_review_context', 3) : 0
-      var error = type(context) != v:t_number || context < 0 || context > 20000
-        ? 'g:jvide_review_context 需为 0–20000 的整数' : Args.SelectHunks(menu, context, action ==# 'F2')
+  elseif index(['Ctrl-S', 'Ctrl-O', 'F2', 'F3'], action) >= 0
+    if menu.args && menu.review && (action !=# 'F2' || has_key(menu, 'code'))
+        && (action !=# 'F3' || menu.matches) && !empty(row) && Active(menu, id, row)
+      var error = Args.SelectHunks(menu, action)
       if !empty(error)
         menu.blocked = error
         Notice(menu, id, error)
@@ -500,7 +506,7 @@ def Activate(menu: dict<any>, id: number, action: string)
 enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
-  "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2',
+  "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y',
   "\<C-Q>": 'Ctrl-Q', "\<CR>": 'Enter', "\<kEnter>": 'Enter', "\<C-D>": 'Ctrl-D', "\<C-U>": '^U',
   "\<C-L>": 'Ctrl-L', "\<C-V>": 'Ctrl-V', "\<C-X>": 'Ctrl-X', "\<C-T>": 'Ctrl-T'}
@@ -551,6 +557,11 @@ def Show(menu: dict<any>, at: number)
     extend(menu.controls, [['Ctrl-Q', ' 导出'], ['Ctrl-K', ' 位置列表'], ['Ctrl-D', ' 标记'], ['Ctrl-Y', ' 复制']])
     if menu.review
       menu.review_controls = menu.controls + [['Ctrl-S', ' 选块'], ['Ctrl-O', ' 上下文']]
+      menu.matches = indexof(menu.all, (_, row) => has_key(row.pos, 'match_length')) >= 0
+      if menu.matches
+        menu.help = Args.MATCH_GUIDE + menu.help
+        add(menu.review_controls, ['F3', ' 标原匹配'])
+      endif
     endif
   endif
   var id = popup_menu([''], {filter: function(Handle, [menu]), mapping: false, drag: false, wrap: false})

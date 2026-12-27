@@ -19,6 +19,10 @@ export const REVIEW_HINTS = ['Ctrl-J 搜代码 Ctrl-L 预览 Ctrl-S 选块 Ctrl-
   'Ctrl-J 搜代码 Ctrl-L 预览 Ctrl-S 选块 F1', 'Ctrl-J 搜代码 Ctrl-S 选块 F1', 'Ctrl-J 搜代码 F1']
 export const REVIEW_MARKED = ['Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Y 复制 Ctrl-Q 导出 F1',
   'Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Y 复制 F1', 'Ctrl-S 选块 Ctrl-Y 复制 F1']
+export const MATCH_HINTS = ['F3 标原匹配 Ctrl-J 搜代码 Ctrl-S 选块 Ctrl-Q 导出 F1',
+  'F3 标原匹配 Ctrl-J 搜代码 Ctrl-Q 导出 F1', 'F3 标原匹配 Ctrl-J 搜代码 F1']
+export const MATCH_GUIDE = ['F3     标记单行原匹配的精确范围', 'Ctrl-Q 导出后按 Space xg 多选',
+  'Ctrl-K 导出后按 Space xG 多选', '只导入当前文件，跨行用 Ctrl-S']
 const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-D 标记或取消当前项',
   'Ctrl-F 仅看此文件或返回', 'Ctrl-R 仅看标记项或返回', 'Ctrl-U 清除全部筛选',
   'Ctrl-B 全选或取消筛选结果', 'Ctrl-L 预览，再按带回并标记']
@@ -79,6 +83,7 @@ export def Rows(files: list<string>): list<dict<any>>
   var hits = Matches()
   var git = get(g:, 'jvide_git_hunks', {})
   var ranges = get(g:, 'jvide_match_ranges', '')
+  var lengths = get(g:, 'jvide_match_lengths', '')
   var start = empty(pending) && empty(hits) ? 0 : index(v:argv, '--') + 1
   for i in range(len(files))
     var file = files[i]
@@ -99,6 +104,9 @@ export def Rows(files: list<string>): list<dict<any>>
         pos.hunk = [hits[i][0], count]
         pos.hunk_digest = strpart(ranges, i * 22 + 6, 16)
         pos.match_column = hits[i][1]
+        if !empty(lengths)
+          pos.match_length = str2nr(strpart(lengths, i * 6, 6), 16)
+        endif
         if count > 1
           label ..= printf(' %d行', count)
         endif
@@ -106,7 +114,7 @@ export def Rows(files: list<string>): list<dict<any>>
     endif
     var point = get(pos, 'point', [])
     add(rows, {name: name, path: Card.Display(fnamemodify(file, ':~:.')), index: i, pos: pos,
-      marked: false, batch: false, digest: '', anchor: 0, anchor_column: 0, note: label, at: join(point, ':'),
+      marked: false, batch: false, digest: '', exact: '', anchor: 0, anchor_column: 0, note: label, at: join(point, ':'),
       lnum: get(point, 0, 1), column: get(point, 1, 1)})
   endfor
   return rows
@@ -133,6 +141,7 @@ def Mark(row: dict<any>, value: bool): number
     row.at = join(point, ':')
     row.batch = false
     row.digest = ''
+    row.exact = ''
     row.anchor = 0
     row.anchor_column = 0
   endif
@@ -157,7 +166,7 @@ def Bounds(row: dict<any>): list<number>
 enddef
 
 def SetPick(row: dict<any>, lnum: number, column: number,
-    anchor: number, anchor_column: number, digest: string, batch: bool): number
+    anchor: number, anchor_column: number, digest: string, batch: bool, exact: string = ''): number
   var delta = Mark(row, true)
   row.width = 0
   row.lnum = lnum
@@ -167,6 +176,7 @@ def SetPick(row: dict<any>, lnum: number, column: number,
   row.at = row.anchor > 0 ? join(Bounds(row), '–') : printf('%d:%d', lnum, column)
   row.digest = digest
   row.batch = batch
+  row.exact = exact
   return delta
 enddef
 
@@ -206,10 +216,37 @@ def FirstHit(lines: list<string>, first: number, count: number, word: string): l
   return []
 enddef
 
-# Verify the original imported ranges, one file at a time.
-# Only an explicit text search retains code. Never publish a partial index
-# or change any marks until every selected file has passed validation.
-def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, word: string = ''): dict<any>
+# Require whole display characters. A regex can match just the base letter
+# of a composed character, which would leave its accents on the next edit.
+def Boundary(text: string, byte: number): bool
+  if byte == 0 || byte == strlen(text)
+    return true
+  elseif byte < 0 || byte > strlen(text) || byteidx(text, charidx(text, byte)) != byte
+    return false
+  endif
+  # Vim groups combining marks but counts joined emoji and skin tone
+  # modifiers separately. Do not leave an attached component behind.
+  var next = char2nr(strpart(text, byte, 4))
+  return next != 0x200d && (next < 0x1f3fb || next > 0x1f3ff)
+    && (byte < 3 || strpart(text, byte - 3, 3) !=# "\u200d")
+enddef
+
+# A native quickfix row owns a full copy of its line. Count repeated
+# occurrences separately and keep hidden selections inside the budget.
+def MatchBytes(rows: list<dict<any>>): number
+  var bytes = 0
+  for row in rows
+    if !empty(row.exact)
+      bytes += strlen(row.exact) + 1
+    endif
+  endfor
+  return bytes
+enddef
+
+# Verify the original imported ranges one file at a time. Only explicit
+# searches and exact selections retain text. Publish nothing on failure.
+def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, word: string = '',
+    retained: number = 0): dict<any>
   var targets: list<dict<any>> = []
   var deletions: list<dict<any>> = []
   for row in rows
@@ -226,13 +263,13 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
   var picks: list<dict<any>> = []
   var blocks: list<dict<any>> = []
   var entries: dict<dict<any>> = {}
-  var remaining = 4 * 1024 * 1024
+  var remaining = 4 * 1024 * 1024 - retained
   for [path, indexes] in items(groups)
     var source = Hunk.Read(path, has_key(targets[indexes[0]].pos, 'match_column'))
     if !empty(source.error)
       return {error: printf('参数 %d %s', targets[indexes[0]].index + 1, source.error)}
     endif
-    var digest = action ==# 'select' ? sha256(join(source.lines, "\n")) : ''
+    var digest = action ==# 'select' || action ==# 'matches' ? sha256(join(source.lines, "\n")) : ''
     var checked: dict<number> = {}
     var points: dict<list<number>> = {}
     for i in indexes
@@ -268,6 +305,19 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
         # Repeated hits share the source and snippet but keep distinct labels.
         entries[string(row.index)] = {block: blocks[checked[key]], width: 0}
         continue
+      elseif action ==# 'matches'
+        var text = source.lines[first - 1]
+        var start = get(row.pos, 'match_column', 0) - 1
+        var length = get(row.pos, 'match_length', 0)
+        if count != 1 || length <= 0 || !Boundary(text, start) || !Boundary(text, start + length)
+          return {error: printf('参数 %d 需非空单行完整匹配，可用 Ctrl-S 选行', row.index + 1)}
+        endif
+        remaining -= strlen(text) + 1
+        if remaining < 0
+          return {error: '匹配行合计超过 4 MiB，请先筛选'}
+        endif
+        add(picks, {row: row, first: first, start: start + 1, last: 0, end: 0, digest: digest, exact: text})
+        continue
       elseif !empty(word)
         var point = points[key]
         add(picks, {row: row, first: point[0], start: point[1], last: 0, end: 0, digest: digest})
@@ -284,17 +334,23 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
   return {error: '', picks: picks, deletions: deletions, rows: targets, blocks: blocks, entries: entries}
 enddef
 
-export def SelectHunks(menu: dict<any>, context: number, focus: bool = false): string
-  var word = focus ? get(menu.code.words, 0, '') : ''
-  if focus && empty(word)
+export def SelectHunks(menu: dict<any>, action: string): string
+  var context = action ==# 'Ctrl-O' ? get(g:, 'jvide_review_context', 3) : 0
+  if type(context) != v:t_number || context < 0 || context > 20000
+    return 'g:jvide_review_context 需为 0–20000 的整数'
+  endif
+  var word = action ==# 'F2' ? get(menu.code.words, 0, '') : ''
+  if action ==# 'F2' && empty(word)
     return '请先输入要定位的词'
   endif
-  var plan = PrepareHunks(menu.rows, 'select', context, word)
+  var hidden = action ==# 'F3' && menu.marked > 0 ? MatchBytes(menu.all) - MatchBytes(menu.rows) : 0
+  var plan = PrepareHunks(menu.rows, action ==# 'F3' ? 'matches' : 'select', context, word, hidden)
   if !empty(plan.error)
     return plan.error
   endif
   for pick in plan.picks
-    menu.marked += SetPick(pick.row, pick.first, pick.start, pick.last, pick.end, pick.digest, true)
+    menu.marked += SetPick(pick.row, pick.first, pick.start, pick.last, pick.end, pick.digest, true,
+      get(pick, 'exact', ''))
   endfor
   for row in plan.deletions
     menu.marked += Mark(row, false)
@@ -568,6 +624,12 @@ export def Export(menu: dict<any>, id: number, selected: dict<any>, local: bool)
       item.lnum = first
       item.end_lnum = last
       item.col = 1
+    elseif !empty(row.exact)
+      # Native :vimgrep format. SimpleMulti verifies the complete line
+      # again when importing these byte ranges, even after :QFFilter.
+      item.end_lnum = row.lnum
+      item.end_col = row.column + row.pos.match_length
+      item.text = row.exact
     endif
     if has_key(buffers, row.name)
       item.bufnr = buffers[row.name]

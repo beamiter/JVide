@@ -1013,6 +1013,90 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
         (home / "hits.json").write_bytes(payload)
         return [terminal_drag.ROOT / "utils/jvide", "--rg-json", "hits.json"]
 
+    multi = "\nlet g:watch_multi = 1\n"
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_exact_hits_export_into_multi_selection_and_undo(self):
+        text = "\t中文 testID testID_ TestId 🌐"
+
+        def launch(home):
+            (home / "源码 [1].txt").write_text(text + "\nsecond TODO\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "testid", "--grep", "TODO",
+                    "--ignore-case", "--word-regexp", "--path", "源码 [1].txt"]
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.pty.send(" ba")
+            menu = self.pty.wait(lambda s: "F3 标原匹配" in s.get("title", ""))
+            self.click_title(menu, "标原匹配")
+            marks = self.pty.wait(lambda s: "已选 3" in s.get("title", ""))
+            self.assertTrue(all("原匹配" in r for r in marks["args"]))
+            self.pty.send("\t\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual(result["qfidx"], 2)
+            self.assertEqual(result["ranges"], [[9, 15, 1, text], [24, 30, 1, text],
+                                               [8, 12, 2, "second TODO"]])
+            self.assertEqual(result["pending"], start["pending"])
+            self.pty.send(":QFFilter 中文\r xg")
+            self.pty.wait(lambda s: s["multi"] == ["testID", "TestId"])
+            self.pty.send(":SimpleMultiReplace 新\r")
+            self.pty.wait(lambda s: s["text"] == "\t中文 新 testID_ 新 🌐")
+            self.pty.send("u")
+            self.pty.wait(lambda s: s["text"] == text and not s["modified"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_exact_hits_reject_mixed_multiline_then_import_marked_subset_locally(self):
+        def launch(home):
+            (home / "hits.txt").write_bytes("head\r\n编 A汉\r\n文 x汉 x汉\r\nend".encode())
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", r"A汉\r?\n文|x汉", "--multiline",
+                    "--path", "hits.txt"]
+
+        with self.pty.editor("ember", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(" ba\t\x04\x1bOR\x0b")
+            blocked = self.pty.wait(lambda s: "非空单行" in s.get("title", ""))
+            self.assertEqual([r.startswith("*") for r in blocked["args"]], [False, True, False])
+            self.assertEqual(blocked["local"], [])
+            self.pty.send("\x1b\t\x04\x12\x1bOR\x0b")
+            result = self.pty.wait(lambda s: len(s["local"]) == 2)
+            self.assertEqual(result["localranges"], [[5, 9, 3, "文 x汉 x汉"], [10, 14, 3, "文 x汉 x汉"]])
+            self.assertEqual(result["exported"], [])
+            self.pty.send(" xG")
+            self.pty.wait(lambda s: s["multi"] == ["x汉", "x汉"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_exact_hits_never_split_combining_marks_or_joined_emoji(self):
+        for word, combined in [("e", "e\u0301"), ("👨", "👨‍👩‍👦"), ("👦", "👨‍👩‍👦"), ("👍", "👍🏽")]:
+            def launch(home):
+                (home / "accent.txt").write_text(f"{word} {combined}\n")
+                return [terminal_drag.ROOT / "utils/jvide", "--grep", word, "--path", "accent.txt"]
+
+            with self.subTest(word=word), self.pty.editor("frost", self.setup + self.multi, launch=launch,
+                                                          VIMRC_SKIP_PLUGINS=""):
+                self.pty.send(" ba\x1bOR\x11")
+                blocked = self.pty.wait(lambda s: "参数 2" in s.get("title", ""))
+                self.assertFalse(any(r.startswith("*") for r in blocked["args"]))
+                self.assertEqual(blocked["exported"], [])
+                self.pty.send("\x1b\x13\x11")
+                result = self.pty.wait(lambda s: len(s["ranges"]) == 2)
+                self.assertTrue(all(r[:3] == [1, 0, 1] for r in result["ranges"]))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_exact_hits_budget_includes_hidden_results_and_preserves_prior_selection(self):
+        def launch(home):
+            for name in ("first", "second"):
+                (home / name).write_text("xy " * 150 + "z" * 15000 + "\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "xy", "--path", "first", "--path", "second"]
+
+        with self.pty.editor("forge", self.setup, launch=launch):
+            self.pty.send(" bafirst\x1bOR")
+            self.pty.wait(lambda s: "已选 150" in s.get("title", ""))
+            self.pty.send("\x15second\x1bOR\x11")
+            blocked = self.pty.wait(lambda s: "4 MiB" in s.get("title", ""))
+            self.assertEqual(blocked["exported"], [])
+            self.assertFalse(any(r.startswith("*") for r in blocked["args"]))
+            self.pty.send("\x1b\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 150)
+            self.assertTrue(all(item[0] == "first" for item in result["exported"]))
+
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
     def test_rg_multiline_and_duplicate_hits_share_excerpts_but_keep_addresses(self):
         with self.pty.editor("forge", self.setup + self.excerpts, launch=self.multiline) as start:

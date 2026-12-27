@@ -76,6 +76,11 @@ function! Watch(timer) abort
       let s.qfidx = getqflist({'idx':0}).idx
       let s.local = map(getloclist(0), {_, item -> [bufname(item.bufnr), item.lnum, item.col]})
       let s.localidx = getloclist(0, {'idx':0}).idx
+      if exists('g:watch_multi')
+        let s.ranges = map(getqflist(), {_, r -> [r.col, r.end_col, r.end_lnum, r.text]})
+        let s.localranges = map(getloclist(0), {_, r -> [r.col, r.end_col, r.end_lnum, r.text]})
+        let s.multi = simplemulti#SelectionTexts()
+      endif
       if exists('g:watch_excerpts')
         let s.ends = map(getqflist(), {_, item -> item.end_lnum})
         let s.localends = map(getloclist(0), {_, item -> item.end_lnum})
