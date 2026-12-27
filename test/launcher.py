@@ -301,11 +301,29 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(argv[4:], ["-p", f"+call JVideOpenMatches([[1,8],[1,{last}]], 1)",
                                     "--", str(literal), str(literal)])
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record(line) * 2)
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], f"{len(pattern.encode()):06x}" * 2)
         self.assertNotIn("JVIDE_HUNK_DIGESTS", env)
         self.assertIn("no matches", self.invoke("--grep", "nonexistent", ok=False))
         self.assertIn("--grep failed", self.invoke("--grep", "[", ok=False))
         self.source.write_text("x" * 5001)
         self.assertIn("5000", self.invoke("--grep", "x", ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_grep_combines_patterns_in_file_order_with_shared_word_boundaries(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        line = "测 a.b a-b TODOx xTODO TODO_ TODO中 TODO todo"
+        self.source.write_text(line + "\n")
+        # Adjacent punctuation, Unicode letters, duplicates and overlapping
+        # patterns must follow one ripgrep invocation in source order.
+        query = ("--grep", "TODO", "--ignore-case", "--grep", "a.b", "--word-regexp",
+                 "--grep", "TODO", "--fixed-strings")
+        argv, _, env = self.invoke(*query)
+        pos = len(line[:line.index("TODO todo")].encode()) + 1
+        self.assertEqual(argv[4:], [f"+call JVideOpenMatches([[1,5],[1,{pos}],[1,{pos + 5}]], 0)",
+                                    "--", *([str(self.source)] * 3)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record(line) * 3)
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000003000004000004")
+        self.assertIn("--grep failed", self.invoke("--grep", "TODO", "--grep", "[", ok=False))
 
     def test_grep_rejects_partial_searches_and_stops_invalid_producers(self):
         rg = self.bin / "rg"
@@ -325,15 +343,16 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                       ("--staged",), (self.source.name,)):
             with self.subTest(flags=flags):
                 self.invoke("--grep", "one", *flags, ok=False)
-        for flag in ("--fixed-strings", "--ignore-case"):
+        for flag in ("--fixed-strings", "--ignore-case", "--word-regexp", "--multiline"):
             self.assertIn("require --grep", self.invoke("--rg-json", "-", flag, ok=False))
         self.assertIn("non-empty", self.invoke("--grep", "", ok=False))
+        self.assertIn("non-empty", self.invoke("--grep", "ok", "--grep=", ok=False))
         (self.bin / "python3").symlink_to(sys.executable)
         self.env["PATH"] = str(self.bin)
         self.assertIn("needs ripgrep", self.invoke("--grep", "one", ok=False))
 
     def test_rg_json_preserves_order_literal_names_and_inverted_lines(self):
-        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale")
+        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale", JVIDE_MATCH_LENGTHS="old")
         paths = self.home / "matches.jsonl"
         literal = self.cwd / "+quit:2"
         literal.write_text("中文 x\n")
@@ -352,6 +371,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertNotIn("JVIDE_HUNK_DIGESTS", env)
         self.assertEqual(env["JVIDE_MATCH_RANGES"],
                          match_record("中文 x") + match_record("one") + match_record("中文 x"))
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000001000000000001")
         self.assertEqual(argv[4:], ["-p", "+call JVideOpenMatches([[1,8],[1,1],[1,8]], 1)", "--",
                                     str(literal), str(self.source), str(literal)])
         self.assertEqual(env["JTERM_VIM9_AUTO_GUI"], "0")
@@ -360,6 +380,28 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                       ("--doctor",), ("--at", "1:1"), ("more",)):
             with self.subTest(flags=flags):
                 self.invoke("--rg-json", paths, *flags, ok=False)
+
+    def test_rg_json_only_complete_single_line_matches_have_selection_lengths(self):
+        paths = self.home / "matches.jsonl"
+        text = "甲🌐ABC\r\nBB\nCD\r\n文"
+        self.source.write_bytes(text.encode())
+        # One multiline event with a 10-byte match, a zero-width hit, CR,
+        # LF, a match across lines, a trailing CRLF and a partial UTF-8 byte.
+        parts = ["甲🌐ABC".encode(), b"", b"\r", b"\n", b"BB\nC", b"D\r\n", "文".encode()[:1]]
+        spans = []
+        offset = 0
+        for part in parts:
+            spans.append({"start": offset, "end": offset + len(part),
+                          "match": {"bytes": base64.b64encode(part).decode()}})
+            offset += len(part)
+        data = {"path": {"text": self.source.name}, "line_number": 1, "lines": {"text": text},
+                "submatches": spans}
+        paths.write_text(json.dumps({"type": "match", "data": data}))
+        argv, _, env = self.invoke("--rg-json", paths)
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[1,1],[1,11],[1,11],[1,12],[2,1],[3,2],[4,1]], 0)")
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "00000a" + "000000" * 6)
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("甲🌐ABC") * 4 + match_record("BB", "CD")
+                         + match_record("CD") + match_record("文"))
 
     def test_rg_json_carries_ranges_for_5000_hits_on_one_unterminated_line(self):
         paths = self.home / "matches.jsonl"
@@ -371,6 +413,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         argv, _, env = self.invoke("--rg-json", paths)
         self.assertEqual(len(argv[6:]), 5000)
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record(line) * 5000)
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000001" * 5000)
 
     def test_rg_json_filters_literal_names_and_aliases_from_the_search_directory(self):
         paths = self.home / "matches.jsonl"
@@ -421,6 +464,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         argv, _, env = self.invoke(*flags, "--exclude-path", "generated")
         self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0)", "--", str(self.source)])
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("one"))
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000003")
         self.assertEqual(self.invoke(*flags, "--path", self.source)[0], argv)
         # Excluded matches still consume the original input budget.
         event = dropped.encode().rjust(1024 * 1024)
@@ -851,7 +895,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             for value in ("", "../sibling", self.home, "outside", "outside/file", "line\nbreak"):
                 with self.subTest(option=option, value=value):
                     self.invoke("--git-changes", "--path", ".", option, value, ok=False)
-        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale")
+        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale", JVIDE_MATCH_LENGTHS="old")
         for flags in (("--tui",), ("--here",), ("--host", "forge"), ("--files-from", self.source)):
             with self.subTest(flags=flags):
                 for extra in (("--path", "."), ("--exclude-path", "."), ("--unstaged",), ("--include-untracked",)):
@@ -859,6 +903,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                 env = self.invoke(*flags)[2]
                 self.assertNotIn("JVIDE_HUNK_DIGESTS", env)
                 self.assertNotIn("JVIDE_MATCH_RANGES", env)
+                self.assertNotIn("JVIDE_MATCH_LENGTHS", env)
         for flags in (("--base", "HEAD"), ("--merge-base",), ("--merge-base", "--base", "HEAD")):
             self.assertIn("error: --unstaged", self.invoke("--git-changes", "--unstaged", *flags, ok=False))
 
@@ -868,9 +913,10 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.git("add", "--all")
         self.git("commit", "-qm", "initial")
         self.source.write_bytes("\ufeff中文\r\n\r\n  新\t \r\nsame\r\n\ufeff终".encode())
-        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale")
+        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale", JVIDE_MATCH_LENGTHS="old")
         argv, _, env = self.invoke("--git-changes", "--path", self.source)
         self.assertNotIn("JVIDE_MATCH_RANGES", env)
+        self.assertNotIn("JVIDE_MATCH_LENGTHS", env)
         self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1],[5,1]], 0, [3,1])",
                                     "--", str(self.source), str(self.source)])
         expected = "".join(hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -1065,7 +1111,7 @@ autocmd VimEnter * ++nested call Record()
         self.assertEqual(meta, [{"counts": [2], "digests": digest}, 0])
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for the end-to-end JSON test")
-    def test_rg_json_pipe_restores_keyboard_and_opens_each_multiline_hit_in_real_vim(self):
+    def test_rg_json_pipe_and_grep_open_the_same_multiline_hits_in_real_vim(self):
         result, other = self.real_vim()
         other.write_text("context\r\n编 A汉\r\n文 x汉 x汉\r\nlast\r\nend\r\n")
         self.source.write_text("end\n")
@@ -1082,17 +1128,24 @@ function! Record() abort
     call add(states, [expand('%:p'), line('.'), col('.')])
   endfor
   let ranges = [get(g:, 'jvide_match_ranges', ''), exists('$JVIDE_MATCH_RANGES')]
-  call writefile([json_encode([has('ttyin'), argc(), states, ranges])], $RESULT)
+  let lengths = [get(g:, 'jvide_match_lengths', ''), exists('$JVIDE_MATCH_LENGTHS')]
+  call writefile([json_encode([has('ttyin'), argc(), states, ranges, lengths])], $RESULT)
   qall!
 endfunction
 autocmd VimEnter * ++nested call Record()
 """)
-        self.tty("--rg-json", "-", "--path", ".", "--exclude-path", self.source, payload=payload)
         # The third match ends at CRLF. The following line belongs only to the fourth.
         ranges = (match_record("编 A汉", "文 x汉 x汉") + match_record("文 x汉 x汉")
                   + match_record("文 x汉 x汉", "last") + match_record("end"))
-        self.assertEqual(json.loads(result.read_text()), [1, 4, [
-            [str(other), 2, 5], [str(other), 3, 5], [str(other), 3, 10], [str(other), 5, 1]], [ranges, 0]])
+        expected = [1, 4, [[str(other), 2, 5], [str(other), 3, 5], [str(other), 3, 10], [str(other), 5, 1]],
+                    [ranges, 0], ["000000000004000000000003", 0]]
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        for source in (("--rg-json", "-"),
+                       ("--grep", "end", "--grep", r"x汉(?:\r\nlast\r\n)?", "--grep", r"A汉\r\n文", "--multiline")):
+            with self.subTest(source=source):
+                self.tty(*source, "--path", ".", "--exclude-path", self.source, payload=payload)
+                self.assertEqual(json.loads(result.read_text()), expected)
+                result.unlink()
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_grep_opens_each_regex_hit_in_real_vim(self):

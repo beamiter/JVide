@@ -12,7 +12,8 @@ g:vimrc_root = g:jvide_root
 # Consume the launcher's fixed-width review records before starting any jobs.
 var hunk_digests = $JVIDE_HUNK_DIGESTS
 var match_ranges = $JVIDE_MATCH_RANGES
-unlet! $JVIDE_HUNK_DIGESTS $JVIDE_MATCH_RANGES
+var match_lengths = $JVIDE_MATCH_LENGTHS
+unlet! $JVIDE_HUNK_DIGESTS $JVIDE_MATCH_RANGES $JVIDE_MATCH_LENGTHS
 
 # The launcher selects this checkout for one editor. Do not force that
 # choice into nested tools, git editors or plugin subprocesses.
@@ -95,7 +96,7 @@ def LocateArgument()
   var path = fnamemodify(argv(i), ':p')
   if !g:JVideOriginalArgument(i, path, start)
     g:jvide_argument_points = {}
-    unlet! g:jvide_search_hits g:jvide_git_hunks g:jvide_match_ranges
+    unlet! g:jvide_search_hits g:jvide_git_hunks g:jvide_match_ranges g:jvide_match_lengths
   elseif expand('%:p') ==# path && has_key(g:jvide_argument_points, string(i))
     var [row, column] = remove(g:jvide_argument_points, string(i))
     cursor(row, column)
@@ -126,15 +127,19 @@ enddef
 # counts and checksums for selecting complete ranges in local previews.
 def g:JVideOpenMatches(hits: list<list<number>>, layout: number, counts: list<number> = [])
   g:jvide_search_hits = hits
-  unlet! g:jvide_git_hunks g:jvide_match_ranges
+  unlet! g:jvide_git_hunks g:jvide_match_ranges g:jvide_match_lengths
   if !empty(counts) && len(counts) == len(hits) && strlen(hunk_digests) == 16 * len(hits)
       && hunk_digests !~# '[^0-9a-f]'
     g:jvide_git_hunks = {counts: counts, digests: hunk_digests}
   elseif empty(counts) && strlen(match_ranges) == 22 * len(hits) && match_ranges !~# '[^0-9a-f]'
     g:jvide_match_ranges = match_ranges
+    if strlen(match_lengths) == 6 * len(hits) && match_lengths !~# '[^0-9a-f]'
+      g:jvide_match_lengths = match_lengths
+    endif
   endif
   hunk_digests = ''
   match_ranges = ''
+  match_lengths = ''
   # A delayed install prompt can otherwise consume review keystrokes.
   # Explicit installation preferences still apply, as does :SimpleCCInstall.
   if !exists('g:simplecc_prompt_install')

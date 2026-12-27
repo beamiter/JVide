@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
+r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
 
     jvide src/app.py:42:8
     jvide --tui src/app.py:42:8
@@ -12,6 +12,8 @@
     git diff --name-only --diff-filter=ACMR -z | jvide -0 --files-from -
     jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
     jvide --grep 'foo.bar(' --fixed-strings --ignore-case
+    jvide --grep TODO --grep FIXME --word-regexp
+    jvide --grep 'begin\r?\nfinish' --multiline
     rg --json 'TODO|FIXME' src | jvide --rg-json -
     jvide --rg-json matches.jsonl --path src --exclude-path src/generated
     jvide --git-changes
@@ -38,6 +40,9 @@ Empty records are skipped. Spaces and duplicate paths are preserved.
 Use :JVideArgs to filter the list and CTRL-L to preview a location.
 Even with --null each path must fit on one line.
 Use --grep for a case-sensitive ripgrep regex in the current directory.
+Repeat --grep to match any pattern in one search. All search options
+apply to every pattern. With --multiline use \n for a line break or
+(?s) to let a dot match line breaks.
 This search follows ripgrep's default ignore rules, skips user config
 and runs for up to 20 seconds. Use --grep=-name for a leading dash.
 Path filters select results without changing which files are searched.
@@ -191,7 +196,7 @@ def rg_positions(data):
     if "bytes" in data["lines"]:
         lines.decode("utf-8")  # Vim may transcode invalid UTF-8, shifting byte columns.
     if not spans:  # Inverted searches (rg -v) select the line as a whole.
-        yield (row, 1), rg_range(lines, row)
+        yield (row, 1), rg_range(lines, row), 0
         return
     # Offsets are relative to the complete multiline event, in bytes.
     # Scan each prefix only once even for thousands of hits on one line.
@@ -218,7 +223,14 @@ def rg_positions(data):
             line_end = len(lines) if boundary < 0 else boundary + 1
             token = rg_range(lines[line_start:line_end], row)
             cached_start = line_start
-        yield (row, start - line_start + 1), token
+        # Narrow selections need a nonempty span on a single line. A byte
+        # regex may end in the middle of a valid UTF-8 character. Preserve
+        # the jump and whole-line review for these hits, with no selection.
+        length = end - start
+        if ((end < len(lines) and lines[end] & 0xc0 == 0x80)
+                or lines.find(b"\r", start, end) >= 0 or lines.find(b"\n", start, end) >= 0):
+            length = 0
+        yield (row, start - line_start + 1), token, length
         previous, previous_end = start, end
 
 
@@ -232,7 +244,7 @@ def read_rg(stream, paths, exclude_paths, source):
     included = tuple(rg_path_key(location(value, literal=True)[0]) for value in paths)
     excluded = tuple(rg_path_key(location(value, literal=True)[0]) for value in exclude_paths)
     # Bound verbose context separately from the arguments retained for Vim.
-    files, ranges = [], []
+    files, ranges, lengths = [], [], []
     previous = path = None
     remaining = 64 * 1024 * 1024
     record_limit = 1024 * 1024
@@ -262,20 +274,23 @@ def read_rg(stream, paths, exclude_paths, source):
                 if path is not None and not path.is_file():
                     raise ValueError("Match requires an existing file relative to the working directory")
             # Filtering should not hide malformed events elsewhere in a saved search.
-            for point, token in rg_positions(data):
+            for point, token, length in rg_positions(data):
                 if path is None:
                     continue
                 if len(files) >= 5000:
                     raise ValueError("More than 5000 locations, narrow the search or use --path")
                 files.append((path, point))
                 ranges.append(token)
+                lengths.append(f"{length:06x}")
         except (KeyError, TypeError, RecursionError) as error:
             raise ValueError(f"{source} line {number}: invalid ripgrep event") from error
         except OSError as error:
             raise ValueError(f"{source} line {number}: {error.strerror}") from error
         except ValueError as error:
             raise ValueError(f"{source} line {number}: {error}") from error
-    return files, "".join(ranges)
+    # Separate environment strings stay below Linux's per-string limit
+    # at 5,000 hits. Both are in the same filtered order as Vim's argv.
+    return files, {"JVIDE_MATCH_RANGES": "".join(ranges), "JVIDE_MATCH_LENGTHS": "".join(lengths)}
 
 
 @contextmanager
@@ -293,24 +308,21 @@ def command_output(command, deadline, env=None):
                 proc.kill()
 
 
-def grep(pattern, fixed, ignore_case, paths, exclude_paths):
+def grep(patterns, options, paths, exclude_paths):
     rg = shutil.which("rg")
     if not rg:
         raise ValueError("--grep needs ripgrep (rg) on PATH")
-    command = [rg, "--no-config", "--json", "--line-number"]
-    if fixed:
-        command.append("--fixed-strings")
-    if ignore_case:
-        command.append("--ignore-case")
+    command = [rg, "--no-config", "--json", "--line-number", *options]
+    command.extend("--regexp=" + pattern for pattern in patterns)
     # Explicitly search the directory even when stdin is a pipe. Do not
     # pass filtered names as operands, which would bypass ignore rules.
-    command.extend(["--regexp=" + pattern, "--", "."])
+    command.extend(["--", "."])
     with command_output(command, monotonic() + 20) as proc:
-        files, ranges = read_rg(proc.stdout, paths, exclude_paths, "--grep")
+        files, metadata = read_rg(proc.stdout, paths, exclude_paths, "--grep")
         status = proc.wait()
         if status and (status != 1 or files):
             raise ValueError("--grep failed or timed out")
-    return files, ranges
+    return files, metadata
 
 
 def git_paths(root, values, option):
@@ -832,12 +844,17 @@ def main():
                          help="read one path or location per line, or use - for stdin (implies --tui)")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
-    sources.add_argument("--grep", metavar="PATTERN",
-                         help="search this directory with ripgrep and open matches (implies --tui)")
+    sources.add_argument("--grep", metavar="PATTERN", action="append",
+                         help="search this directory with ripgrep (repeat for alternatives, implies --tui)")
     sources.add_argument("--git-changes", action="store_true",
                          help="open tracked worktree changes relative to HEAD by default (implies --tui)")
-    parser.add_argument("--fixed-strings", action="store_true", help="treat the --grep pattern as literal text")
-    parser.add_argument("--ignore-case", action="store_true", help="ignore case in --grep")
+    for flag, description in (
+        ("--fixed-strings", "treat --grep patterns as literal text"),
+        ("--ignore-case", "ignore case in --grep"),
+        ("--word-regexp", "match whole words with --grep"),
+        ("--multiline", "allow --grep matches to span lines"),
+    ):
+        parser.add_argument(flag, dest="grep_options", action="append_const", const=flag, help=description)
     index = parser.add_mutually_exclusive_group()
     index.add_argument("--unstaged", action="store_true", help="compare --git-changes against the index")
     index.add_argument("--staged", action="store_true", help="review only changes staged in the index")
@@ -863,9 +880,9 @@ def main():
     search = args.rg_json is not None or args.grep is not None
     if (args.include_path or args.exclude_path) and not (args.git_changes or search):
         parser.error("--path and --exclude-path require --git-changes, --rg-json or --grep")
-    if (args.fixed_strings or args.ignore_case) and args.grep is None:
-        parser.error("--fixed-strings and --ignore-case require --grep")
-    if args.grep == "":
+    if args.grep_options and args.grep is None:
+        parser.error("Search options require --grep")
+    if args.grep and "" in args.grep:
         parser.error("--grep expects a non-empty pattern")
     if args.grep is not None and args.literal:
         parser.error("Use --fixed-strings for a literal --grep pattern")
@@ -885,6 +902,7 @@ def main():
     env = os.environ.copy()
     env.pop("JVIDE_HUNK_DIGESTS", None)
     env.pop("JVIDE_MATCH_RANGES", None)
+    env.pop("JVIDE_MATCH_LENGTHS", None)
     if args.null and args.files_from is None:
         parser.error("--null needs --files-from")
     if args.files_from is not None or args.git_changes or search:
@@ -898,19 +916,21 @@ def main():
                     revision, args.merge_base, args.include_path, args.exclude_path,
                     args.unstaged, args.staged, args.include_untracked)
             elif args.grep is not None:
-                files, env["JVIDE_MATCH_RANGES"] = grep(
-                    args.grep, args.fixed_strings, args.ignore_case, args.include_path, args.exclude_path)
+                files, metadata = grep(
+                    args.grep, args.grep_options or (), args.include_path, args.exclude_path)
             else:
                 with nullcontext(sys.stdin.buffer) if input_source == "-" else open(input_source, "rb") as stream:
                     if args.rg_json is not None:
                         # Keep structured positions separate from colon-suffixed path arguments.
-                        files, env["JVIDE_MATCH_RANGES"] = read_rg(
+                        files, metadata = read_rg(
                             stream, args.include_path, args.exclude_path, "--rg-json")
                     else:
                         args.paths = read_paths(stream, args.null)
-            if search and not files:
-                option = "--grep" if args.grep is not None else "--rg-json"
-                parser.error(f"{option} found no matches")
+            if search:
+                if not files:
+                    option = "--grep" if args.grep is not None else "--rg-json"
+                    parser.error(f"{option} found no matches")
+                env.update(metadata)
         except (OSError, ValueError) as error:
             parser.error(str(error))
     elif not args.paths:
