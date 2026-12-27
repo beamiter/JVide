@@ -25,6 +25,32 @@ set t_u7= t_RV= t_RF= t_RB=
         (home / "list").write_text(f"text:17:2\n{name}:2:4\nother\n{name}:22:4\n")
         return [terminal_drag.ROOT / "utils/jvide", "--files-from", "list"]
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_exported_locations_reopen_repeated_byte_columns_despite_literal_collision(self):
+        name = "审阅 file:7"
+
+        def launch(home):
+            cli = terminal_drag.ROOT / "utils/jvide"
+            (home / name).write_text("hit\n中 hit hit\nend hit\n")
+            (home / (name + ":2:5")).write_text("other\n")
+            points = subprocess.check_output([cli, "--grep", "hit", "--path", name, "--lines", "2:", "-0",
+                                              "--print-locations"], cwd=home)
+            (home / "review").write_bytes(points)
+            return [cli, "-0", "--locations-from", "review"]
+
+        with self.pty.editor("forge", self.setup, launch=launch) as start:
+            self.assertEqual((start["argc"], start["name"], start["line"], start["col"]), (3, name, 2, 5))
+            self.pty.send(" ba")
+            menu = self.pty.wait(lambda s: len(s["args"]) == 3)
+            self.assertEqual([row.split()[-1] for row in menu["args"]], ["2:5", "2:9", "3:5"])
+            self.pty.send("\x1b]a")
+            self.pty.wait(lambda s: s["index"] == 1 and s["line"] == 2 and s["col"] == 9)
+            self.pty.send("]a")
+            self.pty.wait(lambda s: s["index"] == 2 and s["line"] == 3 and s["col"] == 5)
+            self.pty.send(" ba\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual([point[1:] for point in result["exported"]], [[2, 5], [2, 9], [3, 5]])
+
     def test_duplicate_locations_filter_preview_and_visit(self):
         with self.pty.editor("forge", self.setup, launch=self.launch) as start:
             self.assertEqual((start["argc"], start["line"]), (4, 17))
@@ -1317,6 +1343,25 @@ call writefile(['TODO'], 'outside.py')
                 self.pty.wait(lambda s: s["text"] == text)
             self.pty.send("uu")
             self.pty.wait(lambda s: not s["modified"])
+
+    def test_transpose_selected_columns_reselect_inverse_and_undo(self):
+        before = ["甲=apple,猫;003", "乙=β,🍀;end"]
+        setup = self.setup + self.multi + f"\ncall writefile({before!r}, 'table.txt')\n"
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":edit table.txt\r:SimpleMultiSearch [^=,;]\\+\r:SimpleMultiSlice line 2:\r")
+            self.pty.wait(lambda s: s["multi"] == ["apple", "猫", "003", "β", "🍀", "end"])
+            self.pty.send(" xv")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == "甲=apple,β;猫")
+            self.pty.send(" x.")
+            self.pty.wait(lambda s: s["multi"] == ["apple", "β", "猫", "🍀", "003", "end"])
+            self.pty.send(" xV")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == before[0])
+            self.pty.send("G")
+            self.pty.wait(lambda s: s["text"] == before[1])
+            self.pty.send("uG")
+            self.pty.wait(lambda s: s["text"] == "乙=🍀,003;end")
+            self.pty.send("ugg")
+            self.pty.wait(lambda s: not s["modified"] and s["text"] == before[0])
 
     def test_selection_align_end_preserves_unselected_delimiters(self):
         setup = self.setup + self.multi + "\ncall writefile(['a,1,2', 'b,30,400'], 'values.csv')\n"

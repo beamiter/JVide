@@ -112,6 +112,47 @@ class TreePreview(unittest.TestCase):
             self.pty.send("gU")
             self.pty.wait(lambda s: not s["tree_marks"] and s["tree_redo"])
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_location_list_to_tree_to_finder_review_and_quickfix(self):
+        def launch(home):
+            cli = terminal_drag.ROOT / "utils/jvide"
+            (home / "src").mkdir()
+            (home / "src/cart.txt").write_text("cart\nitem 1\nitem 2\n")
+            points = subprocess.check_output([cli, "--grep", "item", "--path", "src/cart.txt",
+                                              "--print-locations"], cwd=home)
+            (home / "points").write_bytes(points)
+            return [cli, "--locations-from", "points"]
+
+        setup = SETUP + """
+let g:watch_arguments = 1
+let g:watch_tree_marks = 1
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd() .. '/src'
+let g:simplefinder_terminal_ui = 1
+runtime plugin/simplefinder.vim
+"""
+        with self.pty.editor("forge", setup, launch=launch) as start:
+            self.assertEqual((start["argc"], start["line"]), (2, 2))
+            self.open_tree()
+            cart = str(self.pty.state.parent / "src/cart.txt")
+            self.pty.send(":VimrcAction simple_tree_replace_args\r")
+            self.pty.wait(lambda s: s["tree_marks"] == [cart])
+            self.pty.send("\x17p:SimpleFinderGrep tem\r")
+            self.pty.wait(lambda s: "5 results" in s["finder_status"] and "searching" not in s["finder_status"])
+            self.pty.send("\x1b[23~\x1bOS")
+            self.pty.wait(lambda s: "2 marked" in s["finder_status"] and "标记复核" in s["finder_status"])
+            self.pty.send("\x1b[23;2~")
+            cleared = self.pty.wait(lambda s: "0 marked" in s["finder_status"])
+            self.assertEqual(cleared["tree_marks"], [cart])
+            self.pty.send("\x1b[20;2~")
+            self.pty.wait(lambda s: "2 marked" in s["finder_status"])
+            self.pty.send("\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 2)
+            self.assertTrue(all(point[0].endswith("cart.txt") for point in result["exported"]))
+            self.assertEqual([point[1:] for point in result["exported"]], [[2, 2], [3, 2]])
+            self.assertEqual(result["tree_marks"], [cart])
+
     def test_finder_marks_to_tree_preserve_review_and_support_independent_undo(self):
         setup = SETUP + """
 let g:watch_tree_marks = 1
