@@ -153,6 +153,25 @@ runtime plugin/simplefinder.vim
             self.assertEqual([point[1:] for point in result["exported"]], [[2, 2], [3, 2]])
             self.assertEqual(result["tree_marks"], [cart])
 
+    def test_argument_filter_uses_mark_intersection_without_changing_arguments(self):
+        setup = SETUP + "\nlet g:watch_arguments = 1\nlet g:watch_tree_marks = 1\n"
+        with self.pty.editor("forge", setup):
+            tree = self.open_tree()
+            self.pty.send(":arglocal\r:%argdelete\r:argadd src/cart.txt src/checkout.txt src/cart.txt\r")
+            self.pty.wait(lambda s: s["argc"] == 3)
+            self.pty.send(":VimrcAction simple_tree_mark_pattern\r^cart\r")
+            marked = self.pty.wait(lambda s: len(s["tree_marks"]) == 1)
+            self.pty.send(":VimrcAction simple_tree_filter_args\r")
+            filtered = self.pty.wait(lambda s: s["tree_filter"] == "args")
+            self.pty.send(":VimrcAction simple_tree_filter_marked_args\r")
+            narrow = self.pty.wait(lambda s: s["tree_filter"] == "args-marked" and "cart.txt" in s["text"])
+            self.pty.send("gF")
+            cleared = self.pty.wait(lambda s: s["tree_filter"] == "")
+            for state in (filtered, narrow, cleared):
+                self.assertEqual(state["tree_marks"], marked["tree_marks"])
+                self.assertEqual((state["origin"], state["argc"], state["listid"]),
+                                 (tree["origin"], 3, marked["listid"]))
+
     def test_finder_marks_to_tree_preserve_review_and_support_independent_undo(self):
         setup = SETUP + """
 let g:watch_tree_marks = 1

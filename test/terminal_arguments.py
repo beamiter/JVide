@@ -500,6 +500,24 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
         (home / "b file.txt").write_text("1\n3\n4\n5\n")
         return command + ["--path", "b file.txt", "--path", "a.txt"]
 
+    def test_saved_git_review_preserves_hunks_and_deletions_without_repository(self):
+        def launch(home):
+            command = self.hunks(home)
+            data = subprocess.check_output([*command, "--print-review"], cwd=home, timeout=10)
+            (home / "review.json").write_bytes(data)
+            (home / ".git").rename(home / "offline")
+            return [command[0], "--review-from", "review.json"]
+
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=launch) as start:
+            self.assertEqual(start["argc"], 3)
+            self.pty.send(" ba\x13")
+            selected = self.pty.wait(lambda s: "跳过 1" in s.get("title", ""))
+            self.assertEqual([row.split()[-1] for row in selected["args"]], ["2–4", "7–7", "1:1"])
+            self.pty.send("\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 2)
+            self.assertEqual([point[1] for point in result["exported"]], [2, 7])
+            self.assertEqual(result["ends"], [4, 7])
+
     def test_git_batch_selects_whole_hunks_skips_deletions_and_preserves_manual_ranges(self):
         with self.pty.editor("forge", self.setup + self.excerpts, launch=self.hunks) as start:
             self.pty.send(" ba\x02")
@@ -1041,6 +1059,32 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    def test_finder_review_moves_follow_focus_and_replay_in_quickfix_order(self):
+        setup = self.setup + """
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+call writefile(['one hit', 'two hit', 'three hit'], 'result.txt')
+"""
+        up, down = "\x1b[1;2A", "\x1b[1;2B"
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleFinderIGrep hit\r")
+            self.pty.wait(lambda s: "3 results" in s["finder_status"] and "searching" not in s["finder_status"])
+            self.pty.send("\x1b[21~\x1bOS")
+            self.pty.wait(lambda s: "标记复核" in s["finder_status"] and "one hit" in s["text"])
+            self.pty.send(down + down)
+            self.pty.wait(lambda s: s["line"] == 6 and "one hit" in s["text"])
+            self.pty.send(up)
+            self.pty.wait(lambda s: s["line"] == 5 and "one hit" in s["text"])
+            self.pty.send("\x1b[20;2~")
+            self.pty.wait(lambda s: "three hit" in s["results"][1])
+            self.pty.send("\x1b[21;2~")
+            self.pty.wait(lambda s: "one hit" in s["results"][1])
+            self.pty.send("\x1bOS\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual([point[1:] for point in result["exported"]], [[2, 5], [1, 5], [3, 7]])
+
     def test_finder_mark_history_restores_empty_review_and_handoff(self):
         setup = self.setup + self.multi + """
 let g:watch_finder = 1
@@ -1343,6 +1387,56 @@ call writefile(['TODO'], 'outside.py')
                 self.pty.wait(lambda s: s["text"] == text)
             self.pty.send("uu")
             self.pty.wait(lambda s: not s["modified"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_saved_search_review_keeps_literal_tilde_and_bom_byte_positions(self):
+        cli = terminal_drag.ROOT / "utils/jvide"
+        for name, ending in (("~审阅 #$[3]:7", "\r"), ("~root", "\r\nend\r\n")):
+            def launch(home):
+                (home / name).write_bytes(("\ufeff中文 id id" + ending).encode())
+                data = subprocess.check_output([cli, "--grep", "id", "--path", name, "--print-review"],
+                                               cwd=home, timeout=10)
+                (home / "review").write_bytes(data)
+                return [cli, "--review-from", "review"]
+
+            with self.subTest(ending=ending), self.pty.editor("forge", self.setup + self.multi, launch=launch,
+                                                             VIMRC_SKIP_PLUGINS="") as start:
+                self.assertEqual((start["argc"], start["col"]), (2, 8))
+                self.pty.send(" ba\x1bOS")
+                self.pty.wait(lambda s: s["multi"] == ["id", "id"])
+                self.pty.send(" xtx_{col}\r")
+                self.pty.wait(lambda s: s["text"] == "中文 x_8 x_11")
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_saved_search_review_sorts_rows_by_selected_column_and_reselects(self):
+        before = ["甲=apple,x10;A", "乙=梨,x2;B", "丙=banana,x02;C"]
+
+        def launch(home):
+            cli = terminal_drag.ROOT / "utils/jvide"
+            (home / "表:1").write_text("\n".join(before) + "\n")
+            data = subprocess.check_output([cli, "--grep", "[^=,;]+", "--path", "表:1", "--print-review"],
+                                           cwd=home, timeout=10)
+            (home / "review.json").write_bytes(data)
+            return [cli, "--review-from", "review.json"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual(start["argc"], 12)
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: len(s["multi"]) == 12)
+            self.pty.send(":SimpleMultiSlice line 2:\r")
+            self.pty.wait(lambda s: s["multi"] == ["apple", "x10", "A", "梨", "x2", "B", "banana", "x02", "C"])
+            self.pty.send(" xb2 natural\r")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == "甲=梨,x2;B")
+            self.pty.send(" x.")
+            self.pty.wait(lambda s: s["multi"] == ["梨", "x2", "B", "banana", "x02", "C", "apple", "x10", "A"])
+            self.pty.send(" xB-2 natural\r")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == before[0])
+            self.pty.send("G")
+            self.pty.wait(lambda s: s["text"] == before[2])
+            self.pty.send("u2G")
+            self.pty.wait(lambda s: s["text"] == "乙=banana,x02;C")
+            self.pty.send("ugg")
+            self.pty.wait(lambda s: not s["modified"] and s["text"] == before[0])
 
     def test_transpose_selected_columns_reselect_inverse_and_undo(self):
         before = ["甲=apple,猫;003", "乙=β,🍀;end"]
