@@ -3555,6 +3555,25 @@ export def CanMarkFilter(): bool
     && !empty(s_filter_hits) && len(s_filter_hits) <= FilterMaxResults()
 enddef
 
+# Never expose or modify this history dictionary. Check the entire snapshot
+# before projecting out directories or using any of its paths.
+def CheckedFilterSnapshot(quiet: bool = false): dict<bool>
+  if !CanMarkFilter()
+    if !quiet
+      echo '[SimpleTree] a completed, saved path filter is required in this tab'
+    endif
+    return {}
+  endif
+  var step = s_filter_history[s_filter_at]
+  if !ValidFilterStep(step)
+    if !quiet
+      echo '[SimpleTree] a filtered path is unavailable or changed type'
+    endif
+    return {}
+  endif
+  return step.paths
+enddef
+
 def PreviousPathFilter(): number
   if !CanMarkFilter()
     return -1
@@ -8828,12 +8847,15 @@ export def YankMarked(register: string = '', absolute: bool = false): bool
     echo '[SimpleTree] no marks'
     return false
   endif
-  var prefix = TreePathPrefix()
-  var paths = CheckedMarkPaths(MarkedPaths(), prefix)
+  return YankPaths(reg, CheckedMarkPaths(MarkedPaths(), TreePathPrefix()), absolute)
+enddef
+
+def YankPaths(reg: string, paths: list<string>, absolute: bool): bool
   if empty(paths)
     return false
   endif
   if !absolute
+    var prefix = TreePathPrefix()
     map(paths, (_, path) => strpart(path, strlen(prefix)))
   endif
   try
@@ -8845,6 +8867,37 @@ export def YankMarked(register: string = '', absolute: bool = false): bool
   endtry
   echo '[SimpleTree] could not write register ' .. reg
   return false
+enddef
+
+def FilterExportPaths(quiet: bool = false, files_only: bool = false): list<string>
+  var snapshot = CheckedFilterSnapshot(quiet)
+  if empty(snapshot)
+    return []
+  endif
+  var prefix = TreePathPrefix()
+  var paths: list<string> = []
+  for [path, file] in items(snapshot)
+    # Some sources, such as quickfix, do not originate in a linewise
+    # path list. Reject names that could not round-trip through one.
+    if MarkListPath(path, prefix, true) !=# path
+      if !quiet
+        echo '[SimpleTree] a filtered path cannot be exported as a single line'
+      endif
+      return []
+    endif
+    if file || !files_only
+      add(paths, path)
+    endif
+  endfor
+  if empty(paths) && !quiet
+    echo '[SimpleTree] no files in the filter'
+  endif
+  return sort(paths)
+enddef
+
+export def YankFilter(register: string = '', absolute: bool = false): bool
+  var reg = PathRegister(register)
+  return reg !=# '' && YankPaths(reg, FilterExportPaths(), absolute)
 enddef
 
 def ImportMarkRows(rows: list<string>, mode: string, absolute_only: bool = false,
@@ -8931,16 +8984,9 @@ export def MarkFilter(mode: string = 'add'): bool
   if index(MARK_FILTER_MODES, op) < 0
     echo '[SimpleTree] choose add, replace, intersect, subtract or xor'
     return false
-  elseif !CanMarkFilter()
-    echo '[SimpleTree] a completed, saved path filter is required in this tab'
-    return false
   endif
-  var step = s_filter_history[s_filter_at]
-  if !ValidFilterStep(step)
-    echo '[SimpleTree] a filtered path is unavailable or changed type'
-    return false
-  endif
-  return ApplyMarkChanges(MarkSetChanges(keys(step.paths), op), step.paths)
+  var snapshot = CheckedFilterSnapshot()
+  return !empty(snapshot) && ApplyMarkChanges(MarkSetChanges(keys(snapshot), op), snapshot)
 enddef
 
 # Callers such as SimpleFinder may have a different root. Require absolute
@@ -9001,7 +9047,11 @@ export def MarkArgs(mode: string = 'add'): bool
   return !empty(rows) && ImportMarkRows(rows, mode, true, true)
 enddef
 
-def FilterRows(rows: list<string>, source: string, marked_only: bool): bool
+def FilterRows(rows: list<string>, source: string, marked_only: bool, require_all: bool = false): bool
+  if source ==# 'paths' && (s_root ==# '' || !WinValid())
+    echo '[SimpleTree] open the tree in this tab first'
+    return false
+  endif
   if empty(rows)
     return false
   endif
@@ -9019,8 +9069,13 @@ def FilterRows(rows: list<string>, source: string, marked_only: bool): bool
   for path in entries
     # Ordinary snapshots can show a directory as a single row. The !
     # form is an intersection of explicit file paths, never subtrees.
-    if (s_hide_dotfiles && strpart(path, strlen(prefix)) =~# '\m\%(^\|/\)\.')
-        || (marked_only && (!IsMarked(path) || (!absolute_files && isdirectory(path))))
+    if s_hide_dotfiles && strpart(path, strlen(prefix)) =~# '\m\%(^\|/\)\.'
+      if require_all
+        echo '[SimpleTree] enable hidden files with H in the tree first'
+        return false
+      endif
+      continue
+    elseif marked_only && (!IsMarked(path) || (!absolute_files && isdirectory(path)))
       continue
     endif
     paths[path] = absolute_files || marked_only || !isdirectory(path)
@@ -9041,11 +9096,11 @@ export def FilterArgs(marked_only: bool = false): bool
 enddef
 
 export def FilterPaths(paths: list<string>, marked_only: bool = false): bool
-  if s_root ==# '' || !WinValid()
-    echo '[SimpleTree] open the tree in this tab first'
-    return false
-  endif
   return FilterRows(paths, 'paths', marked_only)
+enddef
+
+export def FilterAllPaths(paths: list<string>): bool
+  return FilterRows(paths, 'paths', false, true)
 enddef
 
 def RegisterRows(register: string): list<string>
@@ -9289,6 +9344,14 @@ export def GrepMarked(pattern: string = '', literal: bool = false)
   endif
 enddef
 
+def PushFiles(title: string, rows: list<dict<any>>): bool
+  if PushResults(title, rows)
+    echo printf('[SimpleTree] %d files in quickfix', len(rows))
+    return true
+  endif
+  return false
+enddef
+
 export def MarkedQuickfix()
   var rows: list<dict<any>> = []
   for path in MarkedPaths()
@@ -9300,9 +9363,43 @@ export def MarkedQuickfix()
     echo '[SimpleTree] No readable files marked'
     return
   endif
-  if PushResults('SimpleTree marked files', rows)
-    echo printf('[SimpleTree] %d files in quickfix', len(rows))
+  PushFiles('SimpleTree marked files', rows)
+enddef
+
+export def FilteredQuickfix(): bool
+  var files = FilterExportPaths(false, true)
+  if empty(files)
+    return false
   endif
+  var rows: list<dict<any>> = []
+  var created: list<number> = []
+  var published = false
+  try
+    for path in files
+      # Vim may reuse a buffer for a different hard link or symlink.
+      var last = bufnr('$')
+      noautocmd var buf = bufadd(path)
+      if buf > last
+        add(created, buf)
+      endif
+      if buf <= 0 || getbufvar(buf, '&buftype') !=# '' || NormPath(getbufinfo(buf)[0].name) !=# path
+        echo '[SimpleTree] a filtered file belongs to a differently named buffer'
+        return false
+      endif
+      add(rows, {bufnr: buf, lnum: 1, col: 1, text: fnamemodify(path, ':t')})
+    endfor
+    published = PushFiles('SimpleTree filtered files', rows)
+  finally
+    # A leftover buffer for the first link would block a retry of the second.
+    if !published
+      for buf in created
+        if bufexists(buf) && !bufloaded(buf) && !buflisted(buf)
+          execute 'silent! noautocmd bwipeout ' .. buf
+        endif
+      endfor
+    endif
+  endtry
+  return published
 enddef
 
 # Passive, literal text only. Wrap before painting so the native Vim layer
@@ -9490,6 +9587,10 @@ enddef
 # The marked set (<Space>/gm), sorted by path.  A fresh list; [] without marks.
 export def ExternalMarkedPaths(): list<string>
   return MarkedPaths()
+enddef
+
+export def ExternalFilteredPaths(files_only: bool = false): list<string>
+  return FilterExportPaths(true, files_only)
 enddef
 
 # Validate only the rows another picker intends to use. Unrelated marks

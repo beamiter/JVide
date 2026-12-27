@@ -428,6 +428,8 @@ command! -bang -nargs=* SimpleTreeGrepMarked call simpletree#GrepMarked(<q-args>
 nnoremap <silent> <Plug>(simpletree-grep-marked) <Cmd>SimpleTreeGrepMarked<CR>
 command! SimpleTreeMarkedQuickfix call simpletree#MarkedQuickfix()
 command! -bang -nargs=? SimpleTreeYankMarked call simpletree#YankMarked(<q-args>, <bang>0)
+command! SimpleTreeFilteredQuickfix call simpletree#FilteredQuickfix()
+command! -bang -nargs=? SimpleTreeYankFilter call simpletree#YankFilter(<q-args>, <bang>0)
 command! -bang -nargs=? SimpleTreeMarkRegister call simpletree#MarkRegister(<q-args>, <bang>0 ? 'replace' : 'add')
 command! -bang -nargs=1 -complete=file SimpleTreeMarkFile call simpletree#MarkFile(<q-args>, <bang>0 ? 'replace' : 'add')
 command! -nargs=? SimpleTreeMarkIntersectRegister call simpletree#MarkRegister(<q-args>, 'intersect')

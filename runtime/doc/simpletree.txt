@@ -174,7 +174,8 @@ and rebuild all services together.
 :SimpleTreeYankMarked[!] [register]
         Copy all marks in path order to a linewise register. Paths are
         relative to the tree root. Use ! for absolute paths. Hidden files,
-        collapsed children and marked directories are included.
+        collapsed children and marked directories are included. To copy
+        the current filter while keeping marks, see |:SimpleTreeYankFilter|.
 
                                               *:SimpleTreeMarkRegister*
 :SimpleTreeMarkRegister[!] [register]
@@ -302,7 +303,9 @@ simpletree#MarkPaths({paths} [, {mode}])
         Check the comparison result before marking. A failed comparison
         keeps the previous filter. |:SimpleTreeMarkFilter| always uses the
         current snapshot, even after |:SimpleTreeFilterBack|. Changing
-        the source list does not change that snapshot.
+        the source list does not change that snapshot. To export directly
+        without changing marks, use |:SimpleTreeYankFilter| or
+        |:SimpleTreeFilteredQuickfix|.
 
         All saved paths participate, even if an ignore rule or a change
         to hidden-file settings now hides them. An explicit directory
@@ -463,6 +466,13 @@ simpletree#FilterPaths({paths} [, {marked_only}])
         request. The input List stays intact. Pass true for the marked
         subset. All three return a boolean as in |simpletree#FilterArgs()|.
 
+                                             *simpletree#FilterAllPaths()*
+simpletree#FilterAllPaths({paths})
+        Like |simpletree#FilterPaths()|, but reject the entire request if
+        the tree would skip a dotfile or a file in a hidden directory.
+        Press H in the tree to show hidden files first. Duplicate names
+        contribute one path. Ignore rules may still hide rows on screen.
+
                                              *:SimpleTreeFilterMarked*
                                              *:SimpleTreeFilterBookmarks*
 :SimpleTreeFilterMarked
@@ -606,6 +616,45 @@ simpletree#FilterPaths({paths} [, {marked_only}])
         use :SimpleMultiFromQuickfix to select matches with SimpleMulti.
         Lines longer than 4096 bytes, with more than 256 hits or any
         empty match stay navigable and are flagged unsafe for import.
+
+                                              *:SimpleTreeYankFilter*
+                                              *simpletree#YankFilter()*
+:SimpleTreeYankFilter[!] [register]
+simpletree#YankFilter([{register} [, {absolute}]])
+        Copy the current saved filter in path order, one path per line.
+        Use ! for absolute paths, otherwise paths are relative to the tree
+        root. The unnamed register is the default. As in
+        |:SimpleTreeYankMarked|, uppercase letters append. For example,
+        save the full paths in register a for later review >
+          :SimpleTreeYankFilter! a
+          :SimpleTreeClearFilter
+          :SimpleTreeFilterRegister a
+<
+        Includes explicit directories and paths now hidden or collapsed.
+        Directories stand only for themselves. Ancestors shown to reach a
+        match are omitted unless selected explicitly. When reading the
+        register back, |:SimpleTreeFilterRegister| applies the current
+        dotfile setting.
+
+                                              *:SimpleTreeFilteredQuickfix*
+                                              *simpletree#FilteredQuickfix()*
+:SimpleTreeFilteredQuickfix
+simpletree#FilteredQuickfix()
+        Send just the files in the same snapshot to a new quickfix list
+        in path order at line 1, column 1. Use :copen to inspect it.
+        Directories are checked before being skipped. No list is created
+        if there are no files, or if Vim would jump to a different name
+        for the same file. As with |:SimpleTreeMarkedQuickfix|, a new list
+        follows the newest entry and fires User SimpleResultsChanged.
+
+        Both exports require a completed path snapshot in this tab.
+        They use the same checks as |:SimpleTreeMarkFilter|, including
+        |g:simpletree_filter_max_results| and the 4 MiB snapshot budget.
+        Each absolute path must fit on one line of up to 4096 bytes.
+        Missing paths, type changes and invalid names cancel the entire
+        export. The functions return true on success. Failure preserves
+        the current quickfix list and registers. Both operations keep
+        focus, marks, filters and their histories intact.
 
                                                  *:SimpleTreeMarkedQuickfix*
 :SimpleTreeMarkedQuickfix                 *<Plug>(simpletree-marked-quickfix)*
@@ -1589,6 +1638,14 @@ simpletree#ExternalMarkedPaths()
         The marked set (<Space>, gm) as a fresh list sorted by path; [] when
         nothing is marked.  Marks belong to the tree session, not to a tab
         page.
+
+                                        *simpletree#ExternalFilteredPaths()*
+simpletree#ExternalFilteredPaths([{files_only}])
+        Return a fresh, sorted list of absolute paths in the current
+        saved filter, including explicit directories. Pass true to omit
+        directories after checking the entire set as in
+        |:SimpleTreeYankFilter|. Return [] silently if any path fails, or
+        if this tab has no tree or no eligible snapshot.
 
                                         *simpletree#ValidateMarkedFiles()*
 simpletree#ValidateMarkedFiles({paths})

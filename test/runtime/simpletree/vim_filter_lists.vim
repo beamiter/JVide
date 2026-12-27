@@ -111,6 +111,14 @@ g:simpletree_filter_max_results = 3
 SimpleTreeFilterRegister r
 Check('register', [A, B], 3)
 const PICK = [A, B, A, HIDDEN]
+const PRIOR = simpletree#FilterRevision()
+assert_false(simpletree#FilterAllPaths(PICK))
+assert_false(simpletree#FilterAllPaths([A, DIR]))
+assert_equal(PRIOR, simpletree#FilterRevision())
+assert_equal(BEFORE, Snapshot())
+assert_true(simpletree#FilterAllPaths([A, B, A]))
+Check('paths', [A, B], 2)
+assert_equal(BEFORE, Snapshot())
 assert_true(simpletree#FilterPaths(PICK))
 Check('paths', [A, B], 2)
 assert_true(simpletree#FilterPaths(PICK, true))
@@ -159,6 +167,7 @@ assert_match('已标寄存器:2', simpletree#StatusLine())
 normal gF
 assert_equal(1, line('$'))
 tabnew
+assert_false(simpletree#FilterAllPaths([A]))
 assert_false(simpletree#FilterPaths([A]))
 assert_false(simpletree#FilterRegister('r'))
 assert_false(simpletree#FilterFile(LIST))
