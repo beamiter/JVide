@@ -108,6 +108,9 @@ towards the cap. No extra keys are installed.
 Interactive replace, template, insert and append show a read-only popup
 with the first g:simplemulti_preview_lines source lines (default 4, maximum
 12, zero disables). Passing text directly skips the prompt and the preview.
+On long lines the preview keeps the selected spans and nearby context.
+If these excerpts together exceed 1 MiB the prompt omits the popup.
+Confirmation always applies the edit to the original, complete lines.
 
                                                         *:SimpleMultiFilter*
 :SimpleMultiFilter[!] {pattern}

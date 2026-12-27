@@ -2352,7 +2352,8 @@ Git 树筛选读取树根下的磁盘状态，包含未跟踪文件，忽略未�
 ={text}= 是当前选区原文，垂直光标处为空。={n}= 按文件顺序从 1 计数，
 ={n:位数:起点:步长}= 可以指定数字格式。用 ={{= 和 =}}= 输入字面花括号。
 模板至少包含一个字段，限单行 4,096 字节，展开后合计最多 16 MiB。
-超大样本会省略实时预览，确认时仍会校验全部选区。
+长行预览只截取选区和附近的文字。样本合计超过 1 MiB 时省略实时预览，
+确认时仍会校验全部选区并在完整原文上编辑。
 
 *** 批量调整数字和按字段排序
 
@@ -3748,6 +3749,15 @@ VIMRC_SKIP_UPDATE_CHECK=1 vim -Nu .vimrc -n -i NONE -es \
 
 #+begin_src sh
 vim -Nu NONE -n -i NONE -es -S test/navigation_benchmark.vim
+#+end_src
+
+单独测量长行上的模板预览时，脚本在 3 MB 中文前缀后选中 =cart=，模拟输入
+=id_{n:2}_{text}= 并确认。预热一次后取 7 轮中位数。=total_median_ms= 包含预览准备、
+逐键输入和应用编辑，不含选区创建。=prompt_median_ms= 只计提示框中的输入和预览。
+可将环境变量 =MULTI_RUNTIME= 设为支持模板的旧版 =runtime= 目录进行对照。
+
+#+begin_src sh
+vim -Nu NONE -n -i NONE -es -S test/template_benchmark.vim
 #+end_src
 
 比较文件查询时，脚本在临时目录创建 50,000 个文件，使用 4 个线程并返回前

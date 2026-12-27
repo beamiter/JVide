@@ -1414,7 +1414,8 @@ enddef
 
 # Assemble each affected line once in buffer order. This also fixes the
 # order for register distribution when selection wrapped past the last line.
-def Plan(items: list<dict<any>>, kind: string, values: list<string>): list<dict<any>>
+def Plan(items: list<dict<any>>, kind: string, values: list<string>,
+    sources: dict<string> = {}): list<dict<any>>
   var rows: list<dict<any>> = []
   # The prompt preview and the final edit use the same variants. Build
   # them once per plan, even when a line contains hundreds of matches.
@@ -1430,7 +1431,7 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>): list<dict<
   var i = 0
   while i < len(items)
     var lnum = items[i].lnum
-    var before = getline(lnum)
+    var before = empty(sources) ? getline(lnum) : sources[lnum]
     var size = strlen(before)
     var text = before
     var base = 0
@@ -1647,7 +1648,8 @@ export def SelectionTexts(): list<string>
 enddef
 
 # A line can carry hundreds of matches. Copy it once for the whole run.
-def SelectedText(ordered: list<dict<any>>, cursors: bool = false): list<string>
+def SelectedText(ordered: list<dict<any>>, cursors: bool = false,
+    sources: dict<string> = {}): list<string>
   var rows: list<string> = []
   var lnum = 0
   var text = ''
@@ -1659,7 +1661,7 @@ def SelectedText(ordered: list<dict<any>>, cursors: bool = false): list<string>
     endif
     if lnum != item.lnum
       lnum = item.lnum
-      text = getline(lnum)
+      text = empty(sources) ? getline(lnum) : sources[lnum]
       first = 1
       limit = 8193
     endif
@@ -1708,7 +1710,10 @@ enddef
 # Compile a single row of literal parts and reusable slots. A counter
 # holds only its current state, even for thousands of selections.
 def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
-    report: bool = false): list<dict<any>>
+    sources: dict<string> = {}): list<dict<any>>
+  # Only the interactive preview passes excerpts. Confirmation always
+  # reads the complete buffer and reports validation errors.
+  var report = empty(sources)
   var pattern = input[0]
   var size = strlen(pattern)
   if size > 4096
@@ -1768,7 +1773,7 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
   if !report && (minimum > 1024 * 1024 || len(parts) * len(ordered) > 8192)
     return []
   endif
-  var originals = empty(texts) ? [] : SelectedText(ordered, true)
+  var originals = empty(texts) ? [] : SelectedText(ordered, true, sources)
   var values: list<string> = []
   var remaining = TEMPLATE_BYTES
   for i in range(len(ordered))
@@ -1789,7 +1794,7 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
     endif
     add(values, replacement)
   endfor
-  return Plan(ordered, 'replace', values)
+  return Plan(ordered, 'replace', values, sources)
 enddef
 
 export def Template(pattern: string = ''): bool
@@ -1804,7 +1809,7 @@ export def Template(pattern: string = ''): bool
       return false
     endif
   endif
-  var rows = TemplatePlan(FileOrder(state.items), 'template', [value], true)
+  var rows = TemplatePlan(FileOrder(state.items), 'template', [value])
   if empty(rows)
     return false
   endif

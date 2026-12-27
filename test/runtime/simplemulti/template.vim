@@ -192,6 +192,41 @@ assert_false(simplemulti#Template(repeat('中', 1364) .. 'xy{n}'))
 assert_equal(tick, b:changedtick)
 assert_true(simplemulti#Template(repeat('中', 1364) .. 'x{n}'))
 assert_equal(repeat('中', 1364) .. 'x1', getline(1))
+
+# A prompt may work on local excerpts. The original byte offsets must
+# survive Unicode clipping at both ends and remain valid for undo.
+enew!
+var prefix = repeat("中e\u0301", 3000)
+var suffix = repeat('😀', 2500)
+var start = strlen(prefix) + 1
+setline(1, [prefix .. 'one two' .. suffix, 'end'])
+&l:undolevels = &l:undolevels
+assert_true(simplemulti#SelectRanges([{lnum: 1, col: start, length: 3},
+  {lnum: 1, col: start + 4, length: 3}, {lnum: 2, col: 1, length: 3}]))
+g:simplemulti_preview_lines = 2
+preview = []
+autocmd CmdlineLeave * Capture()
+feedkeys(":SimpleMultiTemplate\<CR>{n}{text}\<CR>", 'xt')
+assert_equal(4, len(preview))
+assert_match('….*one two.*…', get(preview, 0, ''))
+assert_match('….*1one 2two.*…', get(preview, 1, ''))
+assert_equal('2 + 3end', get(preview, 3, ''))
+assert_equal([prefix .. '1one 2two' .. suffix, '3end'], getline(1, '$'))
+silent undo
+assert_equal([prefix .. 'one two' .. suffix, 'end'], getline(1, '$'))
+
+# Two distant edits need more than the sample budget. Confirmation still
+# changes both, with no partial preview or truncated text in between.
+enew!
+var gap = repeat('a', 1024 * 1024)
+setline(1, 'X' .. gap .. 'Y')
+assert_true(simplemulti#SelectRanges([{lnum: 1, col: 1, length: 1},
+  {lnum: 1, col: strlen(gap) + 2, length: 1}]))
+preview = []
+feedkeys(":SimpleMultiTemplate\<CR>{n}\<CR>", 'xt')
+autocmd! CmdlineLeave
+assert_equal([], preview)
+assert_true(getline(1) ==# '1' .. gap .. '2')
 assert_equal('keep', getreg('"'))
 assert_equal('original', @/)
 

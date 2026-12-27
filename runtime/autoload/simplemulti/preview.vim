@@ -41,7 +41,7 @@ def Draw()
     Close()
     return
   endif
-  var rows = prompt.Plan(prompt.sample, prompt.kind, [getcmdline()])
+  var rows = prompt.Plan(prompt.sample, prompt.kind, [getcmdline()], prompt.sources)
   if empty(rows)
     Close()
     return
@@ -92,21 +92,49 @@ export def Prompt(kind: string, state: dict<any>, items: list<dict<any>>, Plan: 
   if !has('popupwin') || limit < 1 || !empty(prompt)
     return input(label)
   endif
-  # Bound work per keystroke to a sample of entire source lines.
+  # Save the sampled lines once per prompt. Keep every edit on each line
+  # and enough context for Snippet() even at maximum popup width. Cropping
+  # distant text here avoids walking a long UTF-8 prefix on every key.
   var sample: list<dict<any>> = []
-  var lnum = 0
-  for item in sort(copy(items), (a, b) => a.lnum == b.lnum ? a.col - b.col : a.lnum - b.lnum)
-    if item.lnum != lnum
-      if limit == 0
-        break
+  var sources: dict<string> = {}
+  var remaining = 1024 * 1024
+  var ordered = sort(copy(items), (a, b) => a.lnum == b.lnum ? a.col - b.col : a.lnum - b.lnum)
+  var i = 0
+  while i < len(ordered) && limit > 0
+    var first = ordered[i]
+    var text = getline(first.lnum)
+    var base = 0
+    if first.col > 8193
+      # Count back from the selection in a bounded window. Discard its
+      # potentially partial first character and keep composing marks with
+      # their base. If there is too little context, keep the full prefix.
+      var start = first.col - 1 - 8192
+      var left = strpart(text, start, 8192)
+      var count = strchars(left, true)
+      if count > 128
+        base = start + byteidx(left, count - 128)
+        text = strpart(text, base)
       endif
-      limit -= 1
-      lnum = item.lnum
     endif
-    add(sample, item)
-  endfor
+    while i < len(ordered) && ordered[i].lnum == first.lnum
+      var item = ordered[i]
+      add(sample, base == 0 ? item : {lnum: item.lnum, col: item.col - base, length: item.length})
+      i += 1
+    endwhile
+    var last = sample[-1]
+    var endcol = last.col - 1 + last.length
+    if strlen(text) - endcol > 8192
+      text = strpart(text, 0, endcol) .. strcharpart(strpart(text, endcol), 0, 128, true)
+    endif
+    remaining -= strlen(text)
+    if remaining < 0
+      return input(label)
+    endif
+    sources[first.lnum] = text
+    limit -= 1
+  endwhile
   prompt = {buf: bufnr(), win: win_getid(), tick: b:changedtick,
-    state: state, kind: kind, items: items, sample: sample, Plan: Plan}
+    state: state, kind: kind, items: items, sample: sample, sources: sources, Plan: Plan}
   var answer = ""
   try
     augroup SimpleMultiPreview
