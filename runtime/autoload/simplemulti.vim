@@ -819,20 +819,32 @@ def SingleLinePattern(pattern: string): bool
   # A branch that needs buffer context could silently disappear from a
   # disjunction in a line-by-line search. Refuse common buffer-only atoms.
   var atoms = substitute(pattern, '\\\\', '', 'g')
-  if atoms =~# '\m\\[n_]' || atoms =~# '\m\\%\%([V''^$]\|#\%(=\)\@!\|[<>]\=\d\+l\)'
+  var position = '%\%([V''^$]\|#\%(=\)\@!\|[<>]\=\d\+l\)'
+  var invalid = atoms =~# '\m\\[n_]' || atoms =~# ('\m\\' .. position)
+  if !invalid && stridx(atoms, '\v') >= 0
+    # In very magic mode a position starts with % rather than \%.
+    for part in split(atoms, '\\[mMV]')
+      var start = stridx(part, '\v')
+      if start >= 0 && strpart(part, start) =~# ('\m' .. position)
+        invalid = true
+        break
+      endif
+    endfor
+  endif
+  if invalid
     echo '[SimpleMulti] Use a single-line pattern without buffer-position atoms'
     return false
   endif
   return true
 enddef
 
-def SearchFlags(query: string): string
+def SearchFlags(query: string, smart: bool = true): string
   var pattern = query
   # matchstrpos() always starts in magic mode and leaves 'smartcase' to us.
   # Keep a user-specified engine selector at byte zero (E1281).
   var flags = &magic ? '' : '\M'
   # An escaped directive such as \V or \Z is not an uppercase search term.
-  if &ignorecase && &smartcase
+  if smart && &ignorecase && &smartcase
     var plain = substitute(pattern, '\\.', '', 'g')
     if plain !=# tolower(plain)
       flags ..= '\C'
@@ -1332,14 +1344,14 @@ def AdditionOverflows(value: number, step: number): bool
     || (step < 0 && value < v:numbermin - step)
 enddef
 
-def NumberState(): dict<any>
+def EditableState(): dict<any>
   var state = LiveState(bufnr())
   return empty(state) || !&l:modifiable || &l:readonly || &undolevels < 0
     || len(state.items) > MaximumSelections() ? {} : state
 enddef
 
 export def Number(args: string = ''): bool
-  var state = NumberState()
+  var state = EditableState()
   if empty(state)
     return false
   endif
@@ -1381,7 +1393,7 @@ def AdjustedText(text: string, value: number): string
 enddef
 
 export def Adjust(delta: string = ''): bool
-  var state = NumberState()
+  var state = EditableState()
   if empty(state)
     return false
   endif
@@ -1807,6 +1819,89 @@ export def Transform(kind: string): bool
     return false
   endif
   Apply(state, 'replace', result)
+  return true
+enddef
+
+# Keep the fields as data, never as an Ex command. A backslash and the
+# character after it form a pair, so only an unescaped delimiter ends a field.
+def SubstituteArgs(args: string): list<string>
+  if args !~# '\m^[/#@]' || args =~# '\m[\r\n]'
+    return []
+  endif
+  var delimiter = args[0]
+  var field = '\(\%([^' .. delimiter .. '\\]\|\\.\)*\)' .. delimiter
+  var parts = matchlist(args, '\m\C^' .. delimiter .. field .. field .. '\([giI]*\)$')
+  if empty(parts) || parts[1] ==# '' || parts[3] !~# '\m^\%(g\=[iI]\=\|[iI]g\)$'
+    return []
+  endif
+  var pattern = substitute(parts[1], '\\' .. delimiter, delimiter, 'g')
+  var replacement = substitute(parts[2], '\\' .. delimiter, delimiter, 'g')
+  # substitute() evaluates an expression for a leading \=. It also turns
+  # \r and \n into control characters. Keep literal \\r and \\n usable.
+  if stridx(replacement, '\=') == 0 || substitute(replacement, '\\\\', '', 'g') =~# '\m\\[rn]'
+    return []
+  endif
+  return [pattern, replacement, parts[3]]
+enddef
+
+export def Substitute(args: string): bool
+  var state = EditableState()
+  if empty(state)
+    return false
+  endif
+  var parts = SubstituteArgs(args)
+  if empty(parts)
+    echo '[SimpleMulti] Expected /pattern/replacement/[giI] without expressions or line breaks'
+    return false
+  endif
+  var [query, replacement, flags] = parts
+  if !SingleLinePattern(query)
+    return false
+  endif
+  var ordered = FileOrder(state.items)
+  var values = SelectedText(ordered)
+  if empty(values)
+    echo '[SimpleMulti] Substitute requires text selections'
+    return false
+  endif
+  var pattern = SearchFlags(query, flags !~# '[iI]')
+  var saved_case = &ignorecase
+  var ignore = flags =~# 'i' ? true : flags =~# 'I' ? false : saved_case
+  var global = flags =~# 'g' ? 'g' : ''
+  # Work on detached strings so ^, $, captures and the first match are
+  # local to each selection. Validate the entire batch before editing.
+  var converted: dict<string> = {}
+  try
+    # Set only the default for substitute(). Vim can then distinguish
+    # explicit \C and \c atoms from literal text inside a character class.
+    if ignore != saved_case
+      noautocmd &ignorecase = ignore
+    endif
+    for i in range(len(values))
+      var text = values[i]
+      if !has_key(converted, text)
+        var result = substitute(text, pattern, replacement, global)
+        if result =~# '\m[\r\n]'
+          echo '[SimpleMulti] Use single-line text'
+          return false
+        endif
+        converted[text] = result
+      endif
+      values[i] = converted[text]
+    endfor
+  catch /^Vim/
+    echo '[SimpleMulti] ' .. v:exception
+    return false
+  finally
+    if ignore != saved_case
+      noautocmd &ignorecase = saved_case
+    endif
+  endtry
+  var rows = Plan(ordered, 'replace', values)
+  if empty(rows)
+    return false
+  endif
+  ApplyRows(rows)
   return true
 enddef
 

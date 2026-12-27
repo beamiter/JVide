@@ -11,6 +11,7 @@
 *:SimpleMultiAbove*            Add a cursor above.
 *:SimpleMultiBelow*            Add a cursor below.
 *:SimpleMultiReplace* [!] [text]   Replace all selections. ! keeps case.
+|:SimpleMultiSubstitute|       Substitute within each selection.
 *:SimpleMultiInsert* [text]    Insert before all selections/cursors.
 *:SimpleMultiAppend* [text]    Append after all selections/cursors.
 *:SimpleMultiDelete*           Delete all selections.
@@ -52,6 +53,33 @@ replacement is used as typed. Omit the text to preview the substitutions
 before confirming. If all matches already have the requested spelling,
 the ! form leaves the selections active. Without ! the replacement is
 always literal.
+
+                                                     *:SimpleMultiSubstitute*
+:SimpleMultiSubstitute /{pattern}/{replacement}/[flags]
+    Run |substitute()| separately on each text selection. Anchors, captures
+    and the first match are local to that selection, even for two selections
+    on one line. Text outside the selections stays untouched. Example >
+        :SimpleMultiSearch api_\w\+
+        :SimpleMultiSubstitute /^api_\(.*\)$/client_\1/
+<
+    This turns api_get and api_put into client_get and client_put. In the
+    replacement, & means the full match and \1 through \9 refer to capture
+    groups. See |sub-replace-special|. An empty replacement deletes matches.
+    Use g for every match in each selection. For example, after selecting
+    several URLs, change every occurrence of /v1/ within them with >
+        :SimpleMultiSubstitute #/v1/#/v2/#g
+<
+    Use /, # or @ as the delimiter. Escape it with a backslash inside a
+    field and include the closing delimiter. The pattern must be nonempty.
+    The single-line pattern and case rules are those of |:SimpleMultiSearch|.
+    Add i for case-insensitive matching or I for case-sensitive matching.
+    Explicit case atoms in the pattern still apply.
+
+    Expression replacements (\=), line breaks, insertion-only cursors and
+    unsupported flags are rejected. Invalid input or a result identical to
+    the original leaves the selections active. A successful edit clears
+    them. Press |u| once to undo the entire batch. The function
+    simplemulti#Substitute('/pattern/replacement/g') returns true on change.
 
 Vertical cursors retain their display column across tabs and short lines;
 edits on a line shorter than that column are clamped to its end.
