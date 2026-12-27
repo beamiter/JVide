@@ -215,6 +215,12 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                                                        *:SimpleFinderMarkRedo*
 :SimpleFinderMarkRedo        Reapply the last undone grep mark change.
 
+                                                       *:SimpleFinderMarkTree*
+:SimpleFinderMarkTree[!]     Add files from marked grep rows to SimpleTree.
+                             With ! replace the tree marks. The tree must
+                             already be open in this tab. See
+                             |simplefinder-tree-marks|.
+
                                                           *:SimpleFinderMarks*
 :SimpleFinderMarks           Fuzzy-find marks: this buffer's a-z first, then
                              the file marks A-Z and 0-9. Rows show the mark,
@@ -543,6 +549,8 @@ Multi-select and quickfix/location lists~
   <Tab>           toggle mark on the current result, then move down
   <S-Tab>         toggle mark, then move up
   <F4>            review marked grep rows or return to the search
+  <F5>            add marked grep files to the open tree
+  <S-F5>          replace the tree marks with those files
   <F9>            mark matching lines in the focused file or buffer
   <F10>           mark matching lines across all current results
   <S-F9>          undo one grep mark change
@@ -603,6 +611,30 @@ Press <F4> or <Esc> to return to your original result and scroll position.
 Removed marks stay removed. Editing the query or changing search options
 returns to the normal search automatically. Changing a path glob clears
 the marks as usual. <C-c> closes the panel directly.
+
+                                                      *simplefinder-tree-marks*
+Sending grep marks to SimpleTree~
+With SimpleTree open in the same tab, mark rows in Grep, IGrep or
+GrepBuffers. Press <F5> to add their files to the tree marks, or
+Shift-F5 to replace the entire tree selection. These keys also work in
+|simplefinder-review|. Each absolute path is sent once, including files
+hidden by the current query. With no marks, the tree stays unchanged.
+
+Wait for the current search to finish. All paths must be readable local
+files below the tree root. Unnamed, renamed or stale buffer results,
+missing files and remote workspaces (including projections) prevent
+the whole transfer. Unsaved edits already present at the time of a
+GrepBuffers search are fine if the file exists on disk.
+
+The panel keeps its focus, cursor, query, review and marks. Quickfix
+and registers stay untouched. Use |:SimpleTreeMarkUndo| to undo a tree
+change. Finder has its own independent |simplefinder-mark-history|.
+
+Existing mappings take precedence. Map |:SimpleFinderMarkTree| or its
+! form if your terminal uses these keys. From a focused grep panel,
+simplefinder#MarkTree() adds files and simplefinder#MarkTree(1) replaces
+the tree marks. Both return true when |simpletree#MarkPaths()| accepts
+the batch, including when the tree already has those marks.
 
                                                    *simplefinder-mark-history*
 Undoing grep marks~

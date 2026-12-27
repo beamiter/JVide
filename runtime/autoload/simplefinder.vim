@@ -73,6 +73,7 @@ var s_grep_mark_hint = ''
 var s_grep_clear_hint = ''
 var s_mark_undo_key = false
 var s_mark_redo_key = false
+var s_mark_tree_hint = ''
 var s_panel_globs: list<string> = []  # newest first, signed +include or !exclude
 var s_files_globs: list<any> = []     # snapshot while cycling through other lists
 
@@ -2083,6 +2084,10 @@ def PanelRender()
       help = (terminal ? ' Shift-F9 撤销 ' : ' Shift-F9 undo ') .. help
     endif
   endif
+  if s_mark_tree_hint !=# '' && !empty(s_mark_order) && s_notice ==# '' && s_error ==# ''
+      && empty(s_remote_workspace) && exists('*simpletree#MarkPaths')
+    help = s_mark_tree_hint .. help
+  endif
   add(lines, TruncDisplay(help, width))
 
   setbufvar(s_panel_bufnr, '&modifiable', 1)
@@ -3395,6 +3400,20 @@ def SetupGrepMarkKeys()
   # Some terminals report shifted function keys as F21/F22.
   s_mark_undo_key = SetupMarkKey('<S-F9>', '<Cmd>SimpleFinderMarkUndo<CR>', grep, '<F21>')
   s_mark_redo_key = SetupMarkKey('<S-F10>', '<Cmd>SimpleFinderMarkRedo<CR>', grep, '<F22>')
+  s_mark_tree_hint = ''
+  if SetupMarkKey('<F5>', '<Cmd>SimpleFinderMarkTree<CR>', grep)
+    s_mark_tree_hint = terminal ? ' F5 树追加 ' : ' F5 tree+ '
+  endif
+  if SetupMarkKey('<S-F5>', '<Cmd>SimpleFinderMarkTree!<CR>', grep, '<F17>')
+    s_mark_tree_hint ..= terminal ? ' Shift-F5 树替换 ' : ' Shift-F5 replace '
+  endif
+enddef
+
+export def MarkTree(replace: bool = false): bool
+  if win_getid() != s_panel_winid || bufnr() != s_panel_bufnr || !GrepPanel()
+    return false
+  endif
+  return PanelHandleKey(0, replace ? "\<S-F5>" : "\<F5>")
 enddef
 
 export def MarkHistory(redo: bool)
@@ -3834,6 +3853,13 @@ def PanelHandleKey(winid: number, key: string): bool
     return true
   endif
 
+  if k ==# "\<F5>" || k ==# "\<S-F5>"
+    var sent = SendMarksToTree(k ==# "\<S-F5>")
+    if sent && had_notice
+      PanelRender()
+    endif
+    return sent
+  endif
   if k ==# "\<S-F9>" || k ==# "\<S-F10>"
     ReplayMarks(k ==# "\<S-F10>")
     return true
@@ -5436,6 +5462,75 @@ def ValidGrepBuffers(rows: list<dict<any>>): bool
     endif
   endfor
   return true
+enddef
+
+# Resolve a complete set before touching the tree. Never derive a path
+# from the current working directory or a truncated display string.
+def MarkedFiles(rows: list<dict<any>>): list<string>
+  var paths: list<string> = []
+  var seen: dict<bool> = {}
+  for row in rows
+    var path = ''
+    if s_mode ==# 'list'
+      # :file may rename a buffer without changing its text revision.
+      path = get(row, '_simplefinder_live_path', '')
+      if path ==# ''
+        return []
+      endif
+      if !has_key(seen, path)
+        var info = getbufinfo(row.bufnr)
+        if empty(info) || info[0].name !=# path || !LocalTextBuffer(row.bufnr)
+          return []
+        endif
+      endif
+    else
+      # The daemon returns paths relative to the query's pinned root.
+      # In particular a leading ~ in such a filename is literal.
+      if row.path ==# '' || row.path =~# '\m^/\|^\a[[:alnum:]+.-]*://' || s_project_root ==# ''
+        return []
+      endif
+      path = s_project_root .. '/' .. row.path
+    endif
+    if !has_key(seen, path)
+      if LocalMutationPath(path) ==# '' || getftype(path) !=# 'file' || !filereadable(path)
+        return []
+      endif
+      seen[path] = true
+      add(paths, path)
+    endif
+  endfor
+  return paths
+enddef
+
+def SendMarksToTree(replace: bool): bool
+  if s_error !=# ''
+    return false
+  elseif GrepBusy()
+    s_notice = 'Wait for the search before marking tree files.'
+  elseif empty(s_mark_order)
+    s_notice = 'Mark rows with Tab before sending files to the tree.'
+  elseif !empty(s_remote_workspace) || !LocalProject()
+    s_notice = 'Tree marks require a local workspace.'
+  elseif !exists('*simpletree#MarkPaths')
+    # Never load or open a tree to satisfy this action.
+    s_notice = 'Open a current version of SimpleTree in this tab.'
+  else
+    var rows = SelectedRows()
+    if !ValidGrepBuffers(rows)
+      return false
+    endif
+    var paths = MarkedFiles(rows)
+    if empty(paths) || len(rows) != len(s_mark_order)
+      s_notice = 'Expected named, unchanged local files. Search again.'
+    elseif call('simpletree#MarkPaths', [paths, replace ? 'replace' : 'add'])
+      # Only SimpleTree changed. Leave the panel and its preview untouched.
+      return true
+    else
+      s_notice = 'Check the open SimpleTree root and mark limits.'
+    endif
+  endif
+  PanelRender()
+  return false
 enddef
 
 def ToggleGrepMarks(file_only: bool)
@@ -7504,7 +7599,8 @@ export def GrepBuffers(pattern: string, literal: bool = false)
             endif
             var excerpt = BufferMatchExcerpt(text, at)
             add(rows, {bufnr: buf, changedtick: info.changedtick, lnum: first, col: at + 1,
-              _simplefinder_live_bytes: strlen(text), spans: BufferSpans(text, pattern, literal),
+              _simplefinder_live_path: info.name, _simplefinder_live_bytes: strlen(text),
+              spans: BufferSpans(text, pattern, literal),
               text: excerpt, display: printf('%s:%d  %s', label, first, excerpt)})
           endif
           first += 1
