@@ -2,7 +2,7 @@ vim9script
 
 import '../workbench/inspector_card.vim' as Card
 import '../core/terminal_location.vim' as Location
-import './git_hunk.vim' as Hunk
+import './review_range.vim' as Hunk
 
 export const HINTS = ['Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  Enter 打开  F1',
   'Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  F1', 'Ctrl-L 预览  Ctrl-D 标记  F1',
@@ -14,9 +14,9 @@ export const EXCERPTS = ['Ctrl-L 预览 Ctrl-Y 复制 Ctrl-Q 导出 Ctrl-K 位�
   'Ctrl-L 预览  Ctrl-Y 复制  Ctrl-Q 导出  F1', 'Ctrl-Y 复制  Ctrl-Q 导出  F1'] + MARKED
 export const SCOPED = ['Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  ^U 清空  F1',
   'Ctrl-L 预览  Ctrl-Q 导出  ^U 清空  F1', 'Ctrl-L 预览  ^U 清空  F1', '^U 清空  F1', 'F1']
-export const GIT_HINTS = ['Ctrl-L 预览 Ctrl-S 选块 Ctrl-D 标记 Ctrl-Q 导出 F1',
+export const REVIEW_HINTS = ['Ctrl-L 预览 Ctrl-S 选块 Ctrl-O 上下文 Ctrl-Q 导出 F1',
   'Ctrl-L 预览 Ctrl-S 选块 Ctrl-Q 导出 F1', 'Ctrl-L 预览 Ctrl-S 选块 F1']
-export const GIT_MARKED = ['Ctrl-L 预览 Ctrl-S 选块 Ctrl-Y 复制 Ctrl-Q 导出 F1',
+export const REVIEW_MARKED = ['Ctrl-S 选块 Ctrl-O 上下文 Ctrl-Y 复制 Ctrl-Q 导出 F1',
   'Ctrl-S 选块 Ctrl-Y 复制 Ctrl-Q 导出 F1', 'Ctrl-S 选块 Ctrl-Y 复制 F1']
 const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-D 标记或取消当前项',
   'Ctrl-F 仅看此文件或返回', 'Ctrl-R 仅看标记项或返回', 'Ctrl-U 清除全部筛选',
@@ -30,8 +30,9 @@ export const GUIDE = SELECTION + ACTIONS
 const EXCERPT_ACTIONS = ['V 选行后 Ctrl-L 带回整段',
   'Ctrl-Y 复制全部标记为 Markdown', '含隐藏标记，最多 32 段、1 MiB'] + ACTIONS
 export const LOCAL_GUIDE = SELECTION + EXCERPT_ACTIONS
-export const GIT_GUIDE = SELECTION + ['Ctrl-S 批量选中筛选出的改动块',
-  '跳过纯删除，保留手选范围', '每次最多 32 个文件', 'H 在预览中选中整个 Git 改动块'] + EXCERPT_ACTIONS
+export const REVIEW_GUIDE = SELECTION + ['Ctrl-S 批选改动块或匹配行',
+  'Ctrl-O 批选并带上前后文', '跳过纯删除，保留手选范围', '每次最多 32 个文件',
+  'H 在预览中选中整块', '复制时合并连续重叠的批选范围'] + EXCERPT_ACTIONS
 
 # A file may be visible at several positions (e.g. --tabs a:2 a:50).
 # The argument index belongs to the window, not the buffer. A window
@@ -74,6 +75,7 @@ export def Rows(files: list<string>): list<dict<any>>
   var pending = arglistid() == 0 ? get(g:, 'jvide_argument_points', {}) : {}
   var hits = Matches()
   var git = get(g:, 'jvide_git_hunks', {})
+  var ranges = get(g:, 'jvide_match_ranges', '')
   var start = empty(pending) && empty(hits) ? 0 : index(v:argv, '--') + 1
   for i in range(len(files))
     var file = files[i]
@@ -87,6 +89,16 @@ export def Rows(files: list<string>): list<dict<any>>
         pos.hunk = [hits[i][0], count]
         pos.hunk_digest = strpart(git.digests, i * 16, 16)
         label ..= count == 0 ? ' 纯删' : printf(' %d行', count)
+      elseif i < len(hits) && !empty(ranges)
+        # Ripgrep records are a six-digit hex line count followed by
+        # sixteen digest digits. Keep the exact hit column for navigation.
+        var count = str2nr(strpart(ranges, i * 22, 6), 16)
+        pos.hunk = [hits[i][0], count]
+        pos.hunk_digest = strpart(ranges, i * 22 + 6, 16)
+        pos.match_column = hits[i][1]
+        if count > 1
+          label ..= printf(' %d行', count)
+        endif
       endif
     endif
     var point = get(pos, 'point', [])
@@ -175,7 +187,7 @@ enddef
 
 # Stage only coordinates and checksums. Validate every target, one file at
 # a time, before changing any mark. Explicit preview picks take precedence.
-export def SelectHunks(menu: dict<any>): string
+export def SelectHunks(menu: dict<any>, context: number): string
   var targets: list<dict<any>> = []
   var deletions: list<dict<any>> = []
   for row in menu.rows
@@ -185,28 +197,37 @@ export def SelectHunks(menu: dict<any>): string
   endfor
   var groups = Groups(targets)
   if empty(groups)
-    return empty(deletions) ? '没有待选的改动块' : '纯删除，无可选行'
+    return empty(deletions) ? '没有待选的代码块' : '纯删除，无可选行'
   elseif len(groups) > 32
     return '最多选 32 个文件，请先筛选'
   endif
   var picks: list<dict<any>> = []
   for [path, indexes] in items(groups)
-    var source = Hunk.Read(path)
+    var source = Hunk.Read(path, has_key(targets[indexes[0]].pos, 'match_column'))
     if !empty(source.error)
       return printf('参数 %d %s', targets[indexes[0]].index + 1, source.error)
     endif
     var digest = sha256(join(source.lines, "\n"))
+    var checked: dict<bool> = {}
     for i in indexes
       var row = targets[i]
       var [first, count] = row.pos.hunk
-      var error = Hunk.Check(source.lines, first, count, row.pos.hunk_digest)
-      if !empty(error)
-        return printf('参数 %d %s', row.index + 1, error)
+      # A line can contain thousands of separate matches. Check it once
+      # but still reject inconsistent records from a different snapshot.
+      var key = printf('%d:%d:%s', first, count, row.pos.hunk_digest)
+      if !has_key(checked, key)
+        var error = Hunk.Check(source.lines, first, count, row.pos.hunk_digest, has_key(row.pos, 'match_column'))
+        if !empty(error)
+          return printf('参数 %d %s', row.index + 1, error)
+        endif
+        checked[key] = true
       endif
-      var last = first + count - 1
+      var last = min([len(source.lines), first + count - 1 + context])
+      first = max([1, first - context])
+      var column = context == 0 ? get(row.pos, 'match_column', 0) : 0
       add(picks, {row: row, first: first, last: last, digest: digest,
-        start: max([1, match(source.lines[first - 1], '\S') + 1]),
-        end: max([1, match(source.lines[last - 1], '\S') + 1])})
+        start: column > 0 ? column : max([1, match(source.lines[first - 1], '\S') + 1]),
+        end: column > 0 && first == last ? column : max([1, match(source.lines[last - 1], '\S') + 1])})
     endfor
   endfor
   for pick in picks
@@ -332,10 +353,27 @@ export def CopyMarked(menu: dict<any>): string
     return '仅支持本地直连终端'
   elseif menu.marked == 0
     return '请先按 Ctrl-D 标记'
-  elseif menu.marked > 32
-    return '最多复制 32 段'
   endif
-  var rows = Marked(menu)
+  # Merge only consecutive, overlapping automatic ranges from the same
+  # snapshot. Manual picks, distinct occurrences in :args and exported
+  # addresses are independent. Do not mutate the menu's shared rows.
+  var rows: list<dict<any>> = []
+  for row in Marked(menu)
+    var [first, last] = Bounds(row)
+    if row.batch && !empty(rows)
+      var prior = rows[-1]
+      if prior.batch && prior.name ==# row.name && prior.digest ==# row.digest
+          && prior.first <= first && first <= prior.last
+        prior.last = max([prior.last, last])
+        continue
+      endif
+    endif
+    if len(rows) >= 32
+      return '最多复制 32 段'
+    endif
+    add(rows, {name: row.name, index: row.index, batch: row.batch, digest: row.digest,
+      first: first, last: last})
+  endfor
   var parts = repeat([''], len(rows))
   var size = len(rows) - 1
   for [path, indexes] in items(Groups(rows))
@@ -350,11 +388,10 @@ export def CopyMarked(menu: dict<any>): string
       if !empty(row.digest) && empty(digest)
         digest = sha256(join(snapshot.lines, "\n"))
       endif
-      var [first, last] = Bounds(row)
-      if first < 1 || last > len(snapshot.lines) || (!empty(row.digest) && digest !=# row.digest)
+      if row.first < 1 || row.last > len(snapshot.lines) || (!empty(row.digest) && digest !=# row.digest)
         return printf('参数 %d 已变化，请重新预览', row.index + 1)
       endif
-      parts[i] = Location.Markdown(path, snapshot.lines, first, last)
+      parts[i] = Location.Markdown(path, snapshot.lines, row.first, row.last)
       size += strlen(parts[i])
       if size > 1024 * 1024
         return '复制内容超过 1 MiB'

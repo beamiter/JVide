@@ -52,7 +52,7 @@ export def Guide(menu: dict<any>): list<string>
   if has_key(menu, 'saved')
     return menu.line ? ADDRESS_GUIDE : FIND_GUIDE
   elseif !empty(menu.hunk_error)
-    return ['Esc    返回原位置', 'H      重试选中改动块', 'V      切换手动选行',
+    return ['Esc    返回原位置', 'H      重试选中整块', 'V      切换手动选行',
       '[ ]    上个或下个文件', '/      在预览中查找', ':      定位到行和字节列']
   endif
   var extra: list<string> = []
@@ -64,7 +64,7 @@ export def Guide(menu: dict<any>): list<string>
   endif
   if menu.local_terminal
     if !empty(get(menu.browse, 'hunk', []))
-      add(extra, 'H      选中当前 Git 改动块')
+      add(extra, get(menu.browse, 'match_column', 0) > 0 ? 'H      选中当前匹配的所有行' : 'H      选中当前 Git 改动块')
     endif
     if menu.anchor > 0
       extend(extra, ['y      复制选中的整行', 'j/k ↑↓ 调整选区终点', 'o      切换选区端点',

@@ -502,6 +502,52 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
             self.assertEqual(exported["ends"], [2, 5, 1, 4])
             self.assertEqual((exported["qfidx"], exported["copied"]), (3, "original"))
 
+    def test_git_context_clips_both_ends_combines_overlap_and_keeps_export_rows(self):
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=self.hunks) as start:
+            self.pty.send(" ba")
+            menu = self.pty.wait(lambda s: "Ctrl-O 上下文" in s.get("title", ""))
+            self.click_title(menu, "上下文")
+            selected = self.pty.wait(lambda s: "跳过 1" in s.get("title", ""))
+            self.assertEqual([r.split()[-1] for r in selected["args"]], ["1–7", "4–7", "1:1"])
+            self.pty.send("\x19")
+            copied = self.pty.wait(lambda s: "已复制 1 段" in s.get("title", ""))
+            self.assertEqual(copied["copied"].count("  二字"), 1)
+            self.assertIn("a.txt:1-7", copied["copied"])
+            self.pty.send("\t\x11")
+            exported = self.pty.wait(lambda s: len(s["exported"]) == 2)
+            self.assertEqual(exported["exported"], [["a.txt", 1, 1], ["a.txt", 4, 1]])
+            self.assertEqual((exported["ends"], exported["qfidx"]), ([7, 7], 2))
+            self.assertEqual(exported["pending"], start["pending"])
+
+    def test_untracked_review_with_custom_context_preserves_hidden_marks(self):
+        def launch(home):
+            self.changes(home)
+            (home / "new.py").write_bytes("第一行\r\nlast".encode())
+            return [terminal_drag.ROOT / "utils/jvide", "--git-changes", "--include-untracked",
+                    "--path", "a.txt", "--path", "new.py"]
+
+        setup = self.setup + self.excerpts + "let g:jvide_review_context = 1\n"
+        with self.pty.editor("ember", setup, launch=launch):
+            self.pty.send(" banew\x13\x15a.txt\x0f\x19")
+            copied = self.pty.wait(lambda s: "已复制 3 段" in s.get("title", ""))
+            self.assertEqual([r.split()[-1] for r in copied["args"]], ["1–3", "4–5"])
+            self.assertIn("new.py:1-2", copied["copied"])
+            self.assertIn("第一行\nlast\n", copied["copied"])
+            self.pty.send("\x13\x0b")
+            exact = self.pty.wait(lambda s: len(s["local"]) == 3)
+            self.assertEqual(exact["localends"], [2, 5, 2])
+
+    def test_invalid_context_leaves_marks_intact_and_allows_exact_retry(self):
+        setup = self.setup + self.excerpts + "let g:jvide_review_context = 'five'\n"
+        with self.pty.editor("forge", setup, launch=self.hunks):
+            self.pty.send(" ba\x04\x0f\x19\x11")
+            blocked = self.pty.wait(lambda s: "jvide_review_context" in s.get("title", ""))
+            self.assertEqual((blocked["copied"], blocked["exported"]), ("original", []))
+            self.assertEqual([r.startswith("*") for r in blocked["args"]], [True, False, False])
+            self.pty.send("\x13\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 2)
+            self.assertEqual(result["ends"], [4, 7])
+
     def test_git_batch_rechecks_loaded_files_and_handles_only_deletions(self):
         with self.pty.editor("frost", self.setup + self.excerpts, launch=self.hunks):
             self.pty.send(" bab file\x13\x11\x19")
@@ -694,6 +740,84 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
             self.pty.send("\x0c:2:2\r\r")
             result = self.pty.wait(lambda s: not s["popups"])
             self.assertEqual((result["index"], result["line"], result["col"]), (1, 2, 2))
+
+    @staticmethod
+    def multiline(home):
+        (home / "hits.txt").write_bytes("head\r\n编 A汉\r\n文 x汉 x汉\r\nend".encode())
+        payload = subprocess.check_output(["rg", "--no-config", "--json", "-U", "-C1",
+                                           r"A汉\r?\n文|x汉(?:\r?\n)?", "hits.txt"], cwd=home, timeout=10)
+        (home / "hits.json").write_bytes(payload)
+        return [terminal_drag.ROOT / "utils/jvide", "--rg-json", "hits.json"]
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_rg_multiline_and_duplicate_hits_share_excerpts_but_keep_addresses(self):
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=self.multiline) as start:
+            self.pty.send(" ba\x0cHo")
+            preview = self.pty.wait(lambda s: "选行 2–3" in s.get("peek_title", "") and "2:5" in s["peek_title"])
+            self.assertEqual(preview["marked"], "A")
+            self.pty.send("\x1b\x1b\x13\x19")
+            copied = self.pty.wait(lambda s: "已复制 1 段" in s.get("title", ""))
+            self.assertEqual([r.split()[-1] for r in copied["args"]], ["2–3", "3–3", "3–3"])
+            self.assertEqual(copied["copied"], "`hits.txt:2-3`\n\n```\n编 A汉\n文 x汉 x汉\n```\n")
+            self.pty.send("\t\t\x0c")
+            last = self.pty.wait(lambda s: "选行 3–3" in s.get("peek_title", ""))
+            self.assertIn("3:10", last["peek_title"])
+            self.pty.send("\x1b\x1b\x0f\x11")
+            exported = self.pty.wait(lambda s: len(s["exported"]) == 3)
+            self.assertEqual(exported["exported"], [["hits.txt", 1, 1]] * 3)
+            self.assertEqual((exported["ends"], exported["qfidx"]), ([4] * 3, 3))
+            self.assertEqual(exported["pending"], start["pending"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_rg_mixed_line_endings_validate_without_rewriting_source(self):
+        original = b"one\r\ntwo\nlast"
+
+        def launch(home):
+            (home / "mixed.txt").write_bytes(original)
+            payload = subprocess.check_output(["rg", "--no-config", "--json", "-U", r"one\r?\ntwo", "mixed.txt"],
+                                              cwd=home, timeout=10)
+            (home / "hits.json").write_bytes(payload)
+            return [terminal_drag.ROOT / "utils/jvide", "--rg-json", "hits.json"]
+
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=launch):
+            self.pty.send(" ba\x13\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 1)
+            self.assertEqual(result["ends"], [2])
+            self.assertEqual((self.pty.state.parent / "mixed.txt").read_bytes(), original)
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_rg_copy_limit_applies_after_merging_automatic_ranges(self):
+        def launch(home):
+            (home / "many.txt").write_text("x" * 5000)
+            payload = subprocess.check_output(["rg", "--no-config", "--json", "x", "many.txt"],
+                                              cwd=home, timeout=10)
+            (home / "hits.json").write_bytes(payload)
+            return [terminal_drag.ROOT / "utils/jvide", "--rg-json", "hits.json"]
+
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=launch) as start:
+            self.assertEqual(start["argc"], 5000)
+            self.pty.send(" ba\x13\x19")
+            copied = self.pty.wait(lambda s: "已复制 1 段" in s.get("title", ""))
+            self.assertEqual(copied["copied"].count("x" * 5000), 1)
+            self.assertTrue(all(r.startswith("*") for r in copied["args"]))
+            self.assertEqual(copied["pending"], start["pending"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_rg_stale_match_aborts_preview_batch_copy_and_export(self):
+        def launch(home):
+            command = self.multiline(home)
+            path = home / "hits.txt"
+            path.write_bytes(path.read_bytes().replace(b"x", b"z"))
+            return command
+
+        with self.pty.editor("anvil", self.setup + self.excerpts, launch=launch):
+            self.pty.send(" ba\x04\x0f\x19\x11")
+            blocked = self.pty.wait(lambda s: "参数 1 匹配行已变化" in s.get("title", ""))
+            self.assertEqual((blocked["copied"], blocked["exported"]), ("original", []))
+            self.assertEqual([r.startswith("*") for r in blocked["args"]], [True, False, False])
+            self.pty.send("\x1b\x0cHM")
+            failed = self.pty.wait(lambda s: "匹配行已变化" in s.get("peek_title", ""))
+            self.assertEqual(failed["copied"], "original")
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
     def test_rg_hits_survive_native_visits_and_do_not_leak_into_local_lists(self):

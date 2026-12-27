@@ -17,6 +17,11 @@ HOSTS = ("forge", "anvil", "ember", "frost", "aether")
 PROFILE_INIT = "execute 'source ' . fnameescape($JTERM_VIM9_VIMRC)"
 
 
+def match_record(*lines):
+    text = "\n".join(lines) + "\n"
+    return f"{len(lines):06x}" + hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 class Launcher(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="jvide-launch-")
@@ -46,7 +51,7 @@ class Launcher(unittest.TestCase):
         path.write_text("""#!/usr/bin/env python3
 import os, sys, json
 env = {k:os.getenv(k) for k in ('JTERM_VIM9_VIMRC','VIMINIT','JVIDE_OPEN_AT')}
-env.update((k,v) for k,v in os.environ.items() if k.startswith(('JTERM_VIM9_', 'JTERM_JVIDE_', 'JVIDE_HUNK_DIGESTS')))
+env.update((k,v) for k,v in os.environ.items() if k.startswith(('JTERM_VIM9_', 'JTERM_JVIDE_', 'JVIDE_')))
 print(json.dumps([sys.argv, os.getcwd(), env]))
 """)
         path.chmod(0o700)
@@ -270,7 +275,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.invoke("--files-from", paths, "-0", ok=False)
 
     def test_rg_json_preserves_order_literal_names_and_inverted_lines(self):
-        self.env["JVIDE_HUNK_DIGESTS"] = "stale"
+        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale")
         paths = self.home / "matches.jsonl"
         literal = self.cwd / "+quit:2"
         literal.write_text("中文 x\n")
@@ -287,6 +292,8 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.env.update(JVIDE_HOST="frost", JTERM_VIM9_ADDR="old")
         argv, _, env = self.invoke("--rg-json", paths, "--tabs")
         self.assertNotIn("JVIDE_HUNK_DIGESTS", env)
+        self.assertEqual(env["JVIDE_MATCH_RANGES"],
+                         match_record("中文 x") + match_record("one") + match_record("中文 x"))
         self.assertEqual(argv[4:], ["-p", "+call JVideOpenMatches([[1,8],[1,1],[1,8]], 1)", "--",
                                     str(literal), str(self.source), str(literal)])
         self.assertEqual(env["JTERM_VIM9_AUTO_GUI"], "0")
@@ -295,6 +302,17 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                       ("--doctor",), ("--at", "1:1"), ("more",)):
             with self.subTest(flags=flags):
                 self.invoke("--rg-json", paths, *flags, ok=False)
+
+    def test_rg_json_carries_ranges_for_5000_hits_on_one_unterminated_line(self):
+        paths = self.home / "matches.jsonl"
+        line = "x" * 5000
+        self.source.write_text(line)
+        data = {"path": {"text": self.source.name}, "line_number": 1, "lines": {"text": line},
+                "submatches": [{"start": i, "end": i + 1, "match": {"text": "x"}} for i in range(5000)]}
+        paths.write_text(json.dumps({"type": "match", "data": data}))
+        argv, _, env = self.invoke("--rg-json", paths)
+        self.assertEqual(len(argv[6:]), 5000)
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record(line) * 5000)
 
     def test_rg_json_checks_every_event_before_launching(self):
         paths = self.cwd / "matches.jsonl"
@@ -305,6 +323,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                 "submatches": [span]}
         good = json.dumps({"type": "match", "data": data}) + "\n"
         for invalid in ({"line_number": None}, {"line_number": True}, {"line_number": 2147483648},
+                        {"line_number": 2147483647, "lines": {"text": "one\ntwo\n"}, "submatches": []},
                         {"path": {"text": "gone"}}, {"path": {"text": "."}}, {"path": {"text": "a\nb"}},
                         {"lines": {"bytes": "!!!!"}}, {"submatches": None}, {"submatches": [None]},
                         {"submatches": [dict(span, start=-1)]}, {"submatches": [dict(span, end=9)]},
@@ -427,6 +446,78 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.env["PATH"] = str(self.bin)
         self.assertIn("Git on PATH", self.invoke("--git-changes", ok=False))
 
+    def test_git_include_untracked_appends_only_nonignored_regular_text(self):
+        root = self.cwd.rename(self.cwd.with_name("root [1]*"))
+        self.cwd = root
+        self.source = root / self.source.name
+        self.git("init", "-q")
+        (root / ".gitignore").write_text("*.log\ngenerated/\n")
+        (root / ".git/info/exclude").write_text("local.txt\n")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "base")
+        self.source.write_text("one\ntracked\n")
+        self.cwd = root / "sub dir"
+        self.cwd.mkdir()
+        (self.cwd / "generated").mkdir()
+        for name in ("skip.log", "generated/file", "local.txt"):
+            (self.cwd / name).write_text("ignored\n")
+        (self.cwd / "binary").write_bytes(b"looks like text\n" * 5000 + b"\0")
+        (self.cwd / "invalid").write_bytes(b"partial UTF-8 \xe4")
+        (self.cwd / "link").symlink_to(self.source)
+        (self.cwd / "empty").touch()
+        os.mkfifo(self.cwd / "pipe")
+        flags = ("--git-changes", "--include-untracked")
+        self.assertIn("no text changes", self.invoke(*flags, "--path", ".", ok=False))
+        new = self.cwd / '-新 "file" \\ | $(touch BAD) # [1]:20'
+        new.write_bytes("\ufeff中文\r\n\r\n\ufeff终".encode())
+        first = root / "+quit"
+        first.write_text("\n")
+        self.env.update(GIT_DIR="../.git", GIT_WORK_TREE="..")
+        before = self.git("ls-files", "--stage", "--", str(root))
+        digests = "".join(hashlib.sha256(text.encode()).hexdigest()[:16]
+                          for text in ("tracked\n", "\n", "中文\n\n\ufeff终\n"))
+        for extra in ((), ("--unstaged",), ("--base", "HEAD", "--merge-base")):
+            with self.subTest(extra=extra):
+                argv, cwd, env = self.invoke(*flags, *extra)
+                self.assertEqual(cwd, str(self.cwd))
+                self.assertEqual(argv[4:], ["+call JVideOpenMatches([[2,1],[1,1],[1,1]], 0, [1,1,3])",
+                                            "--", str(self.source), str(first), str(new)])
+                self.assertEqual(env["JVIDE_HUNK_DIGESTS"], digests)
+        self.assertEqual(self.git("ls-files", "--stage", "--", str(root)), before)
+        self.git("config", "core.quotePath", "false")
+        argv, _, _ = self.invoke(*flags, "--path", first, "--path", ".", "--path=" + new.name,
+                                 "--exclude-path", first)
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0, [3])", "--", str(new)])
+        self.assertIn("no text changes", self.invoke(*flags, "--path", new, "--exclude-path", ".", ok=False))
+
+    def test_git_include_untracked_streams_utf8_and_crlf_across_blocks_before_first_commit(self):
+        self.git("init", "-q")
+        flags = ("--git-changes", "--include-untracked")
+        # A CR/LF pair and a UTF-8 character each straddle a read boundary.
+        content = b"x" * 65535 + b"\r\n" + b"y" * 65535 + "终\n".encode()
+        self.source.write_bytes(content)
+        self.assertIn("no tracked text", self.invoke("--git-changes", ok=False))
+        argv, _, env = self.invoke(*flags)
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0, [2])", "--", str(self.source)])
+        self.assertEqual(env["JVIDE_HUNK_DIGESTS"], hashlib.sha256(content.replace(b"\r\n", b"\n")).hexdigest()[:16])
+        (self.cwd / "bad\nname").write_text("cannot open")
+        self.assertIn("one line", self.invoke(*flags, ok=False))
+        self.assertEqual(self.invoke(*flags, "--path", self.source)[0], argv)
+
+    def test_git_include_untracked_read_limit_applies_across_selected_files(self):
+        self.git("init", "-q")
+        large = self.cwd / "large"
+        with large.open("wb") as stream:
+            block = b"x" * 1024 * 1024
+            for _ in range(32):
+                stream.write(block)
+        os.link(large, self.cwd / "other")
+        flags = ("--git-changes", "--include-untracked")
+        self.assertIn("64 MiB", self.invoke(*flags, ok=False))
+        self.assertEqual(self.invoke(*flags, "--exclude-path", self.source)[0][5:],
+                         ["--", str(large), str(self.cwd / "other")])
+        self.assertEqual(self.invoke(*flags, "--path", self.source)[0][5:], ["--", str(self.source)])
+
     def test_git_unstaged_skips_unmerged_paths_even_with_a_stage_two_patch(self):
         root = self.cwd.rename(self.cwd.with_name("work tree [1]:*"))
         self.cwd = root
@@ -477,6 +568,9 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.git("commit", "-qm", "initial")
         many.write_text("".join(f"{i}{' changed' if i % 2 else ''}\n" for i in range(10002)))
         self.assertIn("5000", self.invoke("--git-changes", ok=False))
+        many.write_text(many.read_text().removesuffix(" changed\n") + "\n")
+        (self.cwd / "new").write_text("one more\n")
+        self.assertIn("5000", self.invoke("--git-changes", "--include-untracked", ok=False))
         self.source.write_text("one\nonly this\n")
         self.assertEqual(self.invoke("--git-changes", "--path", self.source)[0][5:], ["--", str(self.source)])
         self.assertEqual(self.invoke("--git-changes", "--exclude-path", many)[0][5:], ["--", str(self.source)])
@@ -530,12 +624,14 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             for value in ("", "../sibling", self.home, "outside", "outside/file", "line\nbreak"):
                 with self.subTest(option=option, value=value):
                     self.invoke("--git-changes", "--path", ".", option, value, ok=False)
-        self.env["JVIDE_HUNK_DIGESTS"] = "stale"
+        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale")
         for flags in (("--tui",), ("--here",), ("--host", "forge"), ("--files-from", self.source)):
             with self.subTest(flags=flags):
-                for extra in (("--path", "."), ("--exclude-path", "."), ("--unstaged",)):
+                for extra in (("--path", "."), ("--exclude-path", "."), ("--unstaged",), ("--include-untracked",)):
                     self.assertIn("require --git-changes", self.invoke(*flags, *extra, ok=False))
-                self.assertNotIn("JVIDE_HUNK_DIGESTS", self.invoke(*flags)[2])
+                env = self.invoke(*flags)[2]
+                self.assertNotIn("JVIDE_HUNK_DIGESTS", env)
+                self.assertNotIn("JVIDE_MATCH_RANGES", env)
         for flags in (("--base", "HEAD"), ("--merge-base",), ("--merge-base", "--base", "HEAD")):
             self.assertIn("error: --unstaged", self.invoke("--git-changes", "--unstaged", *flags, ok=False))
 
@@ -545,8 +641,9 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.git("add", "--all")
         self.git("commit", "-qm", "initial")
         self.source.write_bytes("\ufeff中文\r\n\r\n  新\t \r\nsame\r\n\ufeff终".encode())
-        self.env["JVIDE_HUNK_DIGESTS"] = "stale"
+        self.env.update(JVIDE_HUNK_DIGESTS="stale", JVIDE_MATCH_RANGES="stale")
         argv, _, env = self.invoke("--git-changes", "--path", self.source)
+        self.assertNotIn("JVIDE_MATCH_RANGES", env)
         self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1],[5,1]], 0, [3,1])",
                                     "--", str(self.source), str(self.source)])
         expected = "".join(hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -721,29 +818,40 @@ autocmd VimEnter * ++nested call Record()
                                          2 if layout == ["--tabs"] else 1])
                 self.assertEqual(meta, [{"counts": [2, 0], "digests": digests[:16] + digests[-16:]}, 0])
                 result.unlink()
+        new = self.cwd / "untracked:7"
+        new.write_bytes("\ufeff新行\r\n第二行".encode())
+        self.tty("--git-changes", "--unstaged", "--include-untracked", "--path", new)
+        state, meta = map(json.loads, result.read_text().splitlines())
+        self.assertEqual(state, [[[str(new), [1, 1]]], [[1, 1]], 1, 1])
+        digest = hashlib.sha256("新行\n第二行\n".encode()).hexdigest()[:16]
+        self.assertEqual(meta, [{"counts": [2], "digests": digest}, 0])
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for the end-to-end JSON test")
     def test_rg_json_pipe_restores_keyboard_and_opens_each_multiline_hit_in_real_vim(self):
         result, other = self.real_vim()
-        other.write_text("context\n编 A汉\n文 x汉 x汉\nlast\n")
+        other.write_text("context\r\n编 A汉\r\n文 x汉 x汉\r\nlast\r\nend\r\n")
         payload = subprocess.check_output(["rg", "--no-config", "--json", "-U", "-C1",
-                                           r"A汉\n文|x汉", other.name], cwd=self.cwd, timeout=10)
+                                           r"A汉\r\n文|x汉(?:\r\nlast\r\n)?|end", other.name], cwd=self.cwd, timeout=10)
         (self.home / ".vimrc.local").write_text(r"""
 set noswapfile viminfo=
 function! Record() abort
   let states = []
-  for cmd in ['', 'next', 'next']
+  for cmd in [''] + repeat(['next'], argc() - 1)
     execute cmd
     call add(states, [expand('%:p'), line('.'), col('.')])
   endfor
-  call writefile([json_encode([has('ttyin'), argc(), states])], $RESULT)
+  let ranges = [get(g:, 'jvide_match_ranges', ''), exists('$JVIDE_MATCH_RANGES')]
+  call writefile([json_encode([has('ttyin'), argc(), states, ranges])], $RESULT)
   qall!
 endfunction
 autocmd VimEnter * ++nested call Record()
 """)
         self.tty("--rg-json", "-", payload=payload)
-        self.assertEqual(json.loads(result.read_text()), [1, 3, [
-            [str(other), 2, 5], [str(other), 3, 5], [str(other), 3, 10]]])
+        # The third match ends at CRLF. The following line belongs only to the fourth.
+        ranges = (match_record("编 A汉", "文 x汉 x汉") + match_record("文 x汉 x汉")
+                  + match_record("文 x汉 x汉", "last") + match_record("end"))
+        self.assertEqual(json.loads(result.read_text()), [1, 4, [
+            [str(other), 2, 5], [str(other), 3, 5], [str(other), 3, 10], [str(other), 5, 1]], [ranges, 0]])
 
     def real_vim(self):
         target = shutil.which(os.getenv("VIM9_TEST_VIM") or "vim")

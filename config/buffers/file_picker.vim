@@ -111,8 +111,8 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
       ? ['Ctrl-L 预览  Ctrl-Y 复制  Ctrl-Q 导出  ^U 清空  F1', 'Ctrl-Y 复制  ^U 清空  F1'] + Args.SCOPED
       : Args.SCOPED
   endif
-  if menu.args && menu.git
-    menu.hints = (menu.marked > 0 ? Args.GIT_MARKED : Args.GIT_HINTS) + menu.hints
+  if menu.args && menu.review
+    menu.hints = (menu.marked > 0 ? Args.REVIEW_MARKED : Args.REVIEW_HINTS) + menu.hints
     if get(menu, 'skipped', 0) > 0
       menu.name ..= printf(' · 跳过 %d 纯删', remove(menu, 'skipped'))
     endif
@@ -228,6 +228,7 @@ def Preview(menu: dict<any>, id: number, at: number, previous: number = 0): numb
     if has_key(row.pos, 'hunk')
       browse.hunk = row.pos.hunk
       browse.hunk_digest = row.pos.hunk_digest
+      browse.match_column = get(row.pos, 'match_column', 0)
     endif
     browse.digest = row.digest
     browse.key = string(row.index)
@@ -301,9 +302,11 @@ def Activate(menu: dict<any>, id: number, action: string)
       return
     endif
     Update(id, menu, 1, row)
-  elseif action ==# 'Ctrl-S'
-    if menu.args && menu.git && Active(menu, id, row)
-      var error = Args.SelectHunks(menu)
+  elseif action ==# 'Ctrl-S' || action ==# 'Ctrl-O'
+    if menu.args && menu.review && Active(menu, id, row)
+      var context = action ==# 'Ctrl-O' ? get(g:, 'jvide_review_context', 3) : 0
+      var error = type(context) != v:t_number || context < 0 || context > 20000
+        ? 'g:jvide_review_context 需为 0–20000 的整数' : Args.SelectHunks(menu, context)
       if !empty(error)
         menu.blocked = error
         Notice(menu, id, error)
@@ -344,6 +347,7 @@ def Activate(menu: dict<any>, id: number, action: string)
 enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
+  "\<C-O>": 'Ctrl-O',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y',
   "\<C-Q>": 'Ctrl-Q', "\<CR>": 'Enter', "\<kEnter>": 'Enter', "\<C-D>": 'Ctrl-D', "\<C-U>": '^U',
   "\<C-L>": 'Ctrl-L', "\<C-V>": 'Ctrl-V', "\<C-X>": 'Ctrl-X', "\<C-T>": 'Ctrl-T'}
@@ -384,14 +388,14 @@ def Show(menu: dict<any>, at: number)
   menu.controls = [['Ctrl-L', ' 预览'], ['Enter', menu.args ? ' 打开' : ' 重开'], ['^U', ' 清空']]
   if menu.args
     menu.local = g:VimrcLocalTerminal()
-    menu.git = menu.local && has_key(menu.all[0].pos, 'hunk')
-    menu.help = !menu.local ? Args.GUIDE : menu.git ? Args.GIT_GUIDE : Args.LOCAL_GUIDE
+    menu.review = menu.local && indexof(menu.all, (_, row) => has_key(row.pos, 'hunk')) >= 0
+    menu.help = !menu.local ? Args.GUIDE : menu.review ? Args.REVIEW_GUIDE : Args.LOCAL_GUIDE
     menu.marked = 0
     menu.file = ''
     menu.only_marked = false
     extend(menu.controls, [['Ctrl-Q', ' 导出'], ['Ctrl-K', ' 位置列表'], ['Ctrl-D', ' 标记'], ['Ctrl-Y', ' 复制']])
-    if menu.git
-      add(menu.controls, ['Ctrl-S', ' 选块'])
+    if menu.review
+      extend(menu.controls, [['Ctrl-S', ' 选块'], ['Ctrl-O', ' 上下文']])
     endif
   endif
   var id = popup_menu([''], {filter: function(Handle, [menu]), mapping: false, drag: false, wrap: false})

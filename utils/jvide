@@ -12,6 +12,7 @@
     git diff --name-only --diff-filter=ACMR -z | jvide -0 --files-from -
     rg --json 'TODO|FIXME' src | jvide --rg-json -
     jvide --git-changes
+    jvide --git-changes --include-untracked --path src
     jvide --git-changes --unstaged --path src --exclude-path src/generated
     jvide --git-changes --base HEAD~1
     jvide --git-changes --base origin/master --merge-base
@@ -41,8 +42,11 @@ including staged edits. Deletions point to a surviving adjacent line.
 The default base is HEAD, or the empty tree before the first commit.
 Use --base REV for a commit, branch or tag. Add --merge-base to start
 at the common ancestor of HEAD and REV. Both compare to the worktree.
-Use --unstaged to compare the index to the worktree, skipping untracked
-files and unresolved conflicts. Omit --base and --merge-base in this mode.
+Use --unstaged to compare the index to the worktree, skipping unresolved
+conflicts. Omit --base and --merge-base in this mode.
+Add --include-untracked to any comparison to append non-ignored new
+UTF-8 text files as whole-file hunks. Empty files and symlinks are
+skipped. The untracked scan has a separate 64 MiB read limit.
 Repeat --path to include literal files or directories and --exclude-path
 to omit them. Exclusions win, even when the same path is included.
 Paths are relative to the current directory or absolute inside the
@@ -51,9 +55,12 @@ Both options match the new names after rename detection.
 Limit Git diffs to 64 MiB and 20 seconds, with 5000 selected locations.
 In terminal Vim, ]a and [a revisit imported positions. Use ]A and [A
 to move between groups of consecutive arguments for the same file.
-In supported local previews, use H to select a Git hunk, V to select
-lines and M to copy Markdown. CTRL-L returns the range to :JVideArgs,
-where CTRL-Y copies all marked excerpts in argument order.
+In supported local previews, use H to select a Git hunk or the lines
+of a ripgrep match, V to select lines and M to copy Markdown. CTRL-L
+returns the range to :JVideArgs. There, CTRL-S selects filtered hunks
+or matches and CTRL-O includes three lines of context on either side.
+CTRL-Y copies marked excerpts in argument order, combining overlapping
+batch selections.
 """
 import argparse
 import base64
@@ -64,6 +71,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import venv
@@ -142,6 +150,20 @@ def rg_bytes(field):
     raise ValueError("Expected a ripgrep text or bytes field")
 
 
+def rg_range(text, row):
+    # The review picker checks complete source lines, including the text
+    # on either side of a match. Use the same LF convention as git_digest.
+    text = text.replace(b"\r\n", b"\n")
+    if not text.endswith(b"\n"):
+        text += b"\n"
+    count = text.count(b"\n")
+    if row + count - 1 > 2147483647:
+        raise ValueError("Match exceeds Vim's line range")
+    # Six hex digits cover the 1 MiB event limit. Even 5,000 records fit
+    # in one Linux environment string, without putting source text in argv.
+    return f"{count:06x}" + hashlib.sha256(text).hexdigest()[:16]
+
+
 def rg_positions(data):
     row, spans = data["line_number"], data["submatches"]
     if type(row) is not int or not 1 <= row <= 2147483647:
@@ -152,11 +174,12 @@ def rg_positions(data):
     if "bytes" in data["lines"]:
         lines.decode("utf-8")  # Vim may transcode invalid UTF-8, shifting byte columns.
     if not spans:  # Inverted searches (rg -v) select the line as a whole.
-        yield row, 1
+        yield (row, 1), rg_range(lines, row)
         return
     # Offsets are relative to the complete multiline event, in bytes.
     # Scan each prefix only once even for thousands of hits on one line.
     previous = previous_end = line_start = 0
+    cached_start = line_end = -1
     for span in spans:
         start, end = span["start"], span["end"]
         if (type(start) is not int or type(end) is not int
@@ -170,13 +193,21 @@ def rg_positions(data):
             if row > 2147483647:
                 raise ValueError("Line number exceeds Vim's range")
             line_start = lines.rindex(b"\n", previous, start) + 1
-        yield row, start - line_start + 1
+        # The last byte belongs to the match, the exclusive end does
+        # not. In particular a trailing LF must not select the next line.
+        last = max(start, end - 1)
+        if line_start != cached_start or line_end <= last < len(lines):
+            boundary = lines.find(b"\n", last)
+            line_end = len(lines) if boundary < 0 else boundary + 1
+            token = rg_range(lines[line_start:line_end], row)
+            cached_start = line_start
+        yield (row, start - line_start + 1), token
         previous, previous_end = start, end
 
 
 def read_rg(stream):
     # Bound verbose context separately from the arguments retained for Vim.
-    files = []
+    files, ranges = [], []
     remaining = 64 * 1024 * 1024
     record_limit = 1024 * 1024
     for number, record in enumerate(iter(lambda: stream.readline(record_limit + 1), b""), 1):
@@ -195,10 +226,11 @@ def read_rg(stream):
             path, _ = location(os.fsdecode(rg_bytes(data["path"])), literal=True)
             if not path.is_file():
                 raise ValueError("Match requires an existing file relative to the working directory")
-            for point in rg_positions(data):
+            for point, token in rg_positions(data):
                 if len(files) >= 5000:
                     raise ValueError("More than 5000 locations, narrow the search")
                 files.append((path, point))
+                ranges.append(token)
         except (KeyError, TypeError, RecursionError) as error:
             raise ValueError(f"--rg-json line {number}: invalid ripgrep event") from error
         except OSError as error:
@@ -207,7 +239,7 @@ def read_rg(stream):
             raise ValueError(f"--rg-json line {number}: {error}") from error
     if not files:
         raise ValueError("--rg-json found no matches")
-    return files
+    return files, "".join(ranges)
 
 
 def git_paths(root, values, option):
@@ -259,10 +291,23 @@ def git_name(name):
     return Path(os.fsdecode(name))
 
 
+def git_path(name, root, paths, excluded):
+    relative = git_name(name)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Unexpected path from Git")
+    if paths or excluded:
+        names = {relative, *relative.parents}
+        if (paths and paths.isdisjoint(names)) or not excluded.isdisjoint(names):
+            return None
+    path, _ = location(str(root / relative), literal=True)
+    if path.is_symlink() or not path.is_file():
+        return None
+    return path
+
+
 def git_hunks(lines, root, paths, excluded):
     # Filter destination names after rename detection. A pathspec for the
     # new name alone would make a moved file look like a full addition.
-    files, counts, digests = [], [], []
     path = None
     ordinary = False
     for line in lines:
@@ -274,35 +319,68 @@ def git_hunks(lines, root, paths, excluded):
         elif ordinary and line.startswith(b"+++ "):
             # Git adds a tab for names with spaces.
             name = line[4:].removesuffix(b"\n").removesuffix(b"\t")
-            if name == b"/dev/null":
-                path = None
-                continue
-            relative = git_name(name)
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("Unexpected path in Git diff")
-            if paths or excluded:
-                names = {relative, *relative.parents}
-                if (paths and paths.isdisjoint(names)) or not excluded.isdisjoint(names):
-                    path = None
-                    continue
-            path, _ = location(str(root / relative), literal=True)
-            if path.is_symlink() or not path.is_file():
-                path = None
+            path = None if name == b"/dev/null" else git_path(name, root, paths, excluded)
         elif path and line.startswith(b"@@ "):
             hunk = re.match(rb"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
             if not hunk:
                 raise ValueError("Unexpected Git hunk header")
-            if len(files) >= 5000:
-                raise ValueError("--git-changes found more than 5000 locations")
             # Like SimpleGit, anchor pure deletions on the preceding line.
             row = max(1, int(hunk[1]))
             count = int(hunk[2] or 1)
             if row + max(count, 1) - 1 > 2147483647:
                 raise ValueError("Git hunk exceeds Vim's line range")
-            files.append((path, (row, 1)))
-            counts.append(count)
-            digests.append(git_digest(lines, row, count))
-    return files, counts, "".join(digests)
+            yield path, row, count, git_digest(lines, row, count)
+
+
+def untracked_hunk(stream, remaining):
+    # Use the same LF-delimited digest as a newly added Git file, without
+    # staging anything or running a Git filter. Bound even a single long line.
+    digest = hashlib.sha256()
+    utf8 = codecs.getincrementaldecoder("utf-8-sig")()
+    count, eol = 0, True
+    while block := stream.read(min(65536, remaining + 1)):
+        if len(block) <= remaining and block.endswith(b"\r") and stream.peek(1).startswith(b"\n"):
+            block += stream.read(1)
+        remaining -= len(block)
+        if remaining < 0:
+            raise ValueError("--include-untracked exceeds 64 MiB, narrow the paths")
+        if b"\0" in block:
+            return None
+        text = utf8.decode(block).replace("\r\n", "\n")
+        if text:
+            digest.update(text.encode())
+            count += text.count("\n")
+            eol = text.endswith("\n")
+    utf8.decode(b"", final=True)
+    if not eol:
+        digest.update(b"\n")
+        count += 1
+    if count:
+        return count, digest.hexdigest()[:16]
+    return None
+
+
+def git_untracked(names, root, paths, excluded):
+    def opener(path, flags):
+        # A symlink or FIFO may have replaced a file since ls-files ran.
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    remaining = 64 * 1024 * 1024
+    for name in names:
+        path = git_path(name.removesuffix(b"\n"), root, paths, excluded)
+        if not path:
+            continue
+        with open(path, "rb", opener=opener) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                continue
+            try:
+                hunk = untracked_hunk(stream, remaining)
+            except UnicodeDecodeError:
+                continue
+            finally:
+                remaining -= stream.tell()
+        if hunk:
+            yield path, 1, *hunk
 
 
 def git_base(git, revision, merge):
@@ -346,7 +424,7 @@ def git_output(command):
                 proc.kill()
 
 
-def git_changes(revision, merge, paths, exclude_paths, unstaged):
+def git_changes(revision, merge, paths, exclude_paths, unstaged, include_untracked):
     git = shutil.which("git")
     if not git:
         raise ValueError("--git-changes needs Git on PATH")
@@ -372,6 +450,16 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged):
                 _, name = line.removesuffix(b"\n").split(b"\t", 1)
                 excluded.add(git_name(name))
 
+    files, counts, digests = [], [], []
+
+    def collect(hunks):
+        for path, row, count, digest in hunks:
+            if len(files) >= 5000:
+                raise ValueError("--git-changes found more than 5000 locations")
+            files.append((path, (row, 1)))
+            counts.append(count)
+            digests.append(digest)
+
     # Request root-relative paths without changing how Git resolves GIT_DIR.
     # Keep added lines (including "++ path") distinct from +++ headers.
     # Text conversion or extra context would shift the worktree coordinates.
@@ -379,10 +467,15 @@ def git_changes(revision, merge, paths, exclude_paths, unstaged):
                "--output-indicator-new=>", "-U0", "--inter-hunk-context=0", "--find-renames",
                "--ignore-submodules=all", "--diff-filter=ACMRT", *base, "--"]
     with git_output(command) as diff:
-        files, counts, digests = git_hunks(diff, root, selected, excluded)
+        collect(git_hunks(diff, root, selected, excluded))
+    if include_untracked:
+        command = [git, "ls-files", "--others", "--exclude-standard", "--full-name", "--", str(root)]
+        with git_output(command) as names:
+            collect(git_untracked(names, root, selected, excluded))
     if not files:
-        raise ValueError("--git-changes found no tracked text changes to open")
-    return files, counts, digests
+        kind = "text" if include_untracked else "tracked text"
+        raise ValueError(f"--git-changes found no {kind} changes to open")
+    return files, counts, "".join(digests)
 
 
 def restore_terminal_input():
@@ -563,6 +656,8 @@ def main():
                          help="open tracked worktree changes relative to HEAD by default (implies --tui)")
     parser.add_argument("--unstaged", action="store_true",
                         help="compare --git-changes against the index")
+    parser.add_argument("--include-untracked", action="store_true",
+                        help="append non-ignored untracked text files to --git-changes")
     parser.add_argument("--base", metavar="REV", action="append",
                         help="compare --git-changes against one commit, branch or tag")
     parser.add_argument("--merge-base", action="store_true",
@@ -578,8 +673,10 @@ def main():
     utilities.add_argument("--setup-debug", action="store_true", help="install debugpy in JVide's target directory")
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
-    if (args.unstaged or args.base or args.merge_base or args.git_paths or args.exclude_path) and not args.git_changes:
-        parser.error("--unstaged, --base, --merge-base, --path and --exclude-path require --git-changes")
+    if (args.unstaged or args.include_untracked or args.base or args.merge_base
+            or args.git_paths or args.exclude_path) and not args.git_changes:
+        parser.error("--unstaged, --include-untracked, --base, --merge-base, --path and --exclude-path "
+                     "require --git-changes")
     if args.unstaged and (args.base or args.merge_base):
         parser.error("--unstaged cannot be combined with --base or --merge-base")
     if args.merge_base and not args.base:
@@ -593,6 +690,7 @@ def main():
     counts = None
     env = os.environ.copy()
     env.pop("JVIDE_HUNK_DIGESTS", None)
+    env.pop("JVIDE_MATCH_RANGES", None)
     if args.null and args.files_from is None:
         parser.error("--null needs --files-from")
     if input_source is not None or args.git_changes:
@@ -603,12 +701,12 @@ def main():
         try:
             if args.git_changes:
                 files, counts, env["JVIDE_HUNK_DIGESTS"] = git_changes(
-                    revision, args.merge_base, args.git_paths, args.exclude_path, args.unstaged)
+                    revision, args.merge_base, args.git_paths, args.exclude_path, args.unstaged, args.include_untracked)
             else:
                 with nullcontext(sys.stdin.buffer) if input_source == "-" else open(input_source, "rb") as stream:
                     if args.rg_json is not None:
                         # Keep structured positions separate from colon-suffixed path arguments.
-                        files = read_rg(stream)
+                        files, env["JVIDE_MATCH_RANGES"] = read_rg(stream)
                     else:
                         args.paths = read_paths(stream, args.null)
         except (OSError, ValueError) as error:

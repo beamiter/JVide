@@ -7,7 +7,7 @@ import './preview_search.vim' as Search
 import './preview_jumps.vim' as Jumps
 import './preview_title.vim' as Header
 import './preview_colors.vim' as Colors
-import './git_hunk.vim' as GitHunk
+import './review_range.vim' as Hunk
 
 # Highlight the other hits in visible source only. Never search a gutter,
 # clipped suffix or the spaces used to paint the rest of the active row.
@@ -197,15 +197,16 @@ def ResizeRange(menu: dict<any>, expand: bool)
 enddef
 
 def HunkError(menu: dict<any>, first: number, count: number): string
+  var search = get(menu.browse, 'match_column', 0) > 0
   if count > 0
-    var current = GitHunk.Read(menu.path)
+    var current = Hunk.Read(menu.path, search)
     if !empty(current.error)
       return current.error
     elseif current.lines !=# menu.lines
       return '预览已变化'
     endif
   endif
-  return GitHunk.Check(menu.lines, first, count, get(menu.browse, 'hunk_digest', ''))
+  return Hunk.Check(menu.lines, first, count, get(menu.browse, 'hunk_digest', ''), search)
 enddef
 
 def DismissHunkError(menu: dict<any>)
@@ -227,8 +228,10 @@ def SelectHunk(menu: dict<any>)
   endif
   var last = first + count - 1
   menu.growth = {}
-  Anchor(menu, first, FirstColumn(menu, first))
-  Select(menu, last, FirstColumn(menu, last))
+  var column = get(menu.browse, 'match_column', 0)
+  var start = column > 0 ? SourceColumn(menu.lines[first - 1], column) : FirstColumn(menu, first)
+  Anchor(menu, first, start)
+  Select(menu, last, first == last ? start : FirstColumn(menu, last))
 enddef
 
 def Pick(menu: dict<any>, row: number, _: number, cell: number)

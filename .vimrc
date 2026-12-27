@@ -9,9 +9,10 @@ endif
 g:jvide_root = fnamemodify(resolve(expand('<sfile>:p')), ':h')
 g:vimrc_root = g:jvide_root
 
-# Consume the launcher's fixed-width Git checksums before starting any jobs.
+# Consume the launcher's fixed-width review records before starting any jobs.
 var hunk_digests = $JVIDE_HUNK_DIGESTS
-unlet! $JVIDE_HUNK_DIGESTS
+var match_ranges = $JVIDE_MATCH_RANGES
+unlet! $JVIDE_HUNK_DIGESTS $JVIDE_MATCH_RANGES
 
 # The launcher selects this checkout for one editor. Do not force that
 # choice into nested tools, git editors or plugin subprocesses.
@@ -94,7 +95,7 @@ def LocateArgument()
   var path = fnamemodify(argv(i), ':p')
   if !g:JVideOriginalArgument(i, path, start)
     g:jvide_argument_points = {}
-    unlet! g:jvide_search_hits g:jvide_git_hunks
+    unlet! g:jvide_search_hits g:jvide_git_hunks g:jvide_match_ranges
   elseif expand('%:p') ==# path && has_key(g:jvide_argument_points, string(i))
     var [row, column] = remove(g:jvide_argument_points, string(i))
     cursor(row, column)
@@ -121,16 +122,19 @@ def g:JVideOpenArguments(points: dict<list<number>>)
 enddef
 
 # A search result has a fixed address in the picker, even after :next
-# has consumed its one-time startup point. Git also supplies the line
-# counts and checksums needed to verify a hunk before selecting it.
+# has consumed its one-time startup point. Git and ripgrep supply line
+# counts and checksums for selecting complete ranges in local previews.
 def g:JVideOpenMatches(hits: list<list<number>>, layout: number, counts: list<number> = [])
   g:jvide_search_hits = hits
-  unlet! g:jvide_git_hunks
+  unlet! g:jvide_git_hunks g:jvide_match_ranges
   if !empty(counts) && len(counts) == len(hits) && strlen(hunk_digests) == 16 * len(hits)
       && hunk_digests !~# '[^0-9a-f]'
     g:jvide_git_hunks = {counts: counts, digests: hunk_digests}
+  elseif empty(counts) && strlen(match_ranges) == 22 * len(hits) && match_ranges !~# '[^0-9a-f]'
+    g:jvide_match_ranges = match_ranges
   endif
   hunk_digests = ''
+  match_ranges = ''
   # A delayed install prompt can otherwise consume review keystrokes.
   # Explicit installation preferences still apply, as does :SimpleCCInstall.
   if !exists('g:simplecc_prompt_install')
