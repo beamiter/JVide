@@ -17,6 +17,7 @@
 |:SimpleMultiSubstitute|       Substitute within each selection.
 |:SimpleMultiSort|             Sort selected text by bytes or natural order.
 |:SimpleMultiAlign|            Align selected fields across lines.
+|:SimpleMultiSortRows|         Sort rows by one selected field.
 |:SimpleMultiTranspose|        Read fields down columns and fill across rows.
 |:SimpleMultiReverse|          Reverse the order of selected values.
 |:SimpleMultiRotate|           Shift selected values with wraparound.
@@ -409,6 +410,46 @@ keys. Example for copying distinct matching lines to register a >
     An insertion cursor, invalid argument, zero shift or unchanged result
     keeps both the text and selections intact.
 
+                                                   *:SimpleMultiSortRows*
+:SimpleMultiSortRows[!] [column] [natural]
+    Sort rows by one selected field. All selected fields on a row move
+    together. Labels, separators and lines outside the selections stay
+    in place. Number selected fields from 1 on the left or -1 on the
+    right. The default key is the first selected field. Tab completes
+    column numbers for the current selections and the word natural.
+
+    The default order is case-sensitive byte order. Add natural to
+    compare decimal runs as in |:SimpleMultiSort|. Use ! for descending
+    order. Equal keys keep their file order in both directions.
+
+    For example, start with three labeled rows >
+        甲=apple,x10;A
+        乙=梨,x2;B
+        丙=banana,x02;C
+<
+    Exclude the labels and sort by the second remaining field >
+        :SimpleMultiSearch [^=,;]\+
+        :SimpleMultiSlice line 2:
+        :SimpleMultiSortRows 2 natural
+<
+    The rows with keys x2 and x02 stay in their original order >
+        甲=梨,x2;B
+        乙=banana,x02;C
+        丙=apple,x10;A
+<
+    Select at least two nonempty fields per line on at least two lines.
+    The field count must be the same on each participating line.
+    As with |:SimpleMultiTranspose|, the buffer must allow editing and
+    undo. Use at most 10000 fields within g:simplemulti_max_selections
+    and at most 1 MiB across the lines containing selections.
+    An invalid column, an unchanged result or a boundary that would
+    split a character leaves text and selections intact. One |u| undoes
+    the sort. Use |:SimpleMultiReselect| to select the new field ranges.
+
+    Normal-mode targets <Plug>(simplemulti-sort-rows) and
+    <Plug>(simplemulti-sort-rows-descending) sort by the first selected
+    field in byte order.
+
                                                   *:SimpleMultiTranspose*
 :SimpleMultiTranspose[!]
     Read the selected fields down each column from left to right, then
@@ -575,10 +616,15 @@ selection when supported. Clipboard reads may be asynchronous. Replacing
 the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
+simplemulti#CanSortRows()
 simplemulti#CanTranspose()
     Check the selection counts, shape and editable state without
     reading any text. The byte limit and result boundaries are checked
     when applying the edit.
+simplemulti#SortRows([{args} [, {descending}]])
+    Accept the argument string of |:SimpleMultiSortRows|. For example,
+    simplemulti#SortRows('-1 natural', true) sorts rows by the last
+    selected field in descending natural order. Return true on change.
 simplemulti#Transpose([{inverse}])
     Apply |:SimpleMultiTranspose|. Pass true to apply the inverse as
     with !. Return true only if the text changed.

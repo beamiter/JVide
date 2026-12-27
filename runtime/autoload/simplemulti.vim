@@ -1598,9 +1598,9 @@ def Apply(ordered: list<dict<any>>, kind: string, values: list<string>,
     endif
     return false
   endif
-  # Alignment and transposition must retain every field for Reselect.
+  # Alignment and grid edits must retain every field for Reselect.
   # Moving text can join two regional indicators into a single flag.
-  if (kind ==# 'align' || kind ==# 'transpose') && len(result.items) != len(ordered)
+  if (kind ==# 'align' || kind ==# 'grid') && len(result.items) != len(ordered)
     echo '[SimpleMulti] Editing would split a character'
     return false
   endif
@@ -2289,7 +2289,20 @@ enddef
 export def CompleteOrder(lead: string, cmdline: string, pos: number): list<string>
   var prefix = strpart(cmdline, 0, pos - strlen(lead))
   var choices: list<string> = []
-  if prefix =~# '\mSimpleMultiSort!\=\s\+$'
+  if prefix =~# '\mSimpleMultiSortRows!\=\s\+$'
+    choices = ['natural']
+    if lead =~# '\m^[+-]\=\d*$'
+      var shape = GridShape(EditableState())
+      if !empty(shape)
+        var sign = matchstr(lead, '\m^[+-]')
+        for i in range(1, shape[1])
+          add(choices, sign .. i)
+        endfor
+      endif
+    endif
+  elseif prefix =~# '\mSimpleMultiSortRows!\=\s\+[+-]\=0*[1-9]\d*\s\+$'
+    choices = ['natural']
+  elseif prefix =~# '\mSimpleMultiSort!\=\s\+$'
     choices = ['line', 'natural']
   elseif prefix =~# '\mSimpleMultiSort!\=\s\+line\s\+$'
     choices = ['natural']
@@ -2330,7 +2343,7 @@ const FIELD_BYTES = 1024 * 1024
 
 # The live list can wrap around the buffer or contain out-of-order fields
 # on one line. Count by line without reading text or sorting for the menu.
-def TransposeShape(state: dict<any>): list<number>
+def GridShape(state: dict<any>): list<number>
   if empty(state) || len(state.items) < 4 || len(state.items) > FIELD_LIMIT
     return []
   endif
@@ -2355,41 +2368,80 @@ def TransposeShape(state: dict<any>): list<number>
 enddef
 
 export def CanTranspose(): bool
-  return !empty(TransposeShape(EditableState()))
+  return !empty(GridShape(EditableState()))
 enddef
 
-export def Transpose(inverse: bool = false): bool
+export def CanSortRows(): bool
+  return !empty(GridShape(EditableState()))
+enddef
+
+# All grid operations preserve the number of fields and the total byte
+# count. Charge each participating line once, including unselected text.
+def EditableGrid(column: number = 1): dict<any>
   var state = EditableState()
   if empty(state)
-    return false
+    return {}
   endif
-  var shape = TransposeShape(state)
+  var shape = GridShape(state)
   if empty(shape)
-    echo len(state.items) > FIELD_LIMIT ? '[SimpleMulti] Transpose at most 10000 fields'
+    echo len(state.items) > FIELD_LIMIT ? '[SimpleMulti] Select at most 10000 fields'
       : '[SimpleMulti] Select equal numbers of fields on multiple lines (at least 2 by 2)'
-    return false
+    return {}
+  endif
+  var [rows, cols] = shape
+  if column == 0 || column > cols || column < -cols
+    echo $'[SimpleMulti] Choose a selected column from 1 to {cols} or -1 to -{cols}'
+    return {}
   endif
   var ordered = FileOrder(state.items)
   var fields = SelectedText(ordered, false, {}, FIELD_BYTES)
   if empty(fields)
-    echo '[SimpleMulti] Transposition exceeds 1 MiB of source lines'
-    return false
+    echo '[SimpleMulti] Selected lines exceed 1 MiB'
+    return {}
   endif
   if state.kind !=# 'ranges' && !CheckRanges(ordered)
+    return {}
+  endif
+  return {rows: rows, cols: cols, key: column < 0 ? cols + column : column - 1,
+    ordered: ordered, fields: fields}
+enddef
+
+export def Transpose(inverse: bool = false): bool
+  var grid = EditableGrid()
+  if empty(grid)
     return false
   endif
   # Read down the columns, leaving every physical slot in place. The
   # inverse reads the same flat list with the two dimensions exchanged.
-  var stride = inverse ? shape[0] : shape[1]
+  var stride = inverse ? grid.rows : grid.cols
   var result: list<string> = []
   for col in range(stride)
     var index = col
-    while index < len(fields)
-      add(result, fields[index])
+    while index < len(grid.fields)
+      add(result, grid.fields[index])
       index += stride
     endwhile
   endfor
-  return result !=# fields && Apply(ordered, 'transpose', result)
+  return result !=# grid.fields && Apply(grid.ordered, 'grid', result)
+enddef
+
+export def SortRows(args: string = '', descending: bool = false): bool
+  var args_list = split(args, '\m[ \t]\+')
+  var natural = get(args_list, -1, '') ==# 'natural'
+  if natural
+    remove(args_list, -1)
+  endif
+  var parsed = empty(args_list) ? [1] : Decimal(args_list[0])
+  if len(args_list) > 1 || empty(parsed)
+    echo '[SimpleMulti] Expected [column] [natural]'
+    return false
+  endif
+  var grid = EditableGrid(parsed[0])
+  if empty(grid)
+    return false
+  endif
+  var result = SortedFields(grid.fields, grid.cols, grid.key, natural, descending)
+  return result !=# grid.fields && Apply(grid.ordered, 'grid', result)
 enddef
 
 # Matching columns belong to physical lines, not the potentially wrapped
@@ -2583,15 +2635,26 @@ def OrderGroup(group: list<string>, kind: string, descending: bool, shift: numbe
   elseif kind ==# 'sort' && !descending
     return sort(group)
   endif
-  # Sort distinct keys with Vim's native byte comparison. Reverse only
-  # those keys so equal values such as file2 and file002 keep file order.
+  return SortedFields(group, 1, 0, kind ==# 'natural', descending)
+enddef
+
+# Group whole records by one selected field. Single-value sorts are the
+# same operation with stride one. Reverse only the distinct keys, keeping
+# equal records (including file2 and file002) in their original order.
+def SortedFields(fields: list<string>, stride: number, column: number,
+    natural: bool, descending: bool): list<string>
   var groups: dict<list<string>> = {}
-  for text in group
-    var key = kind ==# 'natural' ? substitute(text, '\m[0-9]\+', NaturalDigits, 'g') : text
+  for start in range(0, len(fields) - 1, stride)
+    var text = fields[start + column]
+    var key = natural ? substitute(text, '\m[0-9]\+', NaturalDigits, 'g') : text
     if !has_key(groups, key)
       groups[key] = []
     endif
-    add(groups[key], text)
+    if stride == 1
+      add(groups[key], text)
+    else
+      extend(groups[key], fields[start : start + stride - 1])
+    endif
   endfor
   var sorted = sort(keys(groups))
   if descending
