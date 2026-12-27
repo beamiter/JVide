@@ -124,9 +124,11 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
         Long lines are excerpted around the match. Use CTRL-Q for quickfix
         or CTRL-L for the source window's location list.
         With SimpleMulti, CTRL-B selects all non-overlapping hits in the
-        filtered lines of the focused buffer. Tab-mark lines to select only
-        those lines. Marks must be in one buffer. A stale revision, empty
-        match or more than 64 hits per line blocks the entire selection.
+        filtered lines of the focused buffer. <F9> marks the current buffer's
+        filtered hits and <F10> marks all filtered hits. Use <Tab> to choose
+        individual lines. If you mark lines before pressing CTRL-B, keep them
+        in one buffer. A stale revision, an empty match or more than 64 hits
+        per line blocks the entire selection.
         No text changes until you run an edit such as :SimpleMultiReplace.
         Searches over 16 MiB, 500000 lines per buffer or 2000 matching lines
         stop without opening a partial list. The search register is preserved.
@@ -520,14 +522,16 @@ recalls its saved view in the source split. Long paths are shortened at
 the front to keep the filename and position visible. Add :line:column to jump in
 the source split, or use <C-v>, <C-x> or <C-t> for a separate view.
 
-An immediate open, mark, or export after typing waits for the current
-query. A new key or leaving the panel cancels a pending action. Once a
-streaming search has shown a batch for this query you can open a visible
-row immediately. Exporting all results waits for the final batch.
+After typing, open, <Tab> and export actions wait for the current query.
+A new key or leaving the panel cancels a pending action. Once a streaming
+search has shown a batch for this query you can open a visible row
+immediately. Exporting all results waits for the final batch.
 
 Multi-select and quickfix/location lists~
   <Tab>           toggle mark on the current result, then move down
   <S-Tab>         toggle mark, then move up
+  <F9>            mark matching lines in the focused file or buffer
+  <F10>           mark matching lines across all current results
   <C-q>           send marked results (or all, when none are marked) to the
                   quickfix list and open it
   <C-l>           send the same ordered selection to the location list owned
@@ -543,6 +547,22 @@ Multi-select and quickfix/location lists~
                   restrict the selection. This does not change any text.
                   Review the ranges, then use :SimpleMultiReplace to edit
                   them in one undo step.
+
+Group marking works in |:SimpleFinderGrep|, |:SimpleFinderIGrep| and
+|:SimpleFinderGrepBuffers|. In terminal mode the separator shows
+"F9 标记本文件" and "F10 标记全部". Both keys include off-screen rows
+matching the current filter and leave the cursor in place. They add
+missing marks in result order. If the entire group is already marked,
+they remove just those marks. Other marks keep their original order,
+including any hidden by a query change.
+
+Wait for project grep to finish before pressing <F9> or <F10>. These
+keys are skipped during a search. For capped or incomplete results,
+narrow the query or use <Tab> on specific rows. If any targeted live
+buffer changed, run |:SimpleFinderGrepBuffers| again. No partial group
+is marked. Existing mappings take precedence. Custom bindings can call
+simplefinder#MarkGrep(1) for the focused file or simplefinder#MarkGrep(0)
+for all matching rows.
 
 Pressing <C-b> before the first result waits for the final batch. If a
 partial batch is already visible, finish the search before pressing <C-b>

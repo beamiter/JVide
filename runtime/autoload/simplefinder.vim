@@ -67,6 +67,7 @@ var s_include_globs: list<string> = []
 var s_exclude_globs: list<string> = []
 var s_glob_error: string = ''
 var s_glob_key = false
+var s_grep_mark_hint = ''
 var s_panel_globs: list<string> = []  # newest first, signed +include or !exclude
 var s_files_globs: list<any> = []     # snapshot while cycling through other lists
 
@@ -162,12 +163,18 @@ var s_negotiated: bool = false      # capabilities known, or given up on
 var s_negotiate_timer: number = 0
 var s_deferred: bool = false        # a search is waiting for the handshake
 
-def OnDaemonStart()
-  # A restart renegotiates: the new process may be a different build.
+# Ensure() can schedule a replacement while the old job is still exiting.
+# Discard its capabilities immediately so a new panel waits for the new job.
+def RetireHandshake()
   s_negotiated = false
   if s_negotiate_timer > 0
     timer_stop(s_negotiate_timer)
+    s_negotiate_timer = 0
   endif
+enddef
+
+def OnDaemonStart()
+  RetireHandshake()
   s_negotiate_timer = timer_start(NEGOTIATE_BUDGET_MS, (_) => {
     s_negotiate_timer = 0
     FinishNegotiation()
@@ -215,10 +222,7 @@ enddef
 # handshake that is never going to arrive, rather than leave the panel on
 # `searching…` until the budget runs out.
 def CancelNegotiation()
-  if s_negotiate_timer > 0
-    timer_stop(s_negotiate_timer)
-    s_negotiate_timer = 0
-  endif
+  RetireHandshake()
   if !s_deferred
     return
   endif
@@ -311,6 +315,7 @@ enddef
 export def Restart()
   CancelTreeRefresh()
   SetupCore()
+  RetireHandshake()
   if simplefinder#core#Restart()
     echom '[SimpleFinder] daemon restarted'
   endif
@@ -1604,6 +1609,7 @@ def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = fal
   endif
   SetupExpandKey()
   SetupGlobKey()
+  SetupGrepMarkKeys()
   PanelRender()
   # After the render, not before it: a message echoed first is painted over by
   # the panel and the user never sees the one thing that explains why their
@@ -1939,8 +1945,8 @@ def PanelRender()
       label ..= printf('(%d) ', len(s_panel_globs)) .. join(s_panel_globs[: 2], '  ')
         .. (len(s_panel_globs) > 3 ? ' … ' : ' ')
     endif
-    label = TruncDisplay(label, width)
   endif
+  label = TruncDisplay(label .. s_grep_mark_hint, width)
   add(lines, label .. repeat('─', max([0, width - strdisplaywidth(label)])))
 
   # Result items
@@ -3303,6 +3309,37 @@ export def PathGlob()
   endif
 enddef
 
+def GrepPanel(): bool
+  return s_mode ==# 'grep' || s_mode ==# 'igrep'
+    || (s_mode ==# 'list' && !empty(s_list_all) && has_key(s_list_all[0], '_simplefinder_live_bytes'))
+enddef
+
+def SetupGrepMarkKeys()
+  s_grep_mark_hint = ''
+  var grep = GrepPanel()
+  var terminal = ConfigFlag('terminal_ui', false)
+  for [key, arg, hint] in [['F9', '1', terminal ? '标记本文件' : 'mark file'],
+                          ['F10', '0', terminal ? '标记全部' : 'mark all']]
+    var lhs = '<' .. key .. '>'
+    var rhs = '<Cmd>call simplefinder#MarkGrep(' .. arg .. ')<CR>'
+    var mapping = maparg(lhs, 'n', false, true)
+    if get(mapping, 'buffer', 0) && mapping.rhs ==# rhs
+        && expand('<SID>') ==# '<SNR>' .. mapping.sid .. '_'
+      execute 'nunmap <buffer> ' .. lhs
+    endif
+    if grep && empty(mapcheck(lhs, 'n'))
+      execute 'nnoremap <silent><buffer> ' .. lhs .. ' ' .. rhs
+      s_grep_mark_hint ..= ' ' .. key .. ' ' .. hint .. ' '
+    endif
+  endfor
+enddef
+
+export def MarkGrep(file_only: bool)
+  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && GrepPanel()
+    PanelHandleKey(0, file_only ? "\<F9>" : "\<F10>")
+  endif
+enddef
+
 export def ExpandFile()
   if s_expand_key && win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && CanExpand()
     PanelHandleKey(0, "\<F4>")
@@ -3593,8 +3630,7 @@ def PanelHandleKey(winid: number, key: string): bool
   var open = k ==# "\<CR>" ? 'edit' : k ==# "\<C-v>" ? 'vsplit'
     : k ==# "\<C-x>" || k ==# "\<C-s>" ? 'split' : k ==# "\<C-t>" ? 'tabedit' : ''
   var export_all = empty(s_mark_order) && (k ==# "\<C-q>" || k ==# "\<C-l>")
-  var batch = k ==# "\<C-b>" && (s_mode ==# 'grep' || s_mode ==# 'igrep'
-      || (s_mode ==# 'list' && !empty(s_list_all) && has_key(s_list_all[0], '_simplefinder_live_bytes')))
+  var batch = k ==# "\<C-b>" && GrepPanel()
   var refine = s_mode ==# 'list' && has_key(s_list_hooks, '_result_source')
       && index(["\<C-a>", "\<C-d>", "\<C-r>"], k) >= 0
   var expand = k ==# "\<F4>" && s_expand_key
@@ -3716,6 +3752,11 @@ def PanelHandleKey(winid: number, key: string): bool
   endif
   if k ==# "\<C-d>" && s_mode ==# 'buffers'
     DeleteCurrentBuffer()
+    return true
+  endif
+
+  if k ==# "\<F9>" || k ==# "\<F10>"
+    ToggleGrepMarks(k ==# "\<F9>")
     return true
   endif
 
@@ -5073,6 +5114,74 @@ def ToggleMark(idx: number)
   endif
 enddef
 
+# Mark immutable grep/list rows in their current order. On removal compact
+# the order just once, keeping hidden marks and their original positions.
+def ToggleRowMarks(rows: list<dict<any>>)
+  var added = false
+  for item in rows
+    var id = ItemIdentity(item)
+    if !has_key(s_marked, id)
+      s_marked[id] = true
+      s_marked_items[id] = item
+      add(s_mark_order, id)
+      added = true
+    endif
+  endfor
+  if !added
+    for item in rows
+      var id = ItemIdentity(item)
+      remove(s_marked, id)
+      remove(s_marked_items, id)
+    endfor
+    filter(s_mark_order, (_, id) => has_key(s_marked, id))
+  endif
+enddef
+
+def ToggleGrepMarks(file_only: bool)
+  # Live buffer filtering is synchronous. A disk search may still be
+  # reordering rows, so never queue a bulk action for a different focus.
+  if s_mode ==# 'list' && s_debounce_timer > 0
+    DispatchSearch()
+  endif
+  if s_error !=# ''
+    return
+  elseif s_debounce_timer > 0 || s_tree_refresh_timer > 0 || s_loading || s_current_id > 0
+    s_notice = 'Search was still running. Mark again.'
+  elseif s_capped || !s_total_exact || s_total != len(s_items)
+    s_notice = 'Incomplete results. Narrow the search or mark rows with Tab.'
+  elseif empty(s_items) || s_cursor_idx >= len(s_items)
+    return
+  else
+    var rows = s_items
+    if file_only
+      var key = s_mode ==# 'list' ? 'bufnr' : 'path'
+      var target = s_items[s_cursor_idx][key]
+      rows = filter(copy(s_items), (_, row) => row[key] ==# target)
+    endif
+    if s_mode ==# 'list'
+      # GrepBuffers snapshots each buffer once. Validate the entire target
+      # before changing even one mark, with one revision check per buffer.
+      var checked: dict<bool> = {}
+      for row in rows
+        if !has_key(checked, row.bufnr)
+          if !PickLocationValid(row)
+            return
+          endif
+          if !buflisted(row.bufnr) || getbufvar(row.bufnr, '&buftype') !=# ''
+            s_notice = 'Buffer unavailable. Repeat the search.'
+            PanelRender()
+            return
+          endif
+          checked[row.bufnr] = true
+        endif
+      endfor
+    endif
+    EnsureSearchIdentities()
+    ToggleRowMarks(rows)
+  endif
+  PanelRender()
+enddef
+
 # Pick gives each list row a unique key before filtering. Even duplicates
 # can be omitted independently without touching the source list or history.
 def RefineResults(key: string)
@@ -5120,26 +5229,7 @@ def RefineResults(key: string)
     s_cursor_idx = max([0, min([s_cursor_idx, s_total - 1])])
     s_preview_scroll = 0
   else
-    # Toggle the entire filtered set in linear time. Preserve marks hidden
-    # by other queries and the original order of already marked rows.
-    var added = false
-    for item in s_items
-      var id = ItemIdentity(item)
-      if !has_key(s_marked, id)
-        s_marked[id] = true
-        s_marked_items[id] = item
-        add(s_mark_order, id)
-        added = true
-      endif
-    endfor
-    if !added
-      for item in s_items
-        var id = ItemIdentity(item)
-        remove(s_marked, id)
-        remove(s_marked_items, id)
-      endfor
-      filter(s_mark_order, (_, id) => has_key(s_marked, id))
-    endif
+    ToggleRowMarks(s_items)
   endif
   PanelRender()
 enddef
