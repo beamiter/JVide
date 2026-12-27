@@ -569,6 +569,8 @@ def ResolveTargetWindow(file: string = ''): number
   return chosen
 enddef
 
+const WINDOWS_PATHS = has('win32') || has('win64') || has('win95') || has('win32unix')
+
 # 去掉尾部斜杠；保留 Unix 根 "/"；保留 Windows 盘根 "C:/" 的形式
 def RStripSlash(p: string): string
   if p ==# ''
@@ -577,16 +579,16 @@ def RStripSlash(p: string): string
   # Most normalized paths have neither a trailing separator nor a drive
   # suffix. Skip both regular expressions on the hot containment path.
   var tail = strpart(p, strlen(p) - 1)
-  if tail !=# '/' && tail !=# '\' && tail !=# ':'
+  if tail !=# '/' && (!WINDOWS_PATHS || (tail !=# '\' && tail !=# ':'))
     return p
   endif
-  var q = substitute(p, '[\\/]\+$', '', '')
+  var q = substitute(p, WINDOWS_PATHS ? '[\\/]\+$' : '/\+$', '', '')
   # 如果全是斜杠被去没了，说明原本就是根
   if q ==# ''
     return '/'
   endif
   # Windows 盘根保持加斜杠
-  if q =~? '^[A-Za-z]:$'
+  if WINDOWS_PATHS && q =~? '^[A-Za-z]:$'
     return q .. '/'
   endif
   return q
@@ -650,7 +652,7 @@ def NormPath(p: string): string
   # Backslash is a valid Unix filename byte. Treat it as a separator only on
   # platforms where the filesystem does, otherwise completion/execution of a
   # fnameescape()'d literal backslash cannot round-trip.
-  if has('win32') || has('win64') || has('win95') || has('win32unix')
+  if WINDOWS_PATHS
     ap = substitute(ap, '\\', '/', 'g')
   endif
   return RStripSlash(ap)
@@ -659,7 +661,7 @@ enddef
 def PathEq(a: string, b: string): bool
   var x = NormPath(a)
   var y = NormPath(b)
-  if &fileignorecase || has('win32') || has('win64') || has('win95') || has('win32unix')
+  if &fileignorecase || WINDOWS_PATHS
     x = tolower(x)
     y = tolower(y)
   endif
@@ -675,7 +677,7 @@ def IsSubPath(root: string, p: string): bool
   var a = NormPath(p)
 
   # Windows 下不区分大小写
-  if &fileignorecase || has('win32') || has('win64') || has('win95') || has('win32unix')
+  if &fileignorecase || WINDOWS_PATHS
     r = tolower(r)
     a = tolower(a)
   endif
@@ -3540,7 +3542,7 @@ def ScanDirAsync(path: string, force: bool = false)
         # the reveal. This branch replaces (rather than duplicates) the normal
         # scheduled render, keeping render statistics honest.
         Render()
-        if FocusIfPresent(s_reveal_target)
+        if FocusPath(s_reveal_target)
           s_reveal_target = ''
           s_reveal_waiting = {}
           if s_reveal_timer != 0
@@ -4459,7 +4461,7 @@ def UpdateActiveHighlight()
   for rec in values(s_tabs)
     var tabnr = win_id2tabwin(rec.winid)[0]
     var path = ActivePath(tabnr)
-    var lnum = empty(path) ? 0 : PathLine(NormPath(path))
+    var lnum = PathLine(path)
     if rec.matchid > 0
       try
         call matchdelete(rec.matchid, rec.winid)
@@ -4485,7 +4487,12 @@ def EnsurePathLines()
   endif
   var pl: dict<number> = {}
   for i in range(len(s_line_index))
+    # All listed names are immediate children of an absolute, normalized
+    # directory. On Windows the scanner can use native separators.
     var p = get(s_line_index[i], 'path', '')
+    if WINDOWS_PATHS && p !=# ''
+      p = substitute(p, '\\', '/', 'g')
+    endif
     if p !=# '' && !has_key(pl, p)
       pl[p] = i + 1
     endif
@@ -4494,7 +4501,8 @@ def EnsurePathLines()
   s_path_lines_gen = s_line_index_gen
 enddef
 
-# path -> 行号 O(1)；未命中时回退到规范化比较，兼容大小写/斜杠差异。
+# Normalize a missing query once. A filtered, collapsed or out-of-root
+# file must not trigger a filesystem lookup for every visible entry.
 def PathLine(path: string): number
   if path ==# ''
     return 0
@@ -4504,18 +4512,7 @@ def PathLine(path: string): number
   if lnum > 0
     return lnum
   endif
-  var np = NormPath(path)
-  lnum = get(s_path_lines, np, 0)
-  if lnum > 0
-    return lnum
-  endif
-  for i in range(len(s_line_index))
-    var ep = get(s_line_index[i], 'path', '')
-    if ep !=# '' && (ep ==# np || NormPath(ep) ==# np)
-      return i + 1
-    endif
-  endfor
-  return 0
+  return get(s_path_lines, NormPath(path), 0)
 enddef
 
 # git 状态用 text properties 按行染色；随 diff 写入后统一重建，避免错位。
@@ -4581,10 +4578,15 @@ enddef
 # buffer. Diffing means unchanged rows aren't marked modified, so large trees
 # and streaming updates stay smooth.
 # 上一次写进树 buffer 的内容。buffer 由本插件独占且 nomodifiable，所以可以拿
-# 它当 diff 基准，省掉每次渲染都把上万行读回来的开销；行数对不上就退回真读，
-# 保证外部把 buffer 换掉时不会写错。
+# 它当 diff 基准，省掉每次渲染都把上万行读回来的开销。行数或 changedtick
+# 对不上就退回真读，即使外部修改没改变行数也能修复。
 var s_rendered_lines: list<string> = []
 var s_rendered_bufnr: number = -1
+var s_rendered_tick: number = -1
+
+def RenderedBufferCurrent(): bool
+  return s_rendered_bufnr == s_bufnr && s_rendered_tick == getbufvar(s_bufnr, 'changedtick', -2)
+enddef
 
 def BufferLineCount(): number
   var info = getbufinfo(s_bufnr)
@@ -4593,7 +4595,7 @@ enddef
 
 def UpdateBufferDiff(out: list<string>)
   var cur: list<string>
-  if s_rendered_bufnr == s_bufnr && len(s_rendered_lines) == BufferLineCount()
+  if RenderedBufferCurrent() && len(s_rendered_lines) == BufferLineCount()
     cur = s_rendered_lines
   else
     cur = getbufline(s_bufnr, 1, '$')
@@ -4645,6 +4647,7 @@ def UpdateBufferDiff(out: list<string>)
   # baseline. Read the actual buffer once in that rare path instead.
   s_rendered_lines = all_writes_succeeded ? copy(out) : getbufline(s_bufnr, 1, '$')
   s_rendered_bufnr = s_bufnr
+  s_rendered_tick = all_writes_succeeded ? getbufvar(s_bufnr, 'changedtick') : -1
   s_render_stats.last_changed_lines = changed_lines
   var total_changed_lines: number = get(s_render_stats, 'total_changed_lines', 0)
   var buffer_writes: number = get(s_render_stats, 'buffer_writes', 0)
@@ -5116,33 +5119,36 @@ enddef
 # 不再在找不到目标时跳到顶部，保持当前位置
 # 后台渲染也会恢复焦点；直接移动 cursor 避免 :normal 把合成按键
 # 放入 typeahead、使 Vim 离开 SafeState，进而阻塞宿主的下一次动作。
-def FocusPath(path: string): void
+def FocusPath(path: string): bool
   if !WinValid() || path ==# ''
-    return
+    return false
   endif
   var target = PathLine(path)
-  if target > 0
-    try | call win_execute(s_winid, 'call cursor(' .. target .. ', 1)') | catch | endtry
+  if target == 0
+    return false
   endif
+  try
+    call win_execute(s_winid, 'call cursor(' .. target .. ', 1)')
+    return true
+  catch
+    return false
+  endtry
 enddef
 
 def FocusFirstChild(dir_path: string): void
-  if !WinValid()
+  # A directory normally stays under the cursor as it opens. Avoid building
+  # an index for the whole tree when no active file needed one yet.
+  var next_idx = CursorLine()
+  if next_idx == 0
     return
   endif
-  var idx_dir = -1
-  var dir_depth = -1
-  for i in range(len(s_line_index))
-    if get(s_line_index[i], 'path', '') ==# dir_path
-      idx_dir = i
-      dir_depth = get(s_line_index[i], 'depth', -1)
-      break
+  if next_idx > len(s_line_index) || s_line_index[next_idx - 1].path !=# dir_path
+    next_idx = PathLine(dir_path)
+    if next_idx == 0
+      return
     endif
-  endfor
-  if idx_dir < 0
-    return
   endif
-  var next_idx = idx_dir + 1
+  var dir_depth = get(s_line_index[next_idx - 1], 'depth', -1)
   if next_idx < len(s_line_index)
     var next = s_line_index[next_idx]
     if get(next, 'depth', -1) == dir_depth + 1
@@ -6291,24 +6297,12 @@ export def ShowHelp()
 enddef
 
 # ====== Reveal：展开并定位到目标路径 ======
-def FocusIfPresent(path: string): bool
-  var np = NormPath(path)
-  for i in range(len(s_line_index))
-    var ep = get(s_line_index[i], 'path', '')
-    if ep ==# np || (ep !=# '' && NormPath(ep) ==# np)
-      FocusPath(path)
-      return true
-    endif
-  endfor
-  return false
-enddef
-
 def RevealTimerCb(id: number, session_generation: number, reveal_generation: number)
   if !s_open || session_generation != s_session_generation
       || reveal_generation != s_reveal_generation || s_reveal_target ==# ''
     return
   endif
-  if FocusIfPresent(s_reveal_target)
+  if FocusPath(s_reveal_target)
     s_reveal_target = ''
     s_reveal_waiting = {}
     if s_reveal_timer == id
@@ -6383,6 +6377,22 @@ def AttachRevealScan(path: string, reveal_generation: number)
   endif
 enddef
 
+# On an editor switch, the tree often already shows the requested leaf.
+# A valid root slice covers all nested expansions, entries and decorations.
+# Leave the shared buffer, its text properties and other tabs' views alone.
+def FocusRenderedFile(path: string): bool
+  if s_render_cache_off || s_render_deferred || s_render_timer != 0
+      || !empty(s_reveal_waiting) || !empty(s_filter_focus) || !WinValid()
+      || !RenderedBufferCurrent() || s_render_width != winwidth(s_winid)
+      || RenderConfigSig() !=# s_render_cfg_sig
+      || !SubtreeValidPath(s_root, get(g:, 'simpletree_show_root', 1) ? 1 : 0)
+      || !FocusPath(path)
+    return false
+  endif
+  UpdateActiveHighlight()
+  return true
+enddef
+
 def RevealPath(path: string, restoring: bool = false)
   if !s_open || path ==# '' || s_root ==# ''
     return
@@ -6420,7 +6430,9 @@ def RevealPath(path: string, restoring: bool = false)
 
   # Symlink leaves are revealed as entries, never traversed. Directories use
   # their own cache so an explicit directory target can also expand normally.
-  var cur_dir = getftype(ap) ==# 'dir' ? ap : fnamemodify(ap, ':h')
+  var directory = getftype(ap) ==# 'dir'
+  var containing_dir = directory ? ap : fnamemodify(ap, ':h')
+  var cur_dir = containing_dir
   var r = s_root
   var guard = 0
   var chain: list<string> = []
@@ -6451,15 +6463,17 @@ def RevealPath(path: string, restoring: bool = false)
   # first scan predates this reveal; otherwise a top-level target could miss
   # the bounded timer and never be selected after a slow root response.
   AttachRevealScan(r, reveal_generation)
-  var parent = fnamemodify(ap, ':h')
-  var containing_dir = getftype(ap) ==# 'dir' ? ap : parent
   if containing_dir !=# '' && IsSubPath(s_root, containing_dir)
     AttachRevealScan(containing_dir, reveal_generation)
+  endif
+  if !restoring && !directory && FocusRenderedFile(ap)
+    s_reveal_target = ''
+    return
   endif
   Render()
 
   # 改动点：如果目标行已在当前渲染中出现，立刻定位并结束（不给用户可见跳动）
-  if FocusIfPresent(ap)
+  if FocusPath(ap)
     s_reveal_target = ''
     s_reveal_waiting = {}
     return

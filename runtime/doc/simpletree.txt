@@ -70,6 +70,10 @@ and rebuild all services together.
         the existing root. A relative path is always resolved against the tree
         root, independent of :pwd or :lcd. Required ancestors are expanded
         asynchronously and only the newest reveal may move the selection.
+        If the file is already visible and the view is unchanged, reveal and
+        auto-follow move the cursor without rebuilding the tree. On Unix a
+        trailing backslash is part of the filename. Use |fnameescape()| when
+        building a command that includes it.
         The lexical path and every ancestor after symlink resolution must stay
         inside the workspace, including paths that escape and later re-enter;
         missing or escaping paths leave selection, expansion state and render
