@@ -109,7 +109,31 @@ jvide --git-changes --staged --print-locations -0 | jvide --locations-from - -0
 用 =-0= 读写 NUL 分隔清单。最多 5,000 处、8 MiB，每条路径最多 4,096 字节。
 重开时若绝对路径的总长度超过系统命令行上限，请把清单分批打开。
 导出没有结果时退出码为 1，输入无效时为 2。清单只保存跳转位置，可在 =Space ba= 中
-预览或导出到 quickfix。文件变化后位置可能偏移，需要按原匹配范围编辑时请重新搜索。
+预览或导出到 quickfix。文件变化后位置可能偏移。
+
+下次还要按原匹配范围编辑，可以用 =--print-review= 将搜索结果或 Git 改动块保存为
+JSON。支持 =--grep=、=--rg-json= 和 =--git-changes=。把清单放在搜索范围外，
+下次从同一目录重开。也可以通过标准输入传递清单。
+
+#+begin_src sh
+jvide --grep TODO --print-review > ../todo-review.json &&
+jvide --review-from ../todo-review.json
+jvide --git-changes --staged --print-review | jvide --review-from -
+#+end_src
+
+重开后按 =Space ba= 查看结果。在本地终端里，=F4= 可多选当前文件中可编辑的单行匹配，
+=Ctrl-S= 可选择整块改动。清单保留相对路径、顺序、字节列、范围和校验值，不保存源码。
+重开时会先检查整份清单。即使只改了未命中的行，或改动的文件不在本批中，也要重新导出。
+只校验工作区文件内容，不重跑搜索或查询当前暂存区。请只使用可信清单，校验值无法证明来源。
+
+每份清单最多 5,000 处、8 MiB，每条路径最多 4,096 字节。仅支持不经过符号链接、
+不含 NUL 的普通文件。去重后的文件合计最多 64 MiB，校验不同范围时累计处理的内容也限
+64 MiB。长路径超过系统命令行上限时，可以用路径、通配符、行号和逐文件限额分批打开。
+例如每个文件跳过前 10 处，再看接下来的 10 处。
+
+#+begin_src sh
+jvide --review-from ../todo-review.json --skip-per-file 10 --limit-per-file 10
+#+end_src
 
 =--grep= 用 ripgrep 从当前目录递归搜索，在终端 Vim 中打开第一处匹配。
 默认使用区分大小写的正则表达式。加 =--fixed-strings= 搜字面文本，或用
@@ -633,6 +657,10 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 会使整批操作取消，原有参数顺序和标记不变。
 用 =:bwipeout= 清除缓冲区后，列表里的相对路径可能仍在。若切换目录后用 =:badd=
 加入同名文件，Vim 会把这条参数指向新文件。跨目录使用时建议传绝对路径。
+
+只想在树里查看这批文件时，在拥有目标参数列表的窗口运行 =:SimpleTreeFilterArgs=。
+加 =!= 只显示列表中已单独标记的文件。标记目录不会选中其子文件。树会临时展开父目录，
+保留原有标记和撤销历史。参数或标记变化后可再次执行命令更新视图，在树中按 =gF= 恢复原来的展开状态。
 
 要从当前树中挑选文件，按相对树根的路径匹配 Vim 正则。例如标记展开的 =src= 中所有
 可见的 Rust 文件，再取消生成目录中的标记。
@@ -2533,6 +2561,33 @@ long=xxx;2
 每次变换用一次 =u= 撤销。需要至少两行、每行至少两个非空选区，原行合计最多 1 MiB，
 字段总数同时受 =g:simplemulti_max_selections= 和 10,000 项上限约束。
 
+*** 按一列排序，同行字段一起移动
+
+以下三行中，保留行首标签和分隔符，按第二个数据字段的数字顺序排列水果和字母。
+
+#+begin_example
+甲=apple,x10;A
+乙=梨,x2;B
+丙=banana,x02;C
+#+end_example
+
+#+begin_src vim
+:SimpleMultiSearch [^=,;]\+
+:SimpleMultiSlice line 2:
+:SimpleMultiSortRows 2 natural
+#+end_src
+
+#+begin_example
+甲=梨,x2;B
+乙=banana,x02;C
+丙=apple,x10;A
+#+end_example
+
+也可以完成前两步后按 =Space xb= 输入 =2 natural= 。默认按首个选中字段的字节顺序排列，
+=-1= 表示最后一个字段。按 =Space xB= 或使用 =:SimpleMultiSortRows!= 降序排列。
+同值保持原顺序，所以 =x2= 仍在 =x02= 之前。选区数量和行大小限制与转置相同。
+按 =Space x.= 重选排好的字段，按一次 =u= 撤销整次排序。
+
 *** 接着编辑上次的结果
 
 批量编辑后，在保存或继续修改文件前，按 =Space x.= 或运行 =:SimpleMultiReselect= 选中新文字。
@@ -3125,7 +3180,7 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被截断时，请缩小范围或用
 =Tab= 逐行标记。已有的 =F9=、=F10= 映射优先。
 
-按 =F4= 或运行 =:SimpleFinderReview= 可按标记先后顺序复核结果，包括当前筛选隐藏的标记。
+按 =F4= 或运行 =:SimpleFinderReview= 可按导出顺序复核结果，包括当前筛选隐藏的标记。
 复核时用 =Tab= 移除一行，=F9= 清除当前文件的标记，=F10= 清空全部标记。
 清空后会停留在空列表，按 =F4= 或 =Esc= 回到原来的搜索位置。保留需要的行后，
 可直接用 =Ctrl-B= 转为多选，或用 =Ctrl-Q= 导出到 quickfix。
@@ -3146,6 +3201,11 @@ quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被�
 =:SimpleFinderMarkFromTree!=。只匹配显式标记的文件，不展开目录标记。复核时按进入
 复核之前的查询处理，其余标记不变。搜索尚未完成、结果被截断或一次增删超过 8,192 行时，
 请缩小范围后再操作。用 =Shift-F9= 撤销，不影响文件树。
+
+在 Finder 的 =F4= 复核列表中，按 =Shift+↑= 或 =Shift+↓= 将焦点行上移或下移一格。
+焦点跟随该行，首尾不循环。每次移动都可以用 =Shift-F9= 撤销、=Shift-F10= 重做。
+=Ctrl-Q= 和 =Ctrl-L= 分别按调整后的顺序导出到 quickfix 和位置列表，原搜索排序不变。
+终端占用组合键时可自行绑定 =:SimpleFinderMarkUp= 和 =:SimpleFinderMarkDown=。
 
 在 =:SimpleFinderFiles= 中退格或重新输入刚才的查询时，后端可以直接恢复排名、
 高亮和命中数，中文和特殊匹配符也适用。至少有 2,000 个文件时，后端在同一份

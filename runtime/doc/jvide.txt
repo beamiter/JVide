@@ -239,7 +239,34 @@ Split the list if the absolute paths exceed the system command-line limit.
 
 Press Space ba to review the positions. No match text, length or digest
 is saved. After editing a file, search again for up-to-date ranges.
-The list supports terminal layouts and |:SimpleTreeMarkArgs|.
+The list supports terminal layouts and |:SimpleTreeMarkArgs|. To keep
+editable ranges, save a |jvide-review| instead.
+
+                                                       *jvide-review*
+Save search results or Git hunks with --print-review. It works with
+--grep, --rg-json and --git-changes. Save outside the search scope.
+Reopen from the same directory, or read JSON from stdin with - >
+    jvide --grep TODO --print-review > ../todo-review.json &&
+    jvide --review-from ../todo-review.json
+    jvide --git-changes --staged --print-review | jvide --review-from -
+<
+Press Space ba to inspect the results. In a local terminal, use F4 on
+eligible single-line matches in the focused file or CTRL-S for entire
+hunks. See |jvide-search| and |jvide-git-batch|.
+
+The JSON contains relative paths, positions, ranges and checksums, with
+no source text. Use only trusted reviews. Checksums cannot authenticate
+the sender. Reopening verifies every file before filtering. If any file
+changed, even outside a match, regenerate the review. This checks the
+working files without rerunning the query or reading the Git index.
+
+Limits are 5000 items, 8 MiB of JSON and 4096 bytes per path. Files
+must be regular, contain no NULs and have no symlinks in their paths.
+Allow up to 64 MiB of distinct files and 64 MiB of range checks.
+Use path, glob, line and per-file filters to fit smaller argument lists.
+For example, open the second page of ten results per file >
+    jvide --review-from ../todo-review.json --skip-per-file 10 --limit-per-file 10
+<
 
                                                        *jvide-search*
 Search the current directory or import an existing ripgrep result in
@@ -335,6 +362,9 @@ To use the current window's argument list, choose |:SimpleTreeMarkArgs|
 to add files, its ! form to replace marks, |:SimpleTreeMarkIntersectArgs|
 to retain shared files or |:SimpleTreeMarkSubtractArgs| to remove them.
 Multiple locations in the same file produce just one tree mark.
+To show these files without changing marks, use |:SimpleTreeFilterArgs|.
+Add ! to show only explicitly marked files in the list. Repeat to refresh
+the snapshot or press gF in the tree to restore manual expansion.
 
 To mark visible files by root-relative path, use |:SimpleTreeMarkPattern|
 with a Vim pattern. Add ! to remove matching marks. For example >
@@ -395,8 +425,10 @@ line number, byte column and index within the line. See |:SimpleMultiTemplate|.
 
 After a Grep, IGrep or GrepBuffers search, press F9 to mark the focused
 file's matching rows or F10 to mark all current results. Repeat to clear
-the group. Press F4 to review marks in first-mark order, Tab to remove
-one row and Esc to return. See |:SimpleFinderReview| and |simplefinder-keys|.
+the group. Press F4 to review marks, Tab to remove one row and Esc to
+return. Shift+Up and Shift+Down move the focused mark in the export order
+used by CTRL-Q and CTRL-L. See |simplefinder-mark-order|,
+|:SimpleFinderReview| and |simplefinder-keys|.
 Shift-F9 undoes a mark change, including clearing the entire review.
 Shift-F10 redoes it. See |:SimpleFinderMarkUndo| and |:SimpleFinderMarkRedo|.
 With SimpleTree open in the same tab, F5 adds the marked local files to
@@ -416,6 +448,10 @@ padding. Reselecting skips the added spaces. See |:SimpleMultiAlign|.
 If each row has the same number of fields, Space xv reads the columns
 in turn and fills the same slots in row order. Press Space x. followed
 by Space xV to reverse the permutation. See |:SimpleMultiTranspose|.
+To move each row's selected fields together, press Space xb and enter
+2 natural to sort by the second selected field. Use Space xB for
+descending order or -1 for the last field. Labels and separators stay
+in place. Equal keys retain their order. See |:SimpleMultiSortRows|.
 Before saving or editing again, press Space x. to select the resulting
 text, even when byte lengths changed. See |:SimpleMultiReselect|.
 

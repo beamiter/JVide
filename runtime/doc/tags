@@ -154,10 +154,12 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderLines	simplefinder.txt	/*:SimpleFinderLines*
 :SimpleFinderLoclist	simplefinder.txt	/*:SimpleFinderLoclist*
 :SimpleFinderLog	simplefinder.txt	/*:SimpleFinderLog*
+:SimpleFinderMarkDown	simplefinder.txt	/*:SimpleFinderMarkDown*
 :SimpleFinderMarkFromTree	simplefinder.txt	/*:SimpleFinderMarkFromTree*
 :SimpleFinderMarkRedo	simplefinder.txt	/*:SimpleFinderMarkRedo*
 :SimpleFinderMarkTree	simplefinder.txt	/*:SimpleFinderMarkTree*
 :SimpleFinderMarkUndo	simplefinder.txt	/*:SimpleFinderMarkUndo*
+:SimpleFinderMarkUp	simplefinder.txt	/*:SimpleFinderMarkUp*
 :SimpleFinderMarks	simplefinder.txt	/*:SimpleFinderMarks*
 :SimpleFinderQuickfix	simplefinder.txt	/*:SimpleFinderQuickfix*
 :SimpleFinderRecent	simplefinder.txt	/*:SimpleFinderRecent*
@@ -297,6 +299,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiSkip	simplemulti.txt	/*:SimpleMultiSkip*
 :SimpleMultiSlice	simplemulti.txt	/*:SimpleMultiSlice*
 :SimpleMultiSort	simplemulti.txt	/*:SimpleMultiSort*
+:SimpleMultiSortRows	simplemulti.txt	/*:SimpleMultiSortRows*
 :SimpleMultiSubstitute	simplemulti.txt	/*:SimpleMultiSubstitute*
 :SimpleMultiTemplate	simplemulti.txt	/*:SimpleMultiTemplate*
 :SimpleMultiTransform	simplemulti.txt	/*:SimpleMultiTransform*
@@ -355,6 +358,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeClose	simpletree.txt	/*:SimpleTreeClose*
 :SimpleTreeColumns	simpletree.txt	/*:SimpleTreeColumns*
 :SimpleTreeDebug	simpletree.txt	/*:SimpleTreeDebug*
+:SimpleTreeFilterArgs	simpletree.txt	/*:SimpleTreeFilterArgs*
 :SimpleTreeFilterBookmarks	simpletree.txt	/*:SimpleTreeFilterBookmarks*
 :SimpleTreeFilterGit	simpletree.txt	/*:SimpleTreeFilterGit*
 :SimpleTreeFilterMarked	simpletree.txt	/*:SimpleTreeFilterMarked*
@@ -870,6 +874,7 @@ jvide-lines	jvide.txt	/*jvide-lines*
 jvide-locations	jvide.txt	/*jvide-locations*
 jvide-per-file	jvide.txt	/*jvide-per-file*
 jvide-print-paths	jvide.txt	/*jvide-print-paths*
+jvide-review	jvide.txt	/*jvide-review*
 jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
 jvide-terminal-preview	jvide.txt	/*jvide-terminal-preview*
@@ -962,6 +967,7 @@ simplefinder-intro	simplefinder.txt	/*simplefinder-intro*
 simplefinder-keys	simplefinder.txt	/*simplefinder-keys*
 simplefinder-mappings	simplefinder.txt	/*simplefinder-mappings*
 simplefinder-mark-history	simplefinder.txt	/*simplefinder-mark-history*
+simplefinder-mark-order	simplefinder.txt	/*simplefinder-mark-order*
 simplefinder-plugs	simplefinder.txt	/*simplefinder-plugs*
 simplefinder-preview	simplefinder.txt	/*simplefinder-preview*
 simplefinder-remote	simplefinder.txt	/*simplefinder-remote*
@@ -1150,6 +1156,7 @@ simpletree#ExternalMarkedPaths()	simpletree.txt	/*simpletree#ExternalMarkedPaths
 simpletree#ExternalSelectedNode()	simpletree.txt	/*simpletree#ExternalSelectedNode()*
 simpletree#ExternalSelectedPath()	simpletree.txt	/*simpletree#ExternalSelectedPath()*
 simpletree#ExternalSetRoot()	simpletree.txt	/*simpletree#ExternalSetRoot()*
+simpletree#FilterArgs()	simpletree.txt	/*simpletree#FilterArgs()*
 simpletree#MarkArgs()	simpletree.txt	/*simpletree#MarkArgs()*
 simpletree#MarkPaths()	simpletree.txt	/*simpletree#MarkPaths()*
 simpletree#MarkPattern()	simpletree.txt	/*simpletree#MarkPattern()*
