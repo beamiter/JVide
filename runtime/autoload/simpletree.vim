@@ -6507,13 +6507,6 @@ def RevealPath(path: string, restoring: bool = false)
     Log('RevealPath: target outside root; skipped: ' .. ap, 'WarningMsg')
     return
   endif
-  # Following the editor while reviewing a snapshot must not persist the
-  # temporary expansion or unhide other paths behind the filter.
-  var reviewing = s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks'
-  if reviewing && !has_key(s_filter_hits, ap) && !FilterForcesExpand(ap)
-    UpdateActiveHighlight()
-    return
-  endif
   s_reveal_generation += 1
   var reveal_generation = s_reveal_generation
   s_reveal_target = ap
@@ -6521,6 +6514,15 @@ def RevealPath(path: string, restoring: bool = false)
   if s_reveal_timer != 0
     try | call timer_stop(s_reveal_timer) | catch | endtry
     s_reveal_timer = 0
+  endif
+
+  # Even a target hidden by the snapshot supersedes the preceding reveal.
+  # Retire its callbacks above, then leave the temporary expansion alone.
+  var reviewing = s_filter_source ==# 'marked' || s_filter_source ==# 'bookmarks'
+  if reviewing && !has_key(s_filter_hits, ap) && !FilterForcesExpand(ap)
+    s_reveal_target = ''
+    UpdateActiveHighlight()
+    return
   endif
 
   # 目标本身或相对根路径中的任一祖先是点目录时，都必须先显示隐藏项。
@@ -8086,13 +8088,16 @@ def FilterSavedPaths(bookmarks: bool)
   if s_filter_source ==# source && s_filter_hits ==# paths
     # A Git job can be pending while the previous snapshot is still visible.
     CancelGitFilter()
-    return
+  else
+    ApplyFilter('', source, paths)
+    # A FilterChanged listener may already have replaced this snapshot.
+    if s_filter_hits isnot paths
+      return
+    endif
   endif
-  ApplyFilter('', source, paths)
-  # A file imported from quickfix can be newer than the cached directory
-  # listing. Refresh only cached parents missing a row, never every branch.
-  # A FilterChanged listener may already have replaced this snapshot.
-  if s_filter_hits isnot paths || s_render_deferred
+  # A new file or a restored bookmark can be newer than a cached listing.
+  # Retry missing rows even for an unchanged snapshot, without a new event.
+  if s_render_deferred
     return
   endif
   for path in keys(s_filter_ancestors) + keys(paths)

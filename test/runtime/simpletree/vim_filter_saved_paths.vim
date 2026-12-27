@@ -108,7 +108,13 @@ normal gB
 assert_equal(ACTIVE, RenderState(), 'do not publish a partial snapshot')
 g:simpletree_filter_max_results = 2
 normal gB
+# A newer reveal outside the snapshot must retire a pending reveal.
+# Neither the async scan nor its fallback timer may steal the cursor.
+SimpleTreeReveal docs/guide.txt
+cursor(1, 1)
+SimpleTreeReveal open/manual.txt
 Await('guide.txt')
+assert_equal(ROOT, simpletree#ExternalSelectedPath())
 assert_equal({source: 'bookmarks', count: 2, query: ''}, g:events[-1])
 assert_true(match(Lines(), 'collection') >= 0)
 assert_equal(-1, match(Lines(), 'child.txt\|escape\|alias\|manual.txt\|marked file'))
@@ -120,6 +126,18 @@ SimpleTreeReveal docs/guide.txt
 assert_equal(BOOK, simpletree#ExternalSelectedPath())
 SimpleTreeRefresh
 Await('guide.txt')
+
+# A refresh while a bookmark is missing caches an empty parent. If the
+# file returns, retrying the same snapshot must update just that branch.
+const BOOK_EVENTS = len(g:events)
+assert_equal(0, delete(BOOK))
+SimpleTreeRefresh
+Await('docs')
+assert_equal(-1, match(Lines(), 'guide.txt'))
+writefile(['test'], BOOK)
+normal gB
+Await('guide.txt')
+assert_equal(BOOK_EVENTS, len(g:events))
 normal gF
 Await('manual.txt')
 assert_equal(ORIGINAL, Lines())

@@ -210,15 +210,19 @@ and rebuild all services together.
         in its contents. A tree must be open in this tab.
 
         The view is a snapshot. Adding or removing marks or bookmarks
-        updates their symbols. Repeat gV or gB to update the set of rows.
-        Refreshing retains the snapshot. Use gF to restore your manual
-        expansion. Batch operations still act on all marks.
+        updates their symbols. Repeat gV or gB to update the rows, even
+        when a bookmarked file disappears and later returns. Refreshing
+        retains the snapshot. Use gF to restore your manual expansion.
+        Batch operations still act on all marks.
 
         Missing paths, unreadable files, symbolic links, hidden dotfiles
-        and paths outside the root are skipped. Ignore settings still
-        apply. Neither command prunes bookmarks or changes the marks.
-        An empty set or more than |g:simpletree_filter_max_results| paths
-        leaves the current view intact.
+        and paths outside the root are skipped. Neither command prunes
+        bookmarks or changes the marks. An empty set or more than
+        |g:simpletree_filter_max_results| paths leaves the view intact.
+
+        The path count and limit are checked before the directory scanner
+        applies Git and .ignore rules. The tree can show fewer matches or
+        only the root. Press I to toggle ignore filtering.
 
                                              *:SimpleTreeFilterGit*
 :SimpleTreeFilterGit[!]
