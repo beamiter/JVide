@@ -25,6 +25,11 @@ var s_cache: dict<any> = {}
 var s_history: dict<list<dict<any>>> = {}
 const HISTORY_LIMIT = 32
 
+# One post-edit set per buffer. Keep only byte ranges, never the original
+# or replacement strings. A new edit invalidates these independently of
+# the selection-only undo stack.
+var s_results: dict<dict<any>> = {}
+
 # `keys` is the Key() set of `items`, carried alongside so that AddItem() can
 # reject a duplicate with a hash lookup.  It used to rebuild the whole key list
 # with index(mapnew(...)) on every add, which made a run of selections
@@ -283,6 +288,32 @@ def ForgetHistory(buf: number)
   if has_key(s_history, buf)
     remove(s_history, buf)
   endif
+enddef
+
+export def ForgetResult(buf: number)
+  if has_key(s_results, buf)
+    remove(s_results, buf)
+  endif
+enddef
+
+# Workbench/status queries must not create a session or scan the text.
+export def CanReselect(): bool
+  var buf = bufnr()
+  var result = get(s_results, buf, {})
+  return !empty(result) && !s_applying && &l:modifiable && !&l:readonly
+    && result.tick == b:changedtick && result.encoding ==# &encoding
+    && len(result.items) <= MaximumSelections()
+    && empty(LiveState(buf)) && result.file ==# expand('%:p')
+enddef
+
+export def Reselect(): bool
+  if !CanReselect()
+    return false
+  endif
+  var result = s_results[bufnr()]
+  # The live session is buffer-local and can be inspected by other plugins.
+  # Keep the private snapshot independent for a later Clear and Reselect.
+  return ActivateRanges(deepcopy(result.items), result.items[result.primary])
 enddef
 
 def Remember()
@@ -1418,10 +1449,34 @@ def CaseStyle(text: string): string
   return text ==# InitialUpper(lower) ? 'initial' : 'literal'
 enddef
 
+# Validate the seams as we assemble a line. Slicing a finished megabyte
+# line for every result would repeatedly copy the whole line in Vim9.
+def WholeBoundary(left: string, right: string): bool
+  return left ==# '' || right ==# '' || Boundary(left .. strpart(right, 0, 6), strlen(left))
+enddef
+
+# Each result occupies one part. A gap may span several parts after
+# insertions or empty replacements. Treat it as one string to pair runs
+# of regional indicators from the previous validated boundary.
+def ResultGap(parts: list<string>, previous: number, following: number): bool
+  var left = previous < 0 ? '' : parts[previous]
+  if previous + 1 < following
+    var gap = previous + 2 == following ? parts[previous + 1]
+      : join(parts[previous + 1 : following - 1], '')
+    if gap !=# ''
+      if !WholeBoundary(left, gap)
+        return false
+      endif
+      left = gap
+    endif
+  endif
+  return following == len(parts) || WholeBoundary(left, parts[following])
+enddef
+
 # Assemble each affected line once in buffer order. This also fixes the
 # order for register distribution when selection wrapped past the last line.
 def Plan(items: list<dict<any>>, kind: string, values: list<string>,
-    sources: dict<string> = {}): list<dict<any>>
+    sources: dict<string> = {}, result: dict<any> = {}): list<dict<any>>
   var rows: list<dict<any>> = []
   # The prompt preview and the final edit use the same variants. Build
   # them once per plan, even when a line contains hundreds of matches.
@@ -1434,6 +1489,8 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
     endif
   endif
   var keep_case = !empty(variants)
+  var track = !empty(result) && kind !=# 'delete'
+  var inserting = kind ==# 'insert' || kind ==# 'append'
   var i = 0
   while i < len(items)
     var lnum = items[i].lnum
@@ -1444,6 +1501,8 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
     var parts: list<string> = []
     var offset = 0
     var first = items[i].col
+    var shift = 0
+    var previous = -1
     while i < len(items) && items[i].lnum == lnum
       var item = items[i]
       var start = item.col - 1
@@ -1463,13 +1522,33 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
         add(parts, strpart(text, start - base, item.length))
       endif
       if kind ==# 'surround'
-        add(parts, values[0])
-        add(parts, strpart(text, start - base, item.length))
-        add(parts, values[1])
+        add(parts, values[0] .. strpart(text, start - base, item.length) .. values[1])
       elseif keep_case
         add(parts, variants[CaseStyle(strpart(text, start - base, item.length))])
       elseif kind !=# 'delete'
         add(parts, values[len(values) == 1 ? 0 : i])
+      endif
+      # Only the full edit tracks results. Record every nonempty output,
+      # including unchanged slots/rows, before adding a retained suffix.
+      # Insert and append select just the new bytes. Surround includes
+      # both delimiters and the selected text between them.
+      if track
+        var width = strlen(parts[-1])
+        if width > 0
+          var next = len(parts) - 1
+          if !ResultGap(parts, previous, next)
+            track = false
+            result.items = []
+          else
+            previous = next
+            var col = item.col + shift + (kind ==# 'append' ? item.length : 0)
+            if item is result.current
+              result.primary = len(result.items)
+            endif
+            add(result.items, {lnum: lnum, col: col, length: width})
+          endif
+        endif
+        shift += width - (inserting ? 0 : item.length)
       endif
       if kind ==# 'insert'
         add(parts, strpart(text, start - base, item.length))
@@ -1478,6 +1557,10 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
       i += 1
     endwhile
     add(parts, strpart(text, offset - base))
+    if track && previous >= 0 && !ResultGap(parts, previous, len(parts))
+      track = false
+      result.items = []
+    endif
     var after = join(parts, '')
     if after !=# before
       add(rows, {lnum: lnum, before: before, after: after, col: first})
@@ -1486,14 +1569,18 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
   return rows
 enddef
 
-def Apply(state: dict<any>, kind: string, values: list<string>)
-  var rows = Plan(FileOrder(state.items), kind, values)
-  if kind !=# 'replace!' || !empty(rows)
-    ApplyRows(rows)
+def Apply(ordered: list<dict<any>>, kind: string, values: list<string>,
+    clear_noop: bool = false): bool
+  var state = State()
+  var result = {items: [], primary: 0, current: get(state.items, state.primary, {})}
+  var rows = kind ==# 'template' ? TemplatePlan(ordered, kind, values, {}, result)
+    : Plan(ordered, kind, values, {}, result)
+  if empty(rows)
+    if clear_noop
+      Clear()
+    endif
+    return false
   endif
-enddef
-
-def ApplyRows(rows: list<dict<any>>)
   s_applying = true
   try
     var first = true
@@ -1501,13 +1588,24 @@ def ApplyRows(rows: list<dict<any>>)
       if !first
         undojoin
       endif
-      setline(row.lnum, row.after)
+      if setline(row.lnum, row.after) != 0
+        return false
+      endif
       first = false
     endfor
+    # Adjacent replacements can form one character (combining marks,
+    # flags, ZWJ). Commit the text as usual, but never offer a partial
+    # character to the next edit. Publish before Clear() notifies observers.
+    ForgetResult(bufnr())
+    if !empty(result.items)
+      s_results[bufnr()] = {items: result.items, primary: result.primary,
+        tick: b:changedtick, file: expand('%:p'), encoding: &encoding}
+    endif
   finally
     s_applying = false
+    Clear()
   endtry
-  Clear()
+  return true
 enddef
 
 # Return [value] or [] so the entire signed range remains available.
@@ -1580,12 +1678,7 @@ export def Number(args: string = ''): bool
     endif
     add(values, value)
   endfor
-  var rows = Plan(FileOrder(state.items), 'replace', values)
-  if empty(rows)
-    return false
-  endif
-  ApplyRows(rows)
-  return true
+  return Apply(FileOrder(state.items), 'replace', values)
 enddef
 
 def AdjustedText(text: string, value: number): string
@@ -1628,12 +1721,7 @@ export def Adjust(delta: string = ''): bool
     endif
     values[i] = AdjustedText(text, parsed[0] + step)
   endfor
-  var rows = Plan(ordered, 'replace', values)
-  if empty(rows)
-    return false
-  endif
-  ApplyRows(rows)
-  return true
+  return Apply(ordered, 'replace', values)
 enddef
 
 def Register(name: string): string
@@ -1716,7 +1804,7 @@ enddef
 # Compile a single row of literal parts and reusable slots. A counter
 # holds only its current state, even for thousands of selections.
 def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
-    sources: dict<string> = {}): list<dict<any>>
+    sources: dict<string> = {}, result: dict<any> = {}): list<dict<any>>
   # Only the interactive preview passes excerpts. Confirmation always
   # reads the complete buffer and reports validation errors.
   var report = empty(sources)
@@ -1820,7 +1908,7 @@ def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
     endif
     add(values, replacement)
   endfor
-  return Plan(ordered, 'replace', values, sources)
+  return Plan(ordered, 'replace', values, sources, result)
 enddef
 
 export def Template(pattern: string = ''): bool
@@ -1835,12 +1923,7 @@ export def Template(pattern: string = ''): bool
       return false
     endif
   endif
-  var rows = TemplatePlan(FileOrder(state.items), 'template', [value])
-  if empty(rows)
-    return false
-  endif
-  ApplyRows(rows)
-  return true
+  return Apply(FileOrder(state.items), 'template', [value])
 enddef
 
 # Filtered lists can replace the title, context and order. Keep an
@@ -2312,12 +2395,7 @@ def Reorder(kind: string, args: string, descending: bool = false): bool
   endwhile
   # Moving adjacent selections can leave a line identical, for example
   # swapping "a" and "aa". Keep those sessions available for another edit.
-  var rows = result ==# values ? [] : Plan(ordered, 'replace', result)
-  if empty(rows)
-    return false
-  endif
-  ApplyRows(rows)
-  return true
+  return result !=# values && Apply(ordered, 'replace', result)
 enddef
 
 export def Sort(args: string = '', descending: bool = false): bool
@@ -2340,7 +2418,8 @@ export def Transform(kind: string): bool
   if empty(state) || !&l:modifiable || &l:readonly
     return false
   endif
-  var values = SelectedText(FileOrder(state.items))
+  var ordered = FileOrder(state.items)
+  var values = SelectedText(ordered)
   if empty(values)
     echo '[SimpleMulti] Transform requires text selections'
     return false
@@ -2374,8 +2453,7 @@ export def Transform(kind: string): bool
   if result ==# values
     return false
   endif
-  Apply(state, 'replace', result)
-  return true
+  return Apply(ordered, 'replace', result)
 enddef
 
 # Keep the fields as data, never as an Ex command. A backslash and the
@@ -2453,12 +2531,7 @@ export def Substitute(args: string): bool
       noautocmd &ignorecase = saved_case
     endif
   endtry
-  var rows = Plan(ordered, 'replace', values)
-  if empty(rows)
-    return false
-  endif
-  ApplyRows(rows)
-  return true
+  return Apply(ordered, 'replace', values)
 enddef
 
 export def Yank(name: string = '')
@@ -2484,7 +2557,7 @@ def PasteRows(state: dict<any>, rows: list<string>)
     echo $'[SimpleMulti] Expected one line or {len(state.items)} lines'
     return
   endif
-  Apply(state, 'replace', rows)
+  Apply(FileOrder(state.items), 'replace', rows, true)
 enddef
 
 def ClipboardReady(request: dict<any>, ok: bool, text: string)
@@ -2536,9 +2609,7 @@ export def Surround(left: string, right: string): bool
       || left ==# '' || right ==# '' || left =~# '[\r\n]' || right =~# '[\r\n]'
     return false
   endif
-  var tick = b:changedtick
-  Apply(state, 'surround', [left, right])
-  return b:changedtick != tick
+  return Apply(FileOrder(state.items), 'surround', [left, right])
 enddef
 
 # input() runs timers. Recheck the same buffer, text and selection after
@@ -2578,7 +2649,7 @@ export def Edit(kind: string, argument: string)
     echo '[SimpleMulti] Use single-line text'
     return
   endif
-  Apply(state, kind, [value])
+  Apply(FileOrder(state.items), kind, [value], kind !=# 'replace!')
 enddef
 
 export def Clear()
@@ -2623,6 +2694,7 @@ export def Invalidate()
     return
   endif
   ForgetHistory(bufnr())
+  ForgetResult(bufnr())
   if !empty(state.items)
     Clear()
     return
@@ -2651,6 +2723,7 @@ enddef
 
 export def OnWipe(buf: number)
   ForgetHistory(buf)
+  ForgetResult(buf)
   if get(s_cache, 'bufnr', -1) == buf
     s_cache = {}
   endif

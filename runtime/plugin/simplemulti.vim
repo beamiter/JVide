@@ -58,6 +58,7 @@ command! -count=1 SimpleMultiAbove simplemulti#Vertical(-1, <count>)
 command! -count=1 SimpleMultiBelow simplemulti#Vertical(1, <count>)
 command! SimpleMultiRemove simplemulti#RemoveCurrent()
 command! SimpleMultiClear simplemulti#Clear()
+command! SimpleMultiReselect simplemulti#Reselect()
 command! SimpleMultiUndo simplemulti#UndoSelection()
 command! -bang -nargs=* SimpleMultiReplace simplemulti#Edit('replace<bang>', <q-args>)
 command! -nargs=+ SimpleMultiSubstitute simplemulti#Substitute(<q-args>)
@@ -99,6 +100,7 @@ nnoremap <silent> <Plug>(simplemulti-paste) <ScriptCmd>simplemulti#Paste(v:regis
 nnoremap <silent> <Plug>(simplemulti-above) <ScriptCmd>simplemulti#Vertical(-1, v:count1)<CR>
 nnoremap <silent> <Plug>(simplemulti-below) <ScriptCmd>simplemulti#Vertical(1, v:count1)<CR>
 nnoremap <silent> <Plug>(simplemulti-clear) <ScriptCmd>simplemulti#Clear()<CR>
+nnoremap <silent> <Plug>(simplemulti-reselect) <Cmd>SimpleMultiReselect<CR>
 nnoremap <silent> <Plug>(simplemulti-undo) <Cmd>SimpleMultiUndo<CR>
 
 # A default key is installed only into a slot that is still free, and only when
@@ -128,6 +130,7 @@ simplemulti#Setup()
 augroup SimpleMulti
   autocmd!
   autocmd TextChanged,TextChangedI * simplemulti#Invalidate()
+  autocmd BufFilePost * simplemulti#ForgetResult(str2nr(expand('<abuf>')))
   autocmd BufUnload,BufWipeout * simplemulti#OnWipe(str2nr(expand('<abuf>')))
   autocmd ColorScheme * call simplemulti#SetupHighlights()
 augroup END

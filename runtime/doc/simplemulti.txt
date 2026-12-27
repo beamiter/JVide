@@ -23,6 +23,7 @@
 *:SimpleMultiDelete*           Delete all selections.
 *:SimpleMultiRemove*           Remove the primary selection.
 *:SimpleMultiClear*            Clear selections.
+|:SimpleMultiReselect|         Select the results of the last batch edit.
 *:SimpleMultiUndo*             Undo the last change to the selection set.
 
 The Normal-mode next/above/below mappings accept a count. For example,
@@ -35,6 +36,38 @@ set and cursor after an addition, skip, removal, clear or refinement.
 Cycling focus alone does not use an undo step. The last 32 steps belong
 to the current buffer. Editing text or unloading the buffer discards them.
 Use |u| for edits. Native undo cannot bring old selection history back.
+
+                                                   *:SimpleMultiReselect*
+:SimpleMultiReselect
+    Select the results of the last SimpleMulti text edit in this buffer.
+    For example, keep the first field of each row, sort the rest, then
+    number them from 01 on each line. With nonempty comma-separated fields
+    this turns "id,x10,x2" into "id,01_x2,02_x10" >
+        :SimpleMultiSearch [^,]\+
+        :SimpleMultiSlice line 2:
+        :SimpleMultiSort line natural
+        :SimpleMultiReselect
+        :SimpleMultiTemplate {i:2}_{text}
+<
+    A successful edit clears the active selections. Reselect uses the
+    new byte positions, including unchanged fields in the same batch.
+    Empty results are skipped. If the primary field disappears, the first
+    surviving field becomes primary. Insert and Append select only the new
+    text. Surround includes both delimiters. Insertions at vertical cursors
+    become text selections. :SimpleMultiAll stays inside the result set.
+
+    Reselect leaves the cursor, registers and text untouched. Use
+    :SimpleMultiUndo to undo the selection. In the example, pressing |u|
+    once undoes the numbering and pressing it again undoes the sort.
+
+    Reselect is unavailable while any selection is active. Clear it to use
+    the saved result again. Any change to |b:changedtick| invalidates the
+    result, including undo, redo and saving a modified buffer. Renaming or
+    unloading the buffer also discards it. No set is saved after deletion
+    of every field or when any result boundary would split a character.
+    The buffer must be editable and the number of fields must fit
+    g:simplemulti_max_selections. The Normal-mode mapping target is
+    <Plug>(simplemulti-reselect).
 
 Replace, Template, Insert and Append prompt when no text is supplied. Escape
 or an empty answer keeps both text and selections intact. To erase selected
@@ -489,6 +522,12 @@ simplemulti#Template([{template}])
 simplemulti#Adjust([{delta}])
     Accept a signed decimal string as for |:SimpleMultiAdjust|.
     Return true if the command changed the buffer.
+simplemulti#CanReselect()
+    Return whether |:SimpleMultiReselect| is available without reading
+    buffer lines, copying ranges or starting a session.
+simplemulti#Reselect()
+    Apply |:SimpleMultiReselect|. Return true on success. On failure
+    existing selections and selection history stay intact.
 simplemulti#CanUndoSelection([buf])
     Return whether selection undo is available for this buffer.
 simplemulti#UndoSelection()
