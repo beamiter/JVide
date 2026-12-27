@@ -79,6 +79,16 @@ endfunction
 function! CoreOnExit(code, restarting) abort
   call add(s:exits, {'code': a:code, 'restarting': a:restarting})
 endfunction
+function! CoreWaitForExitOnStart() abort
+  call assert_true(s:Wait('len(s:exits) > 0', 3000), 'the broken exec exits during startup')
+endfunction
+function! CoreReplaceOnExit(code, restarting) abort
+  call CoreOnExit(a:code, a:restarting)
+  let g:core_test_path = s:fake
+  call s:C('Configure', 'OnStart', function('g:CoreOnStart'))
+  call s:C('Configure', 'OnExit', function('g:CoreOnExit'))
+  call assert_true(s:C('Ensure'), 'the exit callback can start a replacement')
+endfunction
 function! CoreStopOnReady(proto, caps) abort
   call add(s:ready, {'proto': a:proto, 'caps': a:caps})
   call s:C('Stop')
@@ -139,16 +149,9 @@ let &runtimepath = s:saved_rtp
 " the old bug was a cached `running` flag that stayed true for the rest of the
 " session.
 "
-" Ensure()'s `job_status(started) !=# 'run'` guard is NOT what does that here,
-" and this section used to be written as though it were.  On Unix job_start()
-" cannot report an exec failure synchronously: it forks, and the child does not
-" reach execvp() until after job_start() has returned, so job_status() answers
-" 'run' for a missing binary, a bad interpreter line and a non-ELF file alike
-" (measured on Vim 9.2; 'fail' is reachable only where the platform fails the
-" spawn itself, i.e. a CreateProcess error on Windows or a failed fork()).  The
-" guard is kept for those platforms, but nothing on this one can delete it and
-" be caught, so the assertions below pin what is actually observable: the
-" failure is asynchronous, and it has to arrive.
+" The child's execvp() can fail before the parent calls job_status().
+" That first probe can run exit_cb inline. Whether the callback ran inside
+" Ensure() or later, it owns the same crash report and the same exit count.
 call s:Fresh({'auto_restart': v:false})
 let s:notexec = s:root .. '/tests/core-not-executable'
 call writefile(['#!/nonexistent/interpreter', 'true'], s:notexec)
@@ -157,7 +160,7 @@ let g:core_test_path = s:notexec
 call assert_true(executable(s:notexec), 'the fixture is executable but cannot exec')
 call s:C('Ensure')
 call assert_true(s:Wait('!s:C("IsRunning")', 3000), 'a failed exec must not stay "running"')
-call assert_true(len(s:exits) >= 1,
+call assert_equal(1, len(s:exits),
       \ 'OnExit fires: a caller that gated on Ensure() has to learn the start died')
 call assert_equal(1, s:C('Health').crashes,
       \ 'and it is counted as a crash, which is what eventually trips the breaker')
@@ -168,6 +171,22 @@ call assert_false(s:C('Ready'), 'a dead daemon is never ready')
 call assert_false(s:C('Negotiated'))
 call assert_true(s:C('HealthLines')[0] =~# '^\[ERROR\]',
       \ 'and the health report leads with the failure, not with [OK]')
+
+" Make the callback run before Ensure() returns on both schedules. If the
+" first probe did not reap the child, OnStart lets Vim service the exit.
+" This callback immediately starts a healthy, handshake-free replacement.
+call s:Fresh({'auto_restart': v:false, 'handshake': {},
+      \ 'OnStart': function('g:CoreWaitForExitOnStart'),
+      \ 'OnExit': function('g:CoreReplaceOnExit')})
+let g:core_test_path = s:notexec
+call assert_false(s:C('Ensure'), 'a start that already exited was not accepted')
+call assert_equal(1, len(s:exits))
+call assert_equal(1, s:C('Health').crashes)
+call assert_true(s:C('Ready'), 'the failed start must not detach the replacement')
+call assert_equal(1, len(s:ready), 'only the replacement can fire OnReady')
+call assert_equal('', s:C('Health').last_error, 'the replacement owns its health')
+call s:C('Stop', v:true)
+call assert_true(s:Wait('!s:C("IsRunning")', 3000))
 call delete(s:notexec)
 
 " The same guard, in the window it actually exists for.  A daemon that dies

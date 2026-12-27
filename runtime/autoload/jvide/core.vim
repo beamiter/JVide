@@ -823,6 +823,9 @@ export def Ensure(s: dict<any>): bool
 
   s.generation += 1
   var generation = s.generation
+  var exited = false
+  # An immediate exit must report this attempt's failure even on a retry.
+  s.last_error = ''
 
   # Two fences, not one.  The generation check drops output from a superseded
   # job; the s.stopping check drops output that was already queued when the
@@ -850,6 +853,7 @@ export def Ensure(s: dict<any>): bool
     endif
   }
   opts.exit_cb = (_, code) => {
+    exited = true
     OnExit(s, generation, code)
   }
 
@@ -857,20 +861,21 @@ export def Ensure(s: dict<any>): bool
   try
     started = daemon.Start(s.service, argv, opts)
   catch
-    s.session = {}
-    Notify(s, 'job_start failed: ' .. v:exception)
+    if !exited && generation == s.generation
+      s.session = {}
+      Notify(s, 'job_start failed: ' .. v:exception)
+    endif
     return false
   endtry
 
-  # job_start() succeeds even when the spawn did not, and only job_status()
-  # knows.  This catches a synchronous spawn failure — a CreateProcess error on
-  # Windows, a failed fork() anywhere.  It cannot catch a failed *exec* on
-  # Unix: the child does not reach execvp() until after job_start() has
-  # returned, so job_status() answers 'run' here for a missing binary or a bad
-  # interpreter line, and that failure arrives later through exit_cb like any
-  # other death.  IsRunning() is what stays honest in the meantime, because it
-  # re-queries job_status() on every call instead of caching a flag.
-  if !daemon.Running(started)
+  # job_status() can reap a fast-exiting child and run exit_cb inline.
+  # OnExit owns the diagnostic, and its callbacks may already have started
+  # a replacement. Only a failed spawn without an exit needs a generic error.
+  var running = daemon.Running(started)
+  if exited || generation != s.generation
+    return false
+  endif
+  if !running
     s.session = {}
     Notify(s, printf('daemon failed to start (%s)', exe))
     return false
@@ -886,10 +891,13 @@ export def Ensure(s: dict<any>): bool
   s.handshake_failed = false
   s.started_ms = NowMs()
   s.start_count += 1
-  s.last_error = ''
   Log(s, printf('daemon started: %s', exe))
 
   Fire(s, 'OnStart', [])
+  # OnStart can itself check liveness or let Vim service exit callbacks.
+  if exited || generation != s.generation || s.stopping
+    return false
+  endif
   SendHandshake(s)
   return true
 enddef
