@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::env;
 use std::io::{self, BufRead, Write};
 
@@ -21,7 +22,9 @@ const CLASS_NONE: u8 = b'n';
 struct SampleGroup {
     start: usize,
     end: usize,
-    samples: [String; 4],
+    // One byte per source column. Each sample uses its own left-hand
+    // Braille bit, so we only have to remember ink, not the source text.
+    columns: Vec<u8>,
     // One class byte per sample line.  The frontend sends `nnnn` when syntax
     // colouring is off, so the field count never varies with the option.
     classes: [u8; 4],
@@ -157,10 +160,13 @@ fn handle_record<W: Write>(
             }
         }
         "E" => {
-            let id = fields
-                .get(1)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
+            let id = match parse_u64(&fields, 1, 0, "request ID") {
+                Ok(id) => id,
+                Err((id, message)) => {
+                    *pending = None;
+                    return write_error(out, id, &message);
+                }
+            };
             if fields.len() != 2 {
                 write_error(
                     out,
@@ -377,26 +383,24 @@ fn parse_group(fields: &[&str], pending: Option<&mut RenderRequest>) -> Result<(
         ));
     }
 
-    let samples = [
-        decode_field(fields[4]).map_err(|message| (id, message))?,
-        decode_field(fields[5]).map_err(|message| (id, message))?,
-        decode_field(fields[6]).map_err(|message| (id, message))?,
-        decode_field(fields[7]).map_err(|message| (id, message))?,
-    ];
-    if samples
-        .iter()
-        .any(|sample| sample.chars().count() > request.max_columns)
-    {
-        return Err((
-            id,
-            "sample exceeds the declared maximum column count".to_string(),
-        ));
+    let mut columns = vec![0; request.max_columns];
+    let mut used = 0;
+    for (row, field) in fields[4..8].iter().enumerate() {
+        let sample = decode_field(field).map_err(|message| (id, message))?;
+        if sample.len() > request.max_columns && sample.chars().count() > request.max_columns {
+            return Err((
+                id,
+                "sample exceeds the declared maximum column count".to_string(),
+            ));
+        }
+        used = used.max(mark_line(&sample, &mut columns, request.tabstop, row));
     }
+    columns.truncate(used);
     let classes = parse_classes(fields[8]).map_err(|message| (id, message))?;
     request.groups.push(SampleGroup {
         start,
         end,
-        samples,
+        columns,
         classes,
     });
     Ok(())
@@ -462,14 +466,15 @@ fn render_and_write<W: Write>(out: &mut W, request: RenderRequest) -> Result<(),
         rows.len()
     )
     .map_err(|e| e.to_string())?;
-    for (group, row) in request.groups.iter().zip(rows.iter()) {
+    for (group, row) in request.groups.iter().zip(rows) {
         writeln!(
             out,
             "R\t{}\t{}\t{}\t{}\t{}\t{}",
             request.id,
             group.start,
             group.end,
-            encode_field(&row.text),
+            // The three glyph alphabets contain no protocol escapes.
+            row.text,
             row.shade,
             row.classes
         )
@@ -480,105 +485,83 @@ fn render_and_write<W: Write>(out: &mut W, request: RenderRequest) -> Result<(),
     Ok(())
 }
 
-fn render(request: &RenderRequest) -> Vec<RenderedRow> {
-    let mut prepared: Vec<Vec<Vec<bool>>> = Vec::with_capacity(request.groups.len());
-    let mut max_used = 0usize;
-
-    for group in &request.groups {
-        let mut sample_rows = Vec::with_capacity(4);
-        for sample in &group.samples {
-            let (occupancy, used) = line_occupancy(sample, request.max_columns, request.tabstop);
-            max_used = max_used.max(used);
-            sample_rows.push(occupancy);
-        }
-        prepared.push(sample_rows);
-    }
-
-    let dot_columns = request.width.saturating_mul(2).max(1);
-    let visible_columns = max_used
-        .max(dot_columns)
-        .min(request.max_columns.max(dot_columns));
-    let scale = visible_columns.div_ceil(dot_columns).max(1);
-
-    prepared
+// The widest sample sets a single scale for the whole frame. Once known,
+// write one row at a time instead of allocating a second full-frame buffer.
+fn render(request: &RenderRequest) -> impl ExactSizeIterator<Item = RenderedRow> {
+    let max_used = request
+        .groups
         .iter()
-        .zip(request.groups.iter())
-        .map(|(sample_rows, group)| {
-            render_row(
-                sample_rows,
-                &group.classes,
-                request.width,
-                scale,
-                request.style,
-            )
-        })
-        .collect()
+        .map(|g| g.columns.len())
+        .max()
+        .unwrap_or(0);
+    let scale = max_used.div_ceil(request.width * 2).max(1);
+    request
+        .groups
+        .iter()
+        .map(move |group| render_row(group, request.width, scale, request.style))
 }
 
-fn line_occupancy(text: &str, max_columns: usize, tabstop: usize) -> (Vec<bool>, usize) {
-    let mut occupied = vec![false; max_columns];
-    let mut column = 0usize;
-    let mut used = 0usize;
-
+fn mark_line(text: &str, columns: &mut [u8], tabstop: usize, row: usize) -> usize {
+    let bit = braille_bit(row, 0);
+    let mut column = 0;
+    let mut used = 0;
     for ch in text.chars() {
-        if column >= max_columns {
+        if column >= columns.len() {
             break;
         }
         if ch == '\t' {
-            column = ((column / tabstop) + 1).saturating_mul(tabstop);
-            used = used.max(column.min(max_columns));
+            column = ((column / tabstop) + 1) * tabstop;
+            // As before, a trailing tab affects the shared horizontal scale.
+            used = column.min(columns.len());
             continue;
         }
-
         if !ch.is_whitespace() {
-            occupied[column] = true;
-            used = used.max(column + 1);
+            columns[column] |= bit;
+            used = column + 1;
         }
         column += 1;
     }
-
-    (occupied, used)
+    used
 }
 
-fn render_row(
-    samples: &[Vec<bool>],
-    classes: &[u8; 4],
-    width: usize,
-    scale: usize,
-    style: RenderStyle,
-) -> RenderedRow {
-    let mut output = String::with_capacity(width.saturating_mul(3));
+fn dot_mask(columns: &[u8]) -> u8 {
+    // A sample contributes at most one dot per span, no matter how many
+    // non-whitespace columns from that line fall into it.
+    columns.iter().fold(0, |mask, column| mask | column)
+}
+
+fn render_row(group: &SampleGroup, width: usize, scale: usize, style: RenderStyle) -> RenderedRow {
+    let mut output = String::with_capacity(width * 3);
     let mut shade = String::with_capacity(width);
     let mut cell_classes = String::with_capacity(width);
-    for cell in 0..width {
-        let mut mask = 0u8;
-        let mut density = 0usize;
-        let mut ink_by_class = [0usize; CLASS_ORDER.len()];
-        for (sample_row, sample) in samples.iter().take(4).enumerate() {
-            for dot_column in 0..2 {
-                let logical_dot = cell * 2 + dot_column;
-                if has_ink(sample, logical_dot, scale) {
-                    density += 1;
-                    mask |= braille_bit(sample_row, dot_column);
-                    ink_by_class[class_index(classes[sample_row])] += 1;
-                }
+    let plain = group.classes == [CLASS_NONE; 4];
+    let class_indices = group.classes.map(class_index);
+    let mut dots = group.columns.chunks(scale).map(dot_mask);
+    for _ in 0..width {
+        let left = dots.next().unwrap_or(0);
+        let right = dots.next().unwrap_or(0);
+        // Unicode numbers the two columns 1,2,3,7 and 4,5,6,8.
+        let mask = left | ((right & 0x07) << 3) | ((right & 0x40) << 1);
+        let density = mask.count_ones() as usize;
+        let class = if plain || mask == 0 {
+            CLASS_NONE
+        } else {
+            let mut ink_by_class = [0; CLASS_ORDER.len()];
+            for (row, index) in class_indices.iter().enumerate() {
+                let bits = braille_bit(row, 0) | braille_bit(row, 1);
+                ink_by_class[*index] += (mask & bits).count_ones() as usize;
             }
-        }
-
+            dominant_class(&ink_by_class)
+        };
         let ch = match style {
-            RenderStyle::Braille => {
-                if mask == 0 {
-                    ' '
-                } else {
-                    char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
-                }
-            }
+            RenderStyle::Braille if mask == 0 => ' ',
+            RenderStyle::Braille => char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' '),
             RenderStyle::Blocks => density_glyph(density, true),
             RenderStyle::Ascii => density_glyph(density, false),
         };
         output.push(ch);
         shade.push(shade_digit(density));
-        cell_classes.push(char::from(dominant_class(&ink_by_class)));
+        cell_classes.push(char::from(class));
     }
     RenderedRow {
         text: output,
@@ -621,15 +604,6 @@ fn shade_digit(density: usize) -> char {
     }
 }
 
-fn has_ink(row: &[bool], logical_dot: usize, scale: usize) -> bool {
-    let start = logical_dot.saturating_mul(scale);
-    if start >= row.len() {
-        return false;
-    }
-    let end = (start + scale).min(row.len());
-    row[start..end].iter().any(|value| *value)
-}
-
 fn braille_bit(row: usize, column: usize) -> u8 {
     const DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
     DOTS[row][column]
@@ -661,8 +635,11 @@ fn encode_field(value: &str) -> String {
     output
 }
 
-fn decode_field(value: &str) -> Result<String, String> {
+fn decode_field(value: &str) -> Result<Cow<'_, str>, String> {
     let bytes = value.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Ok(Cow::Borrowed(value));
+    }
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
@@ -683,7 +660,9 @@ fn decode_field(value: &str) -> Result<String, String> {
         output.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8(output).map_err(|_| "decoded protocol field is not valid UTF-8".to_string())
+    String::from_utf8(output)
+        .map(Cow::Owned)
+        .map_err(|_| "decoded protocol field is not valid UTF-8".to_string())
 }
 
 fn hex_digit(value: u8) -> char {
@@ -709,50 +688,22 @@ fn write_error<W: Write>(out: &mut W, id: u64, message: &str) -> Result<(), Stri
 }
 
 fn self_test() -> Result<(), String> {
-    let request = RenderRequest {
-        id: 1,
-        width: 8,
-        max_columns: 80,
-        tabstop: 4,
-        style: RenderStyle::Braille,
-        source_lines: 8,
-        expected_groups: 2,
-        groups: vec![
-            SampleGroup {
-                start: 1,
-                end: 4,
-                samples: [
-                    "fn main() {".into(),
-                    "    println!(\"hello\");".into(),
-                    "}".into(),
-                    String::new(),
-                ],
-                classes: *b"ksnn",
-            },
-            SampleGroup {
-                start: 5,
-                end: 8,
-                samples: [
-                    "// tail".into(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                ],
-                classes: *b"cnnn",
-            },
-        ],
-    };
-    let rows = render(&request);
-    if rows.len() != 2
-        || rows.iter().any(|row| {
-            row.text.chars().count() != 8
-                || row.shade.len() != 8
-                || !row.shade.bytes().all(|byte| (b'0'..=b'3').contains(&byte))
-                || row.classes.len() != 8
-                || !row.classes.bytes().all(|byte| CLASS_ORDER.contains(&byte))
-        })
-    {
-        return Err("renderer returned the wrong dimensions".to_string());
+    let input = concat!(
+        "B\t1\t3\t2\t12\t4\tbraille\t8\t2\t3\n",
+        "G\t1\t1\t4\tx     x x  x\t y    y\t     \t%09x%09\tcskt\n",
+        "G\t1\t5\t8\tA\tB\tC\tD\tntkc\n",
+        "E\t1\n",
+    );
+    let mut output = Vec::new();
+    serve(input.as_bytes(), &mut output).map_err(|error| error.to_string())?;
+    let expected = concat!(
+        "READY\t3\nB\t1\t8\t2\n",
+        "R\t1\t1\t4\t⠃⡘⠉\t121\tccc\n",
+        "R\t1\t5\t8\t⡇  \t200\tcnn\n",
+        "E\t1\n",
+    );
+    if output != expected.as_bytes() {
+        return Err("unexpected render response".to_string());
     }
     let escaped = "a%\tb\n中";
     if decode_field(&encode_field(escaped)).map_err(|error| error.to_string())? != escaped {
@@ -784,28 +735,100 @@ mod tests {
     }
 
     #[test]
-    fn renderer_has_stable_width() {
-        let request = RenderRequest {
-            id: 7,
-            width: 12,
-            max_columns: 120,
-            tabstop: 4,
-            style: RenderStyle::Braille,
-            source_lines: 4,
-            expected_groups: 1,
-            groups: vec![SampleGroup {
+    fn scaled_columns_preserve_all_eight_dots_and_syntax_votes() {
+        // Exercise every cell, including the bottom two dots whose Unicode
+        // numbering differs from the three rows above. Each dot spans three
+        // columns but must be counted just once for both density and hue.
+        for mask in 0..=u8::MAX {
+            let classes = *b"knck";
+            let mut columns = vec![0; 6];
+            let mut votes = [0; CLASS_ORDER.len()];
+            for (row, class) in classes.iter().enumerate() {
+                let mut line = String::new();
+                for side in 0..2 {
+                    if mask & braille_bit(row, side) != 0 {
+                        line.push_str("xxx");
+                        votes[class_index(*class)] += 1;
+                    } else {
+                        line.push_str("   ");
+                    }
+                }
+                mark_line(&line, &mut columns, 4, row);
+            }
+            let group = SampleGroup {
                 start: 1,
                 end: 4,
-                samples: [
-                    "pub fn answer() -> usize {".into(),
-                    "    42".into(),
-                    "}".into(),
-                    String::new(),
-                ],
-                classes: [b'n'; 4],
-            }],
-        };
-        let rows = render(&request);
+                columns,
+                classes,
+            };
+            let density = mask.count_ones() as usize;
+            let braille = if mask == 0 {
+                ' '
+            } else {
+                char::from_u32(0x2800 + u32::from(mask)).unwrap()
+            };
+            for (style, expected) in [
+                (RenderStyle::Braille, braille),
+                (RenderStyle::Ascii, density_glyph(density, false)),
+                (RenderStyle::Blocks, density_glyph(density, true)),
+            ] {
+                let row = render_row(&group, 1, 3, style);
+                assert_eq!(row.text, expected.to_string());
+                assert_eq!(encode_field(&row.text), row.text);
+                assert_eq!(row.shade, shade_digit(density).to_string());
+                assert_eq!(row.classes.as_bytes(), [dominant_class(&votes)]);
+            }
+        }
+    }
+
+    #[test]
+    fn last_group_can_set_the_scale_of_earlier_rows() {
+        let input = concat!(
+            "B\t5\t2\t2\t8\t8\tascii\t8\t2\t3\n",
+            "G\t5\t1\t4\t   x\t\t\t\tcnnn\n",
+            "G\t5\t5\t8\t%09\t\t\t\tnnnn\n",
+            "E\t5\n",
+        );
+        let mut out = Vec::new();
+        serve(input.as_bytes(), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "READY\t3\nB\t5\t8\t2\nR\t5\t1\t4\t. \t10\tcn\nR\t5\t5\t8\t  \t00\tnn\nE\t5\n"
+        );
+    }
+
+    #[test]
+    fn malformed_end_cannot_complete_a_request_with_id_zero() {
+        let input = concat!(
+            "B\t0\t3\t1\t8\t4\tbraille\t4\t1\t3\n",
+            "G\t0\t1\t4\tabc\t\t\t\tnnnn\n",
+            "E\tinvalid\nP\t7\n",
+        );
+        let mut out = Vec::new();
+        serve(input.as_bytes(), &mut out).unwrap();
+        assert_eq!(out, b"READY\t3\nX\t0\tinvalid request ID\nPONG\t7\t3\n");
+    }
+
+    #[test]
+    fn renderer_has_stable_width() {
+        let mut request =
+            parse_begin(&["B", "7", "12", "1", "120", "4", "braille", "4", "1", "3"]).unwrap();
+        parse_group(
+            &[
+                "G",
+                "7",
+                "1",
+                "4",
+                "pub fn answer() -> usize {",
+                "    42",
+                "}",
+                "",
+                "nnnn",
+            ],
+            Some(&mut request),
+        )
+        .unwrap();
+        let rows: Vec<_> = render(&request).collect();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text.chars().count(), 12);
         assert_eq!(rows[0].shade.len(), 12);
@@ -847,7 +870,7 @@ mod tests {
         )
         .expect("keyword group");
 
-        let rows = render(&request);
+        let rows: Vec<_> = render(&request).collect();
         assert_eq!(rows.len(), 2);
         assert!(rows[0].classes.starts_with("cccc"), "{}", rows[0].classes);
         assert!(rows[1].classes.starts_with("kkkk"), "{}", rows[1].classes);
@@ -874,7 +897,7 @@ mod tests {
             Some(&mut request),
         )
         .expect("valid group");
-        let rows = render(&request);
+        let rows: Vec<_> = render(&request).collect();
         assert!(rows[0].classes.starts_with('c'));
         assert!(rows[0].classes.ends_with("nnnn"));
     }
@@ -964,12 +987,12 @@ mod tests {
 
     #[test]
     fn occupancy_expands_tabs_and_clips_to_the_declared_width() {
-        let (occupied, used) = line_occupancy("\tX", 6, 4);
-        assert_eq!(occupied, [false, false, false, false, true, false]);
-        assert_eq!(used, 5);
-
-        let (clipped, used) = line_occupancy("123456789", 4, 4);
-        assert_eq!(clipped, [true, true, true, true]);
-        assert_eq!(used, 4);
+        let mut columns = [0; 6];
+        assert_eq!(mark_line("\tX", &mut columns, 4, 0), 5);
+        assert_eq!(columns, [0, 0, 0, 0, 1, 0]);
+        assert_eq!(mark_line("123456789", &mut columns[..4], 4, 1), 4);
+        assert_eq!(columns, [2, 2, 2, 2, 1, 0]);
+        assert_eq!(mark_line("  \t\t", &mut columns, 4, 2), 6);
+        assert_eq!(columns, [2, 2, 2, 2, 1, 0]);
     }
 }

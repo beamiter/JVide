@@ -562,9 +562,11 @@ contains four representative source lines.  Adaptive mode chooses among three
 bounded candidates per vertical band.  Vim normalizes source characters to
 actual display cells, including tabs, CJK, emoji and zero-width combining
 characters.  The Rust daemon then maps non-whitespace content to a 2-by-4
-Braille cell or an equivalent density character.  Protocol size remains
-controlled by minimap height and g:simpleminimap_max_columns rather than total
-file length.
+Braille cell or an equivalent density character.  For each group the daemon
+packs the four samples into one byte per source column.  The widest sample
+sets the horizontal scale for all rows, which the daemon then emits one at
+a time.  Minimap height and |g:simpleminimap_max_columns| bound the amount
+of sample data even in a large buffer.
 
 Every request has a monotonically increasing ID.  Vim applies a response only
 when it is still the newest request for that session.  It waits for the READY
