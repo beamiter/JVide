@@ -36,11 +36,13 @@ class Sessions(unittest.TestCase):
         self.launch("frost", "let g:simpleterminal_shell = '/bin/sh'", local=PROBE,
                     VIMRC_SKIP_PLUGINS="0", JTERM_JVIDE_BACKGROUND="dark")
         self.send(b":setlocal number relativenumber signcolumn=yes\rA dirty\x1b vTs", b"[shell ")
-        self.send(b"root=$$; echo root-'ready'\r", b"root-ready")
+        # Wait for the shell prompt itself. An earlier echo can race the
+        # next keystrokes and draw the prompt after our unfinished line.
+        self.send(b"root=$$; PS1=root-'ready>'\r", b"root-ready>")
         self.send(b"echo saved-", b"[pending-input]")
         self.send(HIDE + b":SimpleTerminalAlias @root\r", b"[source:@root:1:1:]")
         self.send(b" vT\ts", b"[shell ")
-        self.send(b"file=$$; echo file-'ready'\r", b"file-ready")
+        self.send(b"file=$$; PS1=file-'ready>'\r", b"file-ready>")
         self.send(HIDE + b":SimpleTerminalAlias @file\r", b"[source:@file,@root:1:1:]")
         self.send(b":call echoraw('gutter=' .. &l:number .. &l:relativenumber .. &l:signcolumn)\r",
                   b"gutter=11yes")
