@@ -284,9 +284,12 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiPaste	simplemulti.txt	/*:SimpleMultiPaste*
 :SimpleMultiRemove	simplemulti.txt	/*:SimpleMultiRemove*
 :SimpleMultiReplace	simplemulti.txt	/*:SimpleMultiReplace*
+:SimpleMultiReverse	simplemulti.txt	/*:SimpleMultiReverse*
+:SimpleMultiRotate	simplemulti.txt	/*:SimpleMultiRotate*
 :SimpleMultiSearch	simplemulti.txt	/*:SimpleMultiSearch*
 :SimpleMultiSkip	simplemulti.txt	/*:SimpleMultiSkip*
 :SimpleMultiSlice	simplemulti.txt	/*:SimpleMultiSlice*
+:SimpleMultiSort	simplemulti.txt	/*:SimpleMultiSort*
 :SimpleMultiSubstitute	simplemulti.txt	/*:SimpleMultiSubstitute*
 :SimpleMultiTemplate	simplemulti.txt	/*:SimpleMultiTemplate*
 :SimpleMultiTransform	simplemulti.txt	/*:SimpleMultiTransform*

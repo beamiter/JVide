@@ -828,6 +828,18 @@ def FileOrder(items: list<dict<any>>): list<dict<any>>
   return items
 enddef
 
+# End-exclusive boundary shared by per-line selection and editing.
+def GroupEnd(ordered: list<dict<any>>, start: number, per_line: bool): number
+  if !per_line
+    return len(ordered)
+  endif
+  var stop = start + 1
+  while stop < len(ordered) && ordered[stop].lnum == ordered[start].lnum
+    stop += 1
+  endwhile
+  return stop
+enddef
+
 def SingleLinePattern(pattern: string): bool
   # A branch that needs buffer context could silently disappear from a
   # disjunction in a line-by-line search. Refuse common buffer-only atoms.
@@ -1041,13 +1053,7 @@ export def Slice(args: string, invert: bool = false): bool
   var kept: list<dict<any>> = []
   var start = 0
   while start < len(ordered)
-    var stop = len(ordered)
-    if per_line
-      stop = start + 1
-      while stop < len(ordered) && ordered[stop].lnum == ordered[start].lnum
-        stop += 1
-      endwhile
-    endif
+    var stop = GroupEnd(ordered, start, per_line)
     var size = stop - start
     var low = first > 0 ? first : max([1, size + first + 1])
     var high = last > 0 ? last : size + last + 1
@@ -2146,7 +2152,170 @@ def ConvertName(text: string, kind: string): string
   return strpart(text, 0, start) .. converted .. strpart(text, start + strlen(core))
 enddef
 
+export def CompleteOrder(lead: string, cmdline: string, pos: number): list<string>
+  var prefix = strpart(cmdline, 0, pos - strlen(lead))
+  var choices: list<string> = []
+  if prefix =~# '\mSimpleMultiSort!\=\s\+$'
+    choices = ['line', 'natural']
+  elseif prefix =~# '\mSimpleMultiSort!\=\s\+line\s\+$'
+    choices = ['natural']
+  elseif prefix =~# '\mSimpleMulti\%(Reverse\|Rotate\)\s\+$'
+    choices = ['line']
+  endif
+  return filter(choices, (_, name) => stridx(name, lead) == 0)
+enddef
+
+# Check eligibility without copying text or changing selection order.
+# Wrapped selections on one line need not be adjacent in the session.
+def OrderState(per_line: bool): dict<any>
+  var state = EditableState()
+  if empty(state) || len(state.items) < 2
+    return {}
+  endif
+  var paired = !per_line
+  var seen: dict<bool> = {}
+  for item in state.items
+    if item.length == 0
+      return {}
+    endif
+    if !paired
+      var key = string(item.lnum)
+      paired = has_key(seen, key)
+      seen[key] = true
+    endif
+  endfor
+  return paired ? state : {}
+enddef
+
+export def CanReorder(per_line: bool = false): bool
+  return !empty(OrderState(per_line))
+enddef
+
+# Prefix each decimal run with its significant digit count. Ten bytes
+# cover Vim's maximum line length. The actual digits are never converted
+# to a Vim integer, and the original spelling stays in the selected text.
+def DecimalKey(run: string): string
+  var digits = trim(run, '0', 1)
+  return printf('%010d', strlen(digits)) .. digits
+enddef
+
+def NaturalDigits(hit: list<string>): string
+  if strlen(hit[0]) == strchars(hit[0])
+    return DecimalKey(hit[0])
+  endif
+  # Vim can include composing marks in [0-9]\+, e.g. a keycap emoji
+  # followed by more digits. Keep those marks between the decimal runs.
+  var codes = str2list(hit[0])
+  var parts: list<string> = []
+  var start = 0
+  for i in range(len(codes) + 1)
+    if i == len(codes) || codes[i] >= 128
+      if i > start
+        add(parts, DecimalKey(list2str(codes[start : i - 1])))
+      endif
+      if i < len(codes)
+        add(parts, nr2char(codes[i]))
+      endif
+      start = i + 1
+    endif
+  endfor
+  return join(parts, '')
+enddef
+
+def OrderGroup(group: list<string>, kind: string, descending: bool, shift: number): list<string>
+  var size = len(group)
+  if size < 2
+    return group
+  elseif kind ==# 'reverse'
+    return reverse(group)
+  elseif kind ==# 'rotate'
+    # Reduce before adding to handle both signed integer extremes.
+    var right = (shift % size + size) % size
+    return right == 0 ? group : group[size - right :] + group[: size - right - 1]
+  elseif kind ==# 'sort' && !descending
+    return sort(group)
+  endif
+  # Sort distinct keys with Vim's native byte comparison. Reverse only
+  # those keys so equal values such as file2 and file002 keep file order.
+  var groups: dict<list<string>> = {}
+  for text in group
+    var key = kind ==# 'natural' ? substitute(text, '\m[0-9]\+', NaturalDigits, 'g') : text
+    if !has_key(groups, key)
+      groups[key] = []
+    endif
+    add(groups[key], text)
+  endfor
+  var sorted = sort(keys(groups))
+  if descending
+    reverse(sorted)
+  endif
+  var result: list<string> = []
+  for key in sorted
+    extend(result, groups[key])
+  endfor
+  return result
+enddef
+
+def Reorder(kind: string, args: string, descending: bool = false): bool
+  var fields = split(args, '\m[ \t]\+')
+  var per_line = get(fields, 0, '') ==# 'line'
+  if per_line
+    remove(fields, 0)
+  endif
+  var mode = kind
+  var shift = 1
+  if kind ==# 'sort' && fields ==# ['natural']
+    mode = 'natural'
+  elseif kind ==# 'rotate' && !empty(fields)
+    var parsed = len(fields) == 1 ? Decimal(fields[0]) : []
+    if empty(parsed)
+      echo '[SimpleMulti] Expected [line] [signed decimal count]'
+      return false
+    endif
+    shift = parsed[0]
+  elseif !empty(fields)
+    echo kind ==# 'sort' ? '[SimpleMulti] Expected [line] [natural]' : '[SimpleMulti] Expected [line]'
+    return false
+  endif
+  var state = OrderState(per_line)
+  if empty(state) || shift == 0
+    return false
+  endif
+  var ordered = FileOrder(state.items)
+  var values = SelectedText(ordered)
+  var result: list<string> = []
+  var start = 0
+  while start < len(ordered)
+    var stop = GroupEnd(ordered, start, per_line)
+    extend(result, OrderGroup(values[start : stop - 1], mode, descending, shift))
+    start = stop
+  endwhile
+  # Moving adjacent selections can leave a line identical, for example
+  # swapping "a" and "aa". Keep those sessions available for another edit.
+  var rows = result ==# values ? [] : Plan(ordered, 'replace', result)
+  if empty(rows)
+    return false
+  endif
+  ApplyRows(rows)
+  return true
+enddef
+
+export def Sort(args: string = '', descending: bool = false): bool
+  return Reorder('sort', args, descending)
+enddef
+
+export def Reverse(args: string = ''): bool
+  return Reorder('reverse', args)
+enddef
+
+export def Rotate(args: string = ''): bool
+  return Reorder('rotate', args)
+enddef
+
 export def Transform(kind: string): bool
+  if kind ==# 'sort' || kind ==# 'reverse'
+    return Reorder(kind, '')
+  endif
   var state = LiveState(bufnr())
   if empty(state) || !&l:modifiable || &l:readonly
     return false
@@ -2156,14 +2325,8 @@ export def Transform(kind: string): bool
     echo '[SimpleMulti] Transform requires text selections'
     return false
   endif
-  # Apply consumes values in file order. Reorder only the text so that
-  # delimiters, indentation and gaps stay in place even as widths change.
   var result: list<string>
-  if kind ==# 'sort'
-    result = sort(copy(values))
-  elseif kind ==# 'reverse'
-    result = reverse(copy(values))
-  elseif kind ==# 'upper'
+  if kind ==# 'upper'
     result = mapnew(values, (_, text) => toupper(text))
   elseif kind ==# 'lower'
     result = mapnew(values, (_, text) => tolower(text))

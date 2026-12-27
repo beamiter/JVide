@@ -15,6 +15,9 @@
 *:SimpleMultiReplace* [!] [text]   Replace all selections. ! keeps case.
 |:SimpleMultiTemplate|         Combine each selection with a counter.
 |:SimpleMultiSubstitute|       Substitute within each selection.
+|:SimpleMultiSort|             Sort selected text by bytes or natural order.
+|:SimpleMultiReverse|          Reverse the order of selected values.
+|:SimpleMultiRotate|           Shift selected values with wraparound.
 *:SimpleMultiInsert* [text]    Insert before all selections/cursors.
 *:SimpleMultiAppend* [text]    Append after all selections/cursors.
 *:SimpleMultiDelete*           Delete all selections.
@@ -320,18 +323,56 @@ keys. Example for copying distinct matching lines to register a >
         :SimpleMultiSearch \C\<getHTTPServer2ID\>
         :SimpleMultiTransform camel
 <
-    Other operations are upper, lower, swapcase, sort and reverse.
-    Change case using Vim's toupper() and tolower(), or reorder whole
-    selections in file order. Use sort for case-sensitive byte order.
-    Use reverse to put the last value first, the first last and so on.
-    Both preserve duplicates and all text between selections, including
-    line breaks. For example, sort identifiers on the current line with >
+    Use upper, lower or swapcase to change case with Vim's toupper() and
+    tolower(). The sort and reverse operations are aliases for
+    |:SimpleMultiSort| and |:SimpleMultiReverse| with no arguments.
+    For example, sort identifiers on the current line with >
         :.SimpleMultiSearch \k\+
         :SimpleMultiTransform sort
 <
     Tab completes operations. One undo restores all changed selections.
     A successful edit clears the selections. Unchanged text, insertion
     cursors and read-only buffers leave the selections intact.
+
+                                                       *:SimpleMultiSort*
+:SimpleMultiSort[!] [line] [natural]
+    Sort whole selected values in ascending byte order. Use ! to sort
+    descending. Both directions are case-sensitive, even with 'ignorecase'.
+    Add natural to compare runs of ASCII digits by their decimal value.
+    For example, file2 comes before file10, even for very long numbers.
+    Equal keys like file02 and file2 keep their order and original spelling.
+
+    All three ordering commands work in file order. Add line to reorder
+    each line independently. Only the selected text moves. Separators,
+    indentation and line breaks outside the selections stay in place.
+    For example, change "x12, x2; x1" to "x1, x2; x12" on each line with >
+        :SimpleMultiSearch x\d\+
+        :SimpleMultiSort line natural
+<
+                                                    *:SimpleMultiReverse*
+:SimpleMultiReverse [line]
+    Put the last selected value first, the first last and so on. Reversing
+    "red, green, blue" gives "blue, green, red" when the words are selected.
+
+                                                     *:SimpleMultiRotate*
+:SimpleMultiRotate [line] [count]
+    Move each selected value right by [count] positions, wrapping around
+    to the start. The default 1 turns "a b c" into "c a b". Negative
+    counts shift left. A signed decimal count wraps within each group.
+    For example, keeping the first field of each row fixed, turn
+    "id,a,b,c" into "id,b,c,a" in a list of nonempty fields with >
+        :SimpleMultiSearch .\+
+        :SimpleMultiExtract! ,
+        :SimpleMultiSlice line 2:
+        :SimpleMultiRotate line -1
+<
+    Normal-mode targets <Plug>(simplemulti-rotate-right) and
+    <Plug>(simplemulti-rotate-left) take a |count| across the whole set.
+
+    All three commands require an editable buffer with undo enabled.
+    A successful edit clears the selections. One |u| restores all lines.
+    An insertion cursor, invalid argument, zero shift or unchanged result
+    keeps both the text and selections intact.
 
                                                      *:SimpleMultiNumber*
 :SimpleMultiNumber [start [step [width]]]
@@ -415,6 +456,17 @@ selection when supported. Clipboard reads may be asynchronous. Replacing
 the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
+simplemulti#CanReorder([{per_line}])
+    Return true if the buffer allows editing with undo and the session
+    contains at least two text selections and no insertion cursors.
+    With true, require a pair on the same line. This checks eligibility
+    without reading the values. Equal values can still yield no change.
+simplemulti#Sort([{args} [, {descending}]])
+simplemulti#Reverse([{args}])
+simplemulti#Rotate([{args}])
+    Accept the argument strings of |:SimpleMultiSort|, |:SimpleMultiReverse|
+    and |:SimpleMultiRotate|. For example, simplemulti#Sort('line natural',
+    true) sorts descending within each line. Return true on text change.
 simplemulti#Number([{args}])
     Accept the argument string of |:SimpleMultiNumber|, e.g. '10 5 3'.
     Return true if the command changed the buffer.

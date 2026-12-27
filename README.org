@@ -2363,6 +2363,23 @@ Git 树筛选读取树根下的磁盘状态，包含未跟踪文件，忽略未�
 长行预览只截取选区和附近的文字。样本合计超过 1 MiB 时省略实时预览，
 确认时仍会校验全部选区并在完整原文上编辑。
 
+*** 只重排选中的文字
+
+选中多个版本号后按 =Space xo= 打开重排动作面板，输入 =line natural=，
+选择「多选文本逐行自然排序」。例如 ~v10 | v2, v1~ 变为 ~v1 | v2, v10~，分隔符和缩进留在原处。
+以下命令可直接选中并排序。
+
+#+begin_src vim
+:SimpleMultiSearch v\d\+
+:SimpleMultiSort line natural
+#+end_src
+
+省略 =line= 时跨行重排。=:SimpleMultiSort!= 降序排列，省略 =natural= 时按字节比较。
+自然排序中 =v2= 排在 =v10= 前，=v02= 和 =v2= 的相对顺序保持不变。
+用 =:SimpleMultiReverse line= 逐行逆序，或用 =:SimpleMultiRotate line -1= 逐行向左轮换。
+按 =Space x[= 或 =Space x]= 对全部选区向左或向右轮换一位。一次 =u= 恢复整批文字。
+打开面板后若选区变化，请重新打开面板再执行。
+
 *** 批量调整数字和按字段排序
 
 选中多个十进制整数后按 =Space x+= 加一，按 =Space x-= 减一。也可指定有符号的偏移量。
@@ -2857,6 +2874,8 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 | =<leader>xg= / =xG= | 从 quickfix / 当前窗口的位置列表中多选本文件的匹配 |
 | =<leader>xT= | 在动作面板选择多选文本转换，如 snake_case 或 camelCase |
 | =<leader>xt= | 预览并按模板填充选区或垂直光标，支持原文和编号 |
+| =<leader>xo= | 选择多选文本重排方式，包括逐行自然排序、逆序和轮换 |
+| =<leader>x[= / =x]= | 将全部选中的文字向左或向右轮换一位 |
 | =<leader>sr= / =sR= | 预览项目替换 / 用光标下的词查找并替换 |
 | 可视模式 =<leader>sr= | 使用单行选区作为查找词，保留寄存器 |
 | =<leader>sp= / =su= | 从源码返回替换预览 / 撤回最近一次批量编辑 |

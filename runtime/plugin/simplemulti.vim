@@ -44,6 +44,9 @@ command! SimpleMultiLoclist simplemulti#Loclist()
 command! SimpleMultiFromLoclist simplemulti#FromLoclist()
 command! -bang -range=% -nargs=* SimpleMultiFromQuickfix simplemulti#FromQuickfix('<bang>' ==# '!', <q-args>, <line1>, <line2>)
 command! -nargs=1 -complete=customlist,simplemulti#CompleteTransform SimpleMultiTransform simplemulti#Transform(<q-args>)
+command! -bang -nargs=* -complete=customlist,simplemulti#CompleteOrder SimpleMultiSort simplemulti#Sort(<q-args>, '<bang>' ==# '!')
+command! -nargs=* -complete=customlist,simplemulti#CompleteOrder SimpleMultiReverse simplemulti#Reverse(<q-args>)
+command! -nargs=* -complete=customlist,simplemulti#CompleteOrder SimpleMultiRotate simplemulti#Rotate(<q-args>)
 command! -nargs=* SimpleMultiNumber simplemulti#Number(<q-args>)
 command! -nargs=* SimpleMultiTemplate simplemulti#Template(<q-args>)
 command! -nargs=? SimpleMultiAdjust simplemulti#Adjust(<q-args>)
@@ -73,6 +76,8 @@ xnoremap <silent> <Plug>(simplemulti-next) <ScriptCmd>simplemulti#SelectVisual(f
 xnoremap <silent> <Plug>(simplemulti-all) <ScriptCmd>simplemulti#SelectVisual(true)<CR>
 nnoremap <silent> <Plug>(simplemulti-lines) <Cmd>SimpleMultiLines<CR>
 nnoremap <silent> <Plug>(simplemulti-unique) <Cmd>SimpleMultiUnique<CR>
+nnoremap <silent> <Plug>(simplemulti-rotate-right) <ScriptCmd>simplemulti#Rotate(string(v:count1))<CR>
+nnoremap <silent> <Plug>(simplemulti-rotate-left) <ScriptCmd>simplemulti#Rotate(string(-v:count1))<CR>
 nnoremap <silent> <Plug>(simplemulti-number) <Cmd>SimpleMultiNumber<CR>
 nnoremap <silent> <Plug>(simplemulti-template) <Cmd>SimpleMultiTemplate<CR>
 nnoremap <silent> <Plug>(simplemulti-increment) <ScriptCmd>simplemulti#Adjust(string(v:count1))<CR>

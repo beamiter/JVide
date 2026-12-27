@@ -27,6 +27,9 @@ command! SimpleEditUnicode echo 'symbol'
 command! SimpleEditAlign g:aligned = true
 command! SimpleMultiNumber echo 'number'
 command! SimpleMultiTemplate g:template_prompted = true
+command! -bang -nargs=* SimpleMultiSort g:reorder = ['sort' .. '<bang>', <q-args>]
+command! -nargs=* SimpleMultiReverse g:reorder = ['reverse', <q-args>]
+command! -nargs=* SimpleMultiRotate g:reorder = ['rotate', <q-args>]
 command! -nargs=? SimpleMultiAdjust g:amount = <q-args>
 command! -bang SimpleEditSortField g:descending = <bang>0 ? 'desc' : 'asc'
 command! SimpleCopyPaste echo 'paste'
@@ -118,6 +121,8 @@ writefile(['vim9script', 'export def WorkbenchSupports(feature: string): bool',
   'export def DiagnosticEntries()', 'enddef'], TMP .. '/autoload/simplecc.vim')
 writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   'export def Summary(): dict<any>', "  return get(b:, 'selections', {})", 'enddef',
+  'export def CanReorder(per_line: bool = false): bool',
+  "  return get(b:, 'orderable', 0) >= (per_line ? 2 : 1)", 'enddef',
   'export def CompleteTransform(lead: string, cmd: string, pos: number): list<string>',
   "  return get(g:, 'transforms', [])", 'enddef',
   'export def Filter(query: string): bool', '  g:filter_pattern = query',
@@ -149,6 +154,7 @@ assert_true(Has('multi_number'))
 assert_true(Has('multi_template'))
 assert_true(Has('edit_align'))
 assert_false(Has('multi_increment'), 'cannot adjust vertical cursors')
+assert_false(Has('multi_reorder_natural'))
 VimrcAction simple_edit_sort_field
 assert_equal('asc', g:descending)
 VimrcAction simple_edit_sort_field_desc
@@ -185,6 +191,7 @@ assert_equal('-1', g:amount)
 assert_false(Has('multi_sort'))
 assert_false(Has('multi_snake'), 'older SimpleMulti')
 g:transforms = ['sort', 'snake']
+b:orderable = 1
 feedkeys(g:mapleader .. 'xT', 'xt')
 assert_true(len(Lines()) >= 10)
 assert_true(empty(filter(Lines(), (_, item) => item !~# 'SimpleMultiTransform')))
@@ -205,6 +212,37 @@ assert_true(Has('multi_sort'))
 assert_true(Has('multi_reverse'))
 VimrcAction simple_multi_reverse
 assert_equal('reverse', g:transform)
+b:orderable = 0
+assert_false(Has('multi_sort'))
+assert_false(Has('multi_reorder_right'))
+b:orderable = 1
+assert_true(Has('multi_reorder_right'))
+assert_false(Has('multi_reorder_line_right'))
+VimrcAction simple_multi_reorder_left
+assert_equal(['rotate', '-1'], g:reorder)
+b:orderable = 2
+feedkeys(g:mapleader .. 'xo', 'xt')
+assert_equal(9, len(Lines()))
+feedkeys(" line natural desc\<CR>", 'xt')
+assert_equal(['sort!', 'line natural'], g:reorder)
+VimrcAction simple_multi_reorder_line_reverse
+assert_equal(['reverse', 'line'], g:reorder)
+VimrcAction simple_multi_reorder_line_left
+assert_equal(['rotate', 'line -1'], g:reorder)
+# The selection set can change while the action popup is open without
+# changing the cursor, window, text or eligibility of this action.
+VimrcActions simple_multi_reorder_right
+assert_equal(1, len(Lines()))
+b:simplemulti_revision = get(b:, 'simplemulti_revision', 0) + 1
+feedkeys("\<CR>", 'xt')
+assert_equal(['rotate', 'line -1'], g:reorder)
+assert_equal([], popup_list())
+setlocal undolevels=-1
+assert_false(Has('multi_reorder_natural'))
+assert_false(Has('multi_reorder_line_natural'))
+assert_false(Has('multi_sort'))
+assert_false(Has('multi_reverse'))
+&l:undolevels = saved_undo
 assert_true(Has('multi_loclist'))
 VimrcAction simple_multi_swapcase
 assert_equal('swapcase', g:transform)
@@ -245,6 +283,8 @@ assert_equal(['2:8:3', true], g:slice)
 setlocal readonly
 assert_true(Has('multi_loclist'))
 assert_false(Has('multi_lower'))
+assert_false(Has('multi_reorder_right'))
+assert_false(Has('multi_reorder_line_left'))
 assert_true(Has('highlight_symbol'))
 assert_true(Has('markdown_tasks'))
 for name in ['multi_references', 'multi_comment', 'multi_filter', 'multi_lines', 'multi_unique', 'edit_unicode', 'pairs_change',

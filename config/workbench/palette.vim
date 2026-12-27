@@ -364,6 +364,13 @@ def HandleKey(menu: dict<any>, id: number, event: string): bool
         g:VimrcWarn('源窗口或内容已变化，请重新打开动作面板')
         return true
       endif
+      # The primary cursor can stay put while a timer replaces other
+      # ranges. Never apply an earlier choice to a new selection set.
+      if stridx(action, 'simple_multi_') == 0
+          && menu.selection_revision != get(b:, 'simplemulti_revision', 0)
+        g:VimrcWarn('选区已变化，请重新打开动作面板')
+        return true
+      endif
       try
         if g:VimrcWorkbenchAction(action)
           Remember(action)
@@ -412,6 +419,7 @@ def g:VimrcOpenActions(query: string)
   var menu = {
     catalog: catalog, query_history: query_history,
     all: [], source: Source(), rows: [],
+    selection_revision: get(b:, 'simplemulti_revision', 0),
     query: substitute(strcharpart(query, 0, 80), '[[:cntrl:]]', ' ', 'g'),
   }
   Order(menu)

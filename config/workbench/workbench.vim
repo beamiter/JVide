@@ -456,11 +456,15 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
       var names = Cached('simplemulti#CompleteTransform', ['snake', '', 0])
       return type(names) == v:t_list && index(names, 'snake') >= 0
     endif
-    if scope ==# 'selection-order'
+    if scope ==# 'selection-order' || scope ==# 'selection-order-line'
       if !writable || get(cache.selections, 'kind', '') ==# 'vertical'
           || Count(get(cache.selections, 'count', 0)) < 2
         return false
       endif
+      if scope ==# 'selection-order-line' || exists('*simplemulti#CanReorder')
+        return Boolean(Cached('simplemulti#CanReorder', [scope ==# 'selection-order-line']))
+      endif
+      # Older versions only have SimpleMultiTransform sort and reverse.
       var choices = Cached('simplemulti#CompleteTransform', ['sort', '', 0])
       return type(choices) == v:t_list && index(choices, 'sort') >= 0
     endif
