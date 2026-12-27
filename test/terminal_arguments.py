@@ -1294,6 +1294,43 @@ call writefile(['TODO'], 'outside.py')
             self.pty.wait(lambda s: s["text"] == "文 x汉 新")
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_line_filter_align_and_reselect_multiple_fields(self):
+        before = ["title=x;0", "a=x;1", "long=xxx;2", "中=x;3", "footer=x;4"]
+
+        def launch(home):
+            (home / "rows.txt").write_text("\n".join(before) + "\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "[=;]", "--path", "rows.txt",
+                    "--lines", "2:", "--exclude-lines", "5"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual((start["argc"], start["line"], start["col"]), (6, 2, 2))
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["=", ";"] * 3)
+            self.pty.send(" x=")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == "a   =x  ;1")
+            self.pty.send(" x.")
+            self.pty.wait(lambda s: s["multi"] == ["=", ";"] * 3)
+            self.pty.send(":SimpleMultiReplace |\r")
+            self.pty.wait(lambda s: s["text"] == "a   |x  |1" and not s["multi"])
+            for line, text in [(1, before[0]), (3, "long|xxx|2"), (4, "中  |x  |3"), (5, before[4])]:
+                self.pty.send(f"{line}G")
+                self.pty.wait(lambda s: s["text"] == text)
+            self.pty.send("uu")
+            self.pty.wait(lambda s: not s["modified"])
+
+    def test_selection_align_end_preserves_unselected_delimiters(self):
+        setup = self.setup + self.multi + "\ncall writefile(['a,1,2', 'b,30,400'], 'values.csv')\n"
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":edit values.csv\r:SimpleMultiSearch \\d\\+\r")
+            self.pty.wait(lambda s: s["multi"] == ["1", "2", "30", "400"])
+            self.pty.send(" x>")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == "a, 1,  2")
+            self.pty.send(" x.")
+            self.pty.wait(lambda s: s["multi"] == ["1", "2", "30", "400"])
+            self.pty.send(" xcu")
+            self.pty.wait(lambda s: not s["modified"] and s["text"] == "a,1,2")
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_per_file_page_reselects_changed_widths_for_a_second_edit(self):
         initial = "中 v0 | v100, v2 | v8"
 

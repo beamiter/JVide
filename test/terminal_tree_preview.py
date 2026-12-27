@@ -112,6 +112,46 @@ class TreePreview(unittest.TestCase):
             self.pty.send("gU")
             self.pty.wait(lambda s: not s["tree_marks"] and s["tree_redo"])
 
+    def test_finder_marks_to_tree_preserve_review_and_support_independent_undo(self):
+        setup = SETUP + """
+let g:watch_tree_marks = 1
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd() .. '/src'
+let g:simplefinder_terminal_ui = 1
+runtime plugin/simplefinder.vim
+"""
+        with self.pty.editor("forge", setup):
+            tree = self.open_tree()
+            folder = self.pty.state.parent / "src"
+            cart, checkout = str(folder / "cart.txt"), str(folder / "checkout.txt")
+            self.pty.send(":VimrcAction simple_tree_mark_pattern\r^cart\r")
+            self.pty.wait(lambda s: s["tree_marks"] == [cart])
+            self.pty.send("\x17p:SimpleFinderGrep Item\r")
+            self.pty.wait(lambda s: "3 results" in s["finder_status"] and "searching" not in s["finder_status"])
+            self.pty.send("\x1b[21~\x1bOS")
+            review = self.pty.wait(lambda s: "3 marked" in s["finder_status"] and "标记复核" in s["finder_status"])
+            self.pty.send("\x1b[15~")
+            added = self.pty.wait(lambda s: set(s["tree_marks"]) == {cart, checkout})
+            self.pty.send("\x1b[15;2~")
+            replaced = self.pty.wait(lambda s: s["tree_marks"] == [checkout])
+            for field in ("origin", "finder_query", "finder_status", "results"):
+                self.assertEqual(added[field], review[field])
+                self.assertEqual(replaced[field], review[field])
+            self.pty.send("\x1b[20;2~")
+            undone = self.pty.wait(lambda s: "0 marked" in s["finder_status"])
+            self.assertEqual(undone["tree_marks"], [checkout])
+            self.pty.send("\x03")
+            self.pty.wait(lambda s: s["name"] == "cart.txt")
+            # Closing Finder removes the previous window. Cycle to the
+            # other visible split, instead of asking for that closed ID.
+            self.pty.send("\x17w")
+            self.pty.wait(lambda s: s["origin"] == tree["origin"])
+            self.pty.send("gU")
+            self.pty.wait(lambda s: s["origin"] == tree["origin"] and set(s["tree_marks"]) == {cart, checkout})
+            self.pty.send(":VimrcAction simple_tree_unmark_pattern\r^check\r")
+            self.pty.wait(lambda s: s["tree_marks"] == [cart])
+
     def test_tree_set_operations_include_collapsed_marks_and_undo_as_one_batch(self):
         setup = SETUP + """
 let g:watch_tree_marks = 1
