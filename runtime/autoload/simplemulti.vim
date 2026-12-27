@@ -1473,6 +1473,11 @@ def ResultGap(parts: list<string>, previous: number, following: number): bool
   return following == len(parts) || WholeBoundary(left, parts[following])
 enddef
 
+# Compiled Vim9 can copy the whole input for each strpart(). For a long
+# line, keep a window containing the current gap and field plus nearby
+# bytes. A huge untouched suffix should cost one copy, not one per field.
+const FIELD_WINDOW = 8192
+
 # Assemble each affected line once in buffer order. This also fixes the
 # order for register distribution when selection wrapped past the last line.
 def Plan(items: list<dict<any>>, kind: string, values: list<string>,
@@ -1496,7 +1501,8 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
     var lnum = items[i].lnum
     var before = empty(sources) ? getline(lnum) : sources[lnum]
     var size = strlen(before)
-    var text = before
+    var text = size > FIELD_WINDOW * 2 ? '' : before
+    var limit = strlen(text)
     var base = 0
     var parts: list<string> = []
     var offset = 0
@@ -1509,19 +1515,30 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
       if start < offset || item.length > size - start
         return []
       endif
+      if start + item.length > limit
+        if start - offset > FIELD_WINDOW
+          add(parts, strpart(before, offset, start - offset))
+          offset = start
+        endif
+        base = offset
+        text = strpart(before, base, max([FIELD_WINDOW, start + item.length - base]))
+        limit = base + strlen(text)
+      endif
       if start > offset
         add(parts, strpart(text, offset - base, start - offset))
-      endif
-      # Passing a string to strpart() can copy it in compiled Vim9. Drop
-      # a large consumed prefix once it accounts for half the remaining line.
-      if start - base > 8192 && start - base >= size - start
-        text = strpart(text, start - base)
-        base = start
       endif
       if kind ==# 'append'
         add(parts, strpart(text, start - base, item.length))
       endif
-      if kind ==# 'surround'
+      if kind ==# 'align'
+        # Padding belongs to the gap. Reselect must target the original
+        # field even on lines where this particular column needed no pad.
+        if values[i] !=# ''
+          add(parts, values[i])
+          shift += strlen(values[i])
+        endif
+        add(parts, strpart(text, start - base, item.length))
+      elseif kind ==# 'surround'
         add(parts, values[0] .. strpart(text, start - base, item.length) .. values[1])
       elseif keep_case
         add(parts, variants[CaseStyle(strpart(text, start - base, item.length))])
@@ -1556,7 +1573,7 @@ def Plan(items: list<dict<any>>, kind: string, values: list<string>,
       offset = start + item.length
       i += 1
     endwhile
-    add(parts, strpart(text, offset - base))
+    add(parts, offset == size ? '' : strpart(before, offset))
     if track && previous >= 0 && !ResultGap(parts, previous, len(parts))
       track = false
       result.items = []
@@ -1579,6 +1596,12 @@ def Apply(ordered: list<dict<any>>, kind: string, values: list<string>,
     if clear_noop
       Clear()
     endif
+    return false
+  endif
+  # Alignment promises to retain every field. An isolated combining
+  # mark at column one could otherwise attach to the last added space.
+  if kind ==# 'align' && len(result.items) != len(ordered)
+    echo '[SimpleMulti] Padding would split a character'
     return false
   endif
   s_applying = true
@@ -2292,6 +2315,154 @@ enddef
 
 export def CanReorder(per_line: bool = false): bool
   return !empty(OrderState(per_line))
+enddef
+
+# Matching columns belong to physical lines, not the potentially wrapped
+# order of the selection session. Eligibility needs no sorting or text.
+export def CanAlign(): bool
+  var state = EditableState()
+  if empty(state) || len(state.items) < 2 || len(state.items) > 10000
+    return false
+  endif
+  var first = state.items[0].lnum
+  var multiple = false
+  for item in state.items
+    if item.length <= 0
+      return false
+    endif
+    if item.lnum != first
+      multiple = true
+    endif
+  endfor
+  return multiple
+enddef
+
+# With a tab inside the field, the end moves in steps as we insert spaces.
+# Find the first possible start and refuse a jump past the target.
+def TabPadding(text: string, start: number, target: number): number
+  var low = start
+  var high = target
+  while low < high
+    var mid = (low + high) / 2
+    if mid + strdisplaywidth(text, mid) < target
+      low = mid + 1
+    else
+      high = mid
+    endif
+  endwhile
+  return low + strdisplaywidth(text, low) == target ? low - start : -1
+enddef
+
+const ALIGN_BYTES = 1024 * 1024
+const ALIGN_CELLS = 4096
+
+def Alignment(ordered: list<dict<any>>, right: bool): list<string>
+  # Store disjoint segments by field number. For left alignment measure
+  # start-to-start (the previous field plus its following gap). For right
+  # alignment measure end-to-end, keeping the field itself separate.
+  var columns: list<list<dict<any>>> = []
+  var i = 0
+  var remaining = ALIGN_BYTES
+  while i < len(ordered)
+    var stop = GroupEnd(ordered, i, true)
+    var before = getline(ordered[i].lnum)
+    remaining -= strlen(before)
+    if remaining < 0
+      echo '[SimpleMulti] Alignment exceeds 1 MiB of source lines'
+      return []
+    endif
+    var text = strlen(before) > FIELD_WINDOW * 2 ? '' : before
+    var limit = strlen(text)
+    var from = 0
+    var offset = 0
+    var field = 0
+    while i < stop
+      var item = ordered[i]
+      var start = item.col - 1
+      if field == len(columns)
+        add(columns, [])
+      endif
+      if start + item.length > limit
+        from = offset
+        text = strpart(before, from, max([FIELD_WINDOW, start + item.length - from]))
+        limit = from + strlen(text)
+      endif
+      var gap = strpart(text, offset - from, start - offset)
+      var value = right ? strpart(text, start - from, item.length) : ''
+      add(columns[field], {index: i, gap: gap, value: value})
+      offset = right ? start + item.length : start
+      field += 1
+      i += 1
+    endwhile
+  endwhile
+
+  var spaces = repeat([''], len(ordered))
+  var base = 0
+  var budget = ALIGN_BYTES
+  for slots in columns
+    # Once a field has no peer, no subsequent field can have one either.
+    if len(slots) < 2
+      break
+    endif
+    var target = 0
+    for slot in slots
+      # Account for tabs at their NEW columns after all earlier padding.
+      slot.start = base + strdisplaywidth(slot.gap, base)
+      slot.edge = right ? slot.start + strdisplaywidth(slot.value, slot.start) : slot.start
+      target = max([target, slot.edge])
+    endfor
+    if target > ALIGN_CELLS
+      echo '[SimpleMulti] Alignment exceeds 4096 display cells'
+      return []
+    endif
+    for slot in slots
+      var pad = target - slot.edge
+      if pad <= 0
+        continue
+      endif
+      if right && stridx(slot.value, "\t") >= 0
+        pad = TabPadding(slot.value, slot.start, target)
+        if pad < 0
+          echo '[SimpleMulti] A tab inside a selection skips the target end column'
+          return []
+        endif
+      endif
+      budget -= pad
+      if budget < 0
+        echo '[SimpleMulti] Alignment exceeds 1 MiB of padding'
+        return []
+      endif
+      spaces[slot.index] = repeat(' ', pad)
+    endfor
+    base = target
+  endfor
+  return budget == ALIGN_BYTES ? [] : spaces
+enddef
+
+export def Align(end_align: bool = false): bool
+  if !CanAlign()
+    return false
+  endif
+  var state = State()
+  var ordered = FileOrder(state.items)
+  # At a soft wrap Vim may count a wide character as three cells, or
+  # include 'showbreak'. File formatting must survive a window resize.
+  var wrapped = &l:wrap
+  var spaces: list<string>
+  try
+    if wrapped
+      noautocmd &l:wrap = false
+    endif
+    spaces = Alignment(ordered, end_align)
+  finally
+    if wrapped
+      noautocmd &l:wrap = true
+    endif
+  endtry
+  if empty(spaces) || (state.kind !=# 'ranges' && !CheckRanges(ordered))
+    return false
+  endif
+  return Apply(ordered, 'align', spaces)
 enddef
 
 # Prefix each decimal run with its significant digit count. Ten bytes

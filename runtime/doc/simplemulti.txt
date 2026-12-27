@@ -16,6 +16,7 @@
 |:SimpleMultiTemplate|         Combine text, positions and counters.
 |:SimpleMultiSubstitute|       Substitute within each selection.
 |:SimpleMultiSort|             Sort selected text by bytes or natural order.
+|:SimpleMultiAlign|            Align selected fields across lines.
 |:SimpleMultiReverse|          Reverse the order of selected values.
 |:SimpleMultiRotate|           Shift selected values with wraparound.
 *:SimpleMultiInsert* [text]    Insert before all selections/cursors.
@@ -407,6 +408,44 @@ keys. Example for copying distinct matching lines to register a >
     An insertion cursor, invalid argument, zero shift or unchanged result
     keeps both the text and selections intact.
 
+                                                      *:SimpleMultiAlign*
+:SimpleMultiAlign[!]
+    Add spaces before selected fields to line up their starts. The first
+    selection on each line forms one column, the second forms the next,
+    and so on. Each column uses the rightmost start after earlier padding.
+    Lines can have different field counts. For example >
+        :SimpleMultiSearch [=;]
+        :SimpleMultiAlign
+<
+    This aligns both delimiters and keeps all original spaces and tabs >
+        a   =x  ;1
+        long=xxx;2
+        中  =x  ;3
+<
+    Add ! to line up the ends instead. For example, to turn "a,1,2" and
+    "b,30,400" into "a, 1,  2" and "b,30,400", use >
+        :SimpleMultiSearch \d\+
+        :SimpleMultiAlign!
+<
+    Widths use |strdisplaywidth()| without soft wrapping, so changing
+    the window width has no effect. Tabs expand at their new positions
+    after each column using 'tabstop' or 'vartabstop'. With ! the target
+    is the rightmost existing end in the column. A tab inside a field
+    can make several starting positions reach that same end. The command
+    uses the fewest spaces possible. If a tab skips the target entirely,
+    the whole batch is cancelled.
+
+    Select nonempty text on at least two lines in an editable buffer
+    with undo enabled. Limits are 10000 fields, 1 MiB of source lines,
+    4096 display cells to any target and 1 MiB of added spaces. Padding
+    may not split a character. Already aligned or unsupported input leaves
+    the text and selections intact.
+
+    One |u| undoes all padding. Use |:SimpleMultiReselect| to select
+    the original fields again, excluding the added spaces. Normal-mode
+    mapping targets are <Plug>(simplemulti-align) for starts and
+    <Plug>(simplemulti-align-end) for ends.
+
                                                      *:SimpleMultiNumber*
 :SimpleMultiNumber [start [step [width]]]
     Replace selections in file order. At vertical cursors insert a number
@@ -502,6 +541,13 @@ selection when supported. Clipboard reads may be asynchronous. Replacing
 the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
+simplemulti#CanAlign()
+    Return whether the current editable buffer has text selections on
+    multiple lines within the count limit, with undo enabled. No lines
+    are read. The width and padding checks run only during alignment.
+simplemulti#Align([{end_align}])
+    Apply |:SimpleMultiAlign|. Pass true to align ends as with !.
+    Return true only if spaces were inserted.
 simplemulti#CanReorder([{per_line}])
     Return true if the buffer allows editing with undo and the session
     contains at least two text selections and no insertion cursors.
