@@ -1475,7 +1475,10 @@ def git_output(command, budget=None):
     env.pop("GIT_DIFF_OPTS", None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     budget = budget or GitBudget()
-    with command_output(command, budget.deadline, env) as proc:
+    # Even with optional locks off, diff may refresh stat information
+    # for touched files. Early termination can then strand index.lock.
+    child = [command[0], "-c", "diff.autoRefreshIndex=false", *command[1:]] if command[1] == "diff" else command
+    with command_output(child, budget.deadline, env) as proc:
         yield budget.lines(proc.stdout, command[1])
         if proc.wait():
             raise ValueError(f"--git-changes {command[1]} failed or timed out")

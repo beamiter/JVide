@@ -1614,6 +1614,26 @@ os.execv({shutil.which('rg')!r}, sys.argv)
         self.git("add", "--update")
         self.assertEqual(self.invoke("--git-changes", "--staged")[0], argv)
 
+    def test_git_staged_review_does_not_refresh_or_lock_index_on_mapping_failure(self):
+        self.git("init", "-q")
+        other = self.cwd / "touched"
+        other.write_text("original\n")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "base")
+        other.write_text("staged\n")
+        self.source.write_text("staged\n")
+        self.git("add", "--update")
+        index = self.cwd / ".git/index"
+        before = index.read_bytes()
+        os.utime(other, (10000, 10000))
+        flags = ("--git-changes", "--staged", "--print-review")
+        self.assertEqual(len(json.loads(self.exported(*flags))["items"]), 2)
+        self.assertEqual(index.read_bytes(), before)
+        self.source.write_text("conflicting\n")
+        self.assertIn(b"cannot map", self.exported(*flags, status=2))
+        self.assertFalse((self.cwd / ".git/index.lock").exists())
+        self.assertEqual(index.read_bytes(), before)
+
     def test_git_staged_moves_untouched_runs_and_deletion_boundaries_without_writing_the_index(self):
         self.git("init", "-q")
         lines = [f"line {n}\n" for n in range(1, 21)]
