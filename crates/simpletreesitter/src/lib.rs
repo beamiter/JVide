@@ -561,6 +561,7 @@ struct BufCache {
 /// its source. Checkpointing every `LINE_INDEX_STRIDE` lines bounds the index to
 /// roughly 1/32 of the source size in that worst case. Lookups scan at most 255
 /// newline boundaries forward from the nearest checkpoint.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 struct SparseLineIndex {
     /// Byte offsets for lines 1, 1 + stride, 1 + 2 * stride, ...
     checkpoints: Box<[usize]>,
@@ -609,15 +610,15 @@ struct LineSplice {
     eol: bool,
 }
 
-/// Assemble the same LF-terminated logical lines as the wire splice without
-/// splitting untouched text. The final LF is only kept if the client wants it.
-fn reconstruct_line_splice(
+/// Work in the editor's known edit window. Diffing two whole buffers again
+/// would make a keystroke near EOF scan the unchanged prefix several times.
+fn apply_line_splice(
     buf: i64,
-    old_text: &str,
-    index: &SparseLineIndex,
+    text: &mut String,
+    index: &mut SparseLineIndex,
     old_eol: bool,
     splice: &LineSplice,
-) -> Result<String> {
+) -> Result<Option<tree_sitter::InputEdit>> {
     // The index includes the sentinel after the last LF; it is not an old
     // logical line. An empty document still represents one empty logical line.
     let old_total = index.line_count - usize::from(old_eol);
@@ -641,39 +642,72 @@ fn reconstruct_line_splice(
     // A slot after the last line means EOF, even without a terminal LF.
     let offset = |slot: usize| {
         if slot == old_total {
-            old_text.len()
+            text.len()
         } else {
-            index.line_start_byte(old_text, slot as u32 + 1)
+            index.line_start_byte(text, slot as u32 + 1)
         }
     };
-    let prefix = &old_text[..offset(start)];
-    let suffix = &old_text[offset(end)..];
-    let prefix_needs_lf = start == old_total && !old_eol;
-    let suffix_needs_lf = end < old_total && !old_eol;
+    let mut range = offset(start)..offset(end);
     let inserted_bytes: usize = splice.lines.iter().map(|line| line.len() + 1).sum();
-    let mut text = String::with_capacity(
-        prefix.len()
-            + suffix.len()
-            + inserted_bytes
-            + usize::from(prefix_needs_lf)
-            + usize::from(suffix_needs_lf),
-    );
-    text.push_str(prefix);
-    if prefix_needs_lf {
-        text.push('\n');
+    // At most one of the line separators will be omitted.
+    if text.len() - range.len() + inserted_bytes > MAX_SOURCE_BYTES + 1 {
+        anyhow::bail!("buffer exceeds daemon limit of {MAX_SOURCE_BYTES} bytes");
+    }
+    let mut replacement = String::with_capacity(inserted_bytes);
+    if start == old_total && !old_eol {
+        replacement.push('\n');
     }
     for line in &splice.lines {
-        text.push_str(line);
-        text.push('\n');
+        replacement.push_str(line);
+        replacement.push('\n');
     }
-    text.push_str(suffix);
-    if suffix_needs_lf {
-        text.push('\n');
+    if end < old_total {
+        // A simultaneous EOL toggle is a second edit. Include the intervening
+        // bytes only in this case, keeping one valid tree-sitter InputEdit.
+        if old_eol != splice.eol {
+            replacement.push_str(&text[range.end..]);
+            range.end = text.len();
+            if splice.eol {
+                replacement.push('\n');
+            } else {
+                replacement.pop();
+            }
+        }
+    } else if !splice.eol && replacement.pop().is_none() {
+        // Deleting the last unterminated line consumes the previous LF.
+        range.start = range.start.saturating_sub(1);
     }
-    if !splice.eol {
-        text.pop();
+    let len = text.len() - range.len() + replacement.len();
+    if len > MAX_SOURCE_BYTES {
+        anyhow::bail!("buffer exceeds daemon limit of {MAX_SOURCE_BYTES} bytes");
     }
-    Ok(text)
+    let Some(mut edit) = compute_input_edit(&text[range.clone()], &replacement) else {
+        return Ok(None);
+    };
+    // Translate the minimal, UTF-8-aligned edit from the window into the
+    // document. Only points still on the first line inherit its byte column.
+    let origin = index.point_at_byte(text, range.start);
+    for point in [
+        &mut edit.start_position,
+        &mut edit.old_end_position,
+        &mut edit.new_end_position,
+    ] {
+        if point.row == 0 {
+            point.column += origin.column;
+        }
+        point.row += origin.row;
+    }
+    edit.start_byte += range.start;
+    edit.old_end_byte += range.start;
+    edit.new_end_byte += range.start;
+    text.replace_range(range, &replacement);
+    // Cache accounting uses lengths. A large deletion must also release the
+    // old allocation instead of pinning one large buffer per tiny document.
+    if text.capacity() > (len * 2).max(4096) {
+        text.shrink_to_fit();
+    }
+    index.update(text, &edit);
+    Ok(Some(edit))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -891,8 +925,6 @@ impl Server {
             ));
         }
         self.ensure_queries(lang)?;
-        let language = self.queries.get(lang).unwrap().language.clone();
-
         if let Some(cache) = self.cache.get_mut(&buf)
             && cache.lang == lang
             && cache.text == text
@@ -913,20 +945,35 @@ impl Server {
             Some(tree)
         });
 
-        let p = self.parser_for(lang, language.clone())?;
+        let prior = old_tree.map(|tree| (tree, SparseLineIndex::new(&text)));
+        self.parse_snapshot(buf, lang, text, revision, eol, prior)
+    }
+
+    /// A prepared incremental input has the edited tree and the index for
+    /// the new text. Publish them together only after parsing has succeeded.
+    fn parse_snapshot(
+        &mut self,
+        buf: i64,
+        lang: &str,
+        text: String,
+        revision: u64,
+        eol: bool,
+        prior: Option<(tree_sitter::Tree, SparseLineIndex)>,
+    ) -> Result<ParseMode> {
+        let language = self.queries[lang].language.clone();
+        let p = self.parser_for(lang, language)?;
         let tree = p
-            .parse(&text, old_tree.as_ref())
+            .parse(&text, prior.as_ref().map(|(tree, _)| tree))
             .ok_or_else(|| anyhow!("parse failed"))?;
-        let mode = if old_tree.is_some() {
+        let (mode, line_index) = if let Some((_, index)) = prior {
             self.incremental_parses += 1;
-            ParseMode::Incremental
+            (ParseMode::Incremental, index)
         } else {
             self.full_parses += 1;
-            ParseMode::Full
+            (ParseMode::Full, SparseLineIndex::new(&text))
         };
         let (injections, injected_ranges) = self.parse_injections(lang, &tree, &text)?;
         self.reserve_cache_capacity(buf, text.len());
-        let line_index = SparseLineIndex::new(&text);
         self.cache.insert(
             buf,
             BufCache {
@@ -1005,8 +1052,7 @@ impl Server {
         Ok(parsed.map(|tree| InjectedTree { lang: target, tree }))
     }
 
-    /// Apply a line-range splice reported by the editor, then reuse the normal
-    /// `set_text` path for incremental parsing.
+    /// Apply a line-range splice reported by the editor.
     ///
     /// `lstart`/`old_lend` are 1-based with an exclusive end, expressed against
     /// the last synced text. `line_count` is the expected total line count after
@@ -1019,29 +1065,36 @@ impl Server {
         revision: u64,
         splice: LineSplice,
     ) -> Result<ParseMode> {
-        let cache = self
-            .cache
-            .get(&buf)
-            .ok_or_else(|| anyhow!("buffer not cached: {buf}"))?;
-        if cache.lang != lang {
-            return Err(anyhow!(
-                "lang mismatch for buf {buf}: cached={}, req={}",
-                cache.lang,
-                lang
-            ));
+        self.get_cache(buf, lang)?;
+        // Take ownership to reuse the text and tree in place. Any error
+        // drops this entry so the next request must resynchronise it.
+        let mut cache = self.cache.remove(&buf).unwrap();
+        let edit = apply_line_splice(
+            buf,
+            &mut cache.text,
+            &mut cache.line_index,
+            cache.eol,
+            &splice,
+        )?;
+        if splice.eol && !cache.text.ends_with('\n') {
+            anyhow::bail!("edit_lines mismatch for buf {buf}: missing final LF");
         }
-
-        let spliced =
-            reconstruct_line_splice(buf, &cache.text, &cache.line_index, cache.eol, &splice);
-
-        match spliced {
-            Ok(text) => self.set_snapshot(buf, lang, text, revision, splice.eol),
-            Err(error) => {
-                // 失配说明客户端与缓存已经分叉；丢掉缓存，强制下一次全量同步。
-                self.cache.remove(&buf);
-                Err(error)
-            }
-        }
+        let Some(edit) = edit else {
+            cache.revision = revision;
+            cache.eol = splice.eol;
+            self.cache.insert(buf, cache);
+            self.unchanged_syncs += 1;
+            return Ok(ParseMode::Unchanged);
+        };
+        cache.tree.edit(&edit);
+        self.parse_snapshot(
+            buf,
+            lang,
+            cache.text,
+            revision,
+            splice.eol,
+            Some((cache.tree, cache.line_index)),
+        )
     }
 
     fn reserve_cache_capacity(&mut self, current_buf: i64, incoming_bytes: usize) {
@@ -1653,20 +1706,56 @@ fn line_range_to_byte_range(text: &str, ls: u32, le: u32) -> ops::Range<usize> {
 
 impl SparseLineIndex {
     fn new(text: &str) -> Self {
-        let mut checkpoints = vec![0];
-        let mut newline_count = 0_usize;
-        for (index, byte) in text.bytes().enumerate() {
+        Self::scan_from(text, 0, 0, vec![0])
+    }
+
+    fn scan_from(text: &str, offset: usize, mut row: usize, mut checkpoints: Vec<usize>) -> Self {
+        for (index, byte) in text[offset..].bytes().enumerate() {
             if byte != b'\n' {
                 continue;
             }
-            newline_count += 1;
-            if newline_count.is_multiple_of(LINE_INDEX_STRIDE) {
-                checkpoints.push(index + 1);
+            row += 1;
+            if row.is_multiple_of(LINE_INDEX_STRIDE) {
+                checkpoints.push(offset + index + 1);
             }
         }
         Self {
             checkpoints: checkpoints.into_boxed_slice(),
-            line_count: newline_count + 1,
+            line_count: row + 1,
+        }
+    }
+
+    fn update(&mut self, text: &str, edit: &tree_sitter::InputEdit) {
+        // Inserting or deleting lines changes the phase of every checkpoint
+        // below the edit. Keep the prefix and scan only the remaining text.
+        let first = edit.start_position.row / LINE_INDEX_STRIDE + 1;
+        if edit.old_end_position.row != edit.new_end_position.row {
+            let mut checkpoints = std::mem::take(&mut self.checkpoints).into_vec();
+            checkpoints.truncate(first);
+            *self = Self::scan_from(text, edit.start_byte, edit.start_position.row, checkpoints);
+            return;
+        }
+        // With the same number of lines, only checkpoints inside the edit
+        // need scanning. All later offsets move by the same byte delta.
+        let after = edit.new_end_position.row / LINE_INDEX_STRIDE + 1;
+        if first < after {
+            let mut row = edit.start_position.row;
+            for (i, byte) in text.as_bytes()[edit.start_byte..edit.new_end_byte]
+                .iter()
+                .enumerate()
+            {
+                if *byte == b'\n' {
+                    row += 1;
+                    if row.is_multiple_of(LINE_INDEX_STRIDE) {
+                        self.checkpoints[row / LINE_INDEX_STRIDE] = edit.start_byte + i + 1;
+                    }
+                }
+            }
+        }
+        if edit.old_end_byte != edit.new_end_byte {
+            for byte in &mut self.checkpoints[after..] {
+                *byte = *byte - edit.old_end_byte + edit.new_end_byte;
+            }
         }
     }
 
@@ -5355,17 +5444,125 @@ mod tests {
                             if !eol {
                                 expected.pop();
                             }
+                            let mut actual = old.to_string();
+                            let mut updated = index.clone();
+                            let change = apply_line_splice(
+                                1,
+                                &mut actual,
+                                &mut updated,
+                                old.ends_with('\n'),
+                                &edit,
+                            )
+                            .unwrap();
                             assert_eq!(
-                                reconstruct_line_splice(1, old, &index, old.ends_with('\n'), &edit)
-                                    .unwrap(),
-                                expected,
-                                "start={start}, end={end}, inserted={inserted:?}, eol={eol}",
+                                actual, expected,
+                                "start={start}, end={end}, inserted={inserted:?}, eol={eol}"
                             );
+                            assert_eq!(updated, SparseLineIndex::new(&expected));
+                            assert_eq!(change.is_none(), old == expected);
+                            if let Some(delta) = change {
+                                assert_eq!(&old[..delta.start_byte], &expected[..delta.start_byte]);
+                                assert_eq!(
+                                    &old[delta.old_end_byte..],
+                                    &expected[delta.new_end_byte..]
+                                );
+                                assert_eq!(
+                                    delta.start_position,
+                                    byte_offset_to_point(old, delta.start_byte)
+                                );
+                                assert_eq!(
+                                    delta.old_end_position,
+                                    byte_offset_to_point(old, delta.old_end_byte)
+                                );
+                                assert_eq!(
+                                    delta.new_end_position,
+                                    byte_offset_to_point(&expected, delta.new_end_byte)
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn edits_across_checkpoints_match_fresh_parses_and_highlights() {
+        let mut server = Server::new();
+        let mut lines = vec!["// unchanged"; 520];
+        lines[256] = "fn first() {}";
+        lines[512] = "fn last() {}";
+        server.set_text(1, "rust", lines.join("\n"), 1).unwrap();
+        let edits = [
+            (
+                255,
+                257,
+                &["// 长", "fn changed() { let x = \"😀\"; }"][..],
+                false,
+            ),
+            (256, 256, &["// inserted"], false),
+            (512, 514, &["fn replaced() {}"], true),
+            (520, 520, &["fn tail() {}"], false),
+            (520, 521, &[], false),
+        ];
+        for (i, (start, end, inserted, eol)) in edits.into_iter().enumerate() {
+            let revision = i as u64 + 2;
+            lines.splice(start..end, inserted.iter().copied());
+            let edit = splice(
+                start as u32 + 1,
+                end as u32 + 1,
+                inserted,
+                lines.len() as u64,
+                eol,
+            );
+            assert_eq!(
+                server.edit_lines(1, "rust", revision, edit).unwrap(),
+                ParseMode::Incremental
+            );
+            let mut expected = lines.join("\n");
+            if eol {
+                expected.push('\n');
+            }
+            // Always use a new buffer for the reference parse.
+            let reference = revision as i64;
+            server
+                .set_text(reference, "rust", expected, revision)
+                .unwrap();
+            let fresh = &server.cache[&reference];
+            let actual = &server.cache[&1];
+            assert_eq!(actual.text, fresh.text);
+            assert_eq!(actual.line_index, fresh.line_index);
+            assert_eq!(
+                actual.tree.root_node().to_sexp(),
+                fresh.tree.root_node().to_sexp()
+            );
+            for range in [Some((254, 260)), Some((510, 521))] {
+                let (rev, spans) =
+                    run_highlight_cached(&mut server, 1, "rust", range, true, None).unwrap();
+                let (_, expected) =
+                    run_highlight_cached(&mut server, reference, "rust", range, true, None)
+                        .unwrap();
+                assert_eq!(rev, revision);
+                assert_eq!(compact_spans(&spans), compact_spans(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_edits_still_advance_revision_and_update_eol_metadata() {
+        let mut server = Server::new();
+        server.set_text(1, "rust", "fn a() {}\n".into(), 1).unwrap();
+        let mode = server
+            .edit_lines(1, "rust", 2, splice(2, 2, &[""], 2, false))
+            .unwrap();
+        assert_eq!(mode, ParseMode::Unchanged);
+        assert_eq!(server.cache[&1].revision, 2);
+        assert!(!server.cache[&1].eol);
+        server
+            .edit_lines(1, "rust", 3, splice(2, 3, &["fn b() {}"], 2, false))
+            .unwrap();
+        assert_eq!(server.cache[&1].text, "fn a() {}\nfn b() {}");
+        assert_eq!((server.unchanged_syncs, server.incremental_parses), (1, 1));
     }
 
     #[test]

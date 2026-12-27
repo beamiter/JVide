@@ -516,6 +516,13 @@ Injections need a daemon advertising the "injections" capability.
                                                 *simpletreesitter-wire*
 THE EDIT LOOP
 
+For edit_lines, the daemon locates the changed bytes within the lines sent by
+Vim and updates its cached text in place. If the line count stays the same,
+it adjusts sparse line offsets below the edit by the change in byte length.
+After an insertion or deletion of lines it rescans from the edit to the end
+of the buffer. A simultaneous change to 'endofline' can also extend the edit
+to the end of the buffer. Column numbers throughout are UTF-8 byte columns.
+
 Every accepted sync re-asks for symbols and folds, and most keystrokes change
 neither: typing inside a function body moves no symbol and no fold.  A daemon
 advertising the "payload_digest" capability (protocol v7) answers such a
