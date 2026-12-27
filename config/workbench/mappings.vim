@@ -738,6 +738,7 @@ if get(C, 'plugins_ready', false)
     ['l]', 'simple_next_project_diagnostic', 'next-project-diagnostic'],
     ['l[', 'simple_prev_project_diagnostic', 'previous-project-diagnostic'],
     ['xN', 'simple_multi_number', 'number-selections'],
+    ['xt', 'simple_multi_template', 'fill-selections-from-template'],
     ['cE', 'simple_edit_align', 'align-lines'],
     ['fC', 'simple_finder_changes', 'edit-history'],
     ['tC', 'simple_treesitter_scope', 'enclosing-scope'],

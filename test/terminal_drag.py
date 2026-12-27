@@ -80,6 +80,8 @@ function! Watch(timer) abort
         let s.ranges = map(getqflist(), {_, r -> [r.col, r.end_col, r.end_lnum, r.text]})
         let s.localranges = map(getloclist(0), {_, r -> [r.col, r.end_col, r.end_lnum, r.text]})
         let s.multi = simplemulti#SelectionTexts()
+        let card = get(filter(popup_list(), {_, id -> getwinvar(id, 'simplemulti_preview', 0)}), 0, 0)
+        let s.multi_preview = card ? getbufline(winbufnr(card), 1, '$') : []
       endif
       if exists('g:watch_excerpts')
         let s.ends = map(getqflist(), {_, item -> item.end_lnum})

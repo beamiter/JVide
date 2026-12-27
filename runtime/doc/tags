@@ -288,6 +288,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiSkip	simplemulti.txt	/*:SimpleMultiSkip*
 :SimpleMultiSlice	simplemulti.txt	/*:SimpleMultiSlice*
 :SimpleMultiSubstitute	simplemulti.txt	/*:SimpleMultiSubstitute*
+:SimpleMultiTemplate	simplemulti.txt	/*:SimpleMultiTemplate*
 :SimpleMultiTransform	simplemulti.txt	/*:SimpleMultiTransform*
 :SimpleMultiUndo	simplemulti.txt	/*:SimpleMultiUndo*
 :SimpleMultiUnique	simplemulti.txt	/*:SimpleMultiUnique*

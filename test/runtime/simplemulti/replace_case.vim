@@ -29,8 +29,8 @@ assert_equal('!MiXeD !MiXeD !MiXeD !MiXeD', getline(1))
 silent undo
 doautocmd <nomodeline> TextChanged
 
-# Check the live preview before input() closes. Escape, an empty prompt
-# and a case-adjusted no-op keep the reviewed ranges available for retry.
+# Check the live preview before input() closes. Clearing the answer and
+# a case-adjusted no-op keep the reviewed ranges available for retry.
 :1SimpleMultiSearch http
 const PRIOR = simplemulti#SelectionSnapshot()
 const TICK = b:changedtick
@@ -45,7 +45,8 @@ def Capture()
   endif
 enddef
 autocmd CmdlineLeave * Capture()
-feedkeys(":SimpleMultiReplace!\<CR>gEt\<Esc>", 'xt')
+# In Ex mode input() ignores Escape and EOF skips all later assertions.
+feedkeys(":SimpleMultiReplace!\<CR>gEt\<C-U>\<CR>", 'xt')
 feedkeys(":SimpleMultiReplace!\<CR>\<CR>", 'xt')
 SimpleMultiReplace! hTtP
 setlocal readonly

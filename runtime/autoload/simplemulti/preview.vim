@@ -85,7 +85,7 @@ export def Update()
 enddef
 
 export def Prompt(kind: string, state: dict<any>, items: list<dict<any>>, Plan: func): string
-  var label = $'SimpleMulti {kind}: '
+  var label = kind ==# 'template' ? 'Template {n:3} {text}: ' : $'SimpleMulti {kind}: '
   var configured: any = get(g:, 'simplemulti_preview_lines', 4)
   var limit = min([(&lines - &cmdheight - 4) / 2, 12,
     type(configured) == v:t_number ? configured : 4])

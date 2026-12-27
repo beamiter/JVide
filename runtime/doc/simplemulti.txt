@@ -13,6 +13,7 @@
 *:SimpleMultiAbove*            Add a cursor above.
 *:SimpleMultiBelow*            Add a cursor below.
 *:SimpleMultiReplace* [!] [text]   Replace all selections. ! keeps case.
+|:SimpleMultiTemplate|         Combine each selection with a counter.
 |:SimpleMultiSubstitute|       Substitute within each selection.
 *:SimpleMultiInsert* [text]    Insert before all selections/cursors.
 *:SimpleMultiAppend* [text]    Append after all selections/cursors.
@@ -32,11 +33,10 @@ Cycling focus alone does not use an undo step. The last 32 steps belong
 to the current buffer. Editing text or unloading the buffer discards them.
 Use |u| for edits. Native undo cannot bring old selection history back.
 
-Replace, Insert and Append prompt when no text is supplied. Escape or an
-empty answer cancels without changing text or clearing selections. To erase
-selected text, use :SimpleMultiDelete explicitly. If the buffer, its text,
-selections or writable status change while a prompt is open, confirmation
-cancels the edit rather than applying stale selections.
+Replace, Template, Insert and Append prompt when no text is supplied. Escape
+or an empty answer keeps both text and selections intact. To erase selected
+text, use :SimpleMultiDelete. If the buffer, its text, selections or writable
+status change while a prompt is open, confirming cancels the edit.
 
 Use :SimpleMultiReplace! to adapt a replacement to each selection's case.
 These commands replace HTTP, http and Http with PROXY, proxy and Proxy
@@ -105,7 +105,7 @@ The Visual <Plug>(simplemulti-next) and <Plug>(simplemulti-all) targets
 read the live selection. Overlapping matches are skipped. The seed counts
 towards the cap. No extra keys are installed.
 
-The interactive replace, insert and append commands show a read-only popup
+Interactive replace, template, insert and append show a read-only popup
 with the first g:simplemulti_preview_lines source lines (default 4, maximum
 12, zero disables). Passing text directly skips the prompt and the preview.
 
@@ -347,6 +347,40 @@ keys. Example for copying distinct matching lines to register a >
     |v:numbermin| or |v:numbermax| keep both text and selections intact.
     The Normal-mode target <Plug>(simplemulti-number) uses the defaults.
 
+                                                   *:SimpleMultiTemplate*
+:SimpleMultiTemplate [template]
+    Combine a selection's original text with a counter. For example, on a
+    line containing "alice bob", create "user_001_alice user_002_bob" with >
+        :.SimpleMultiSearch \k\+
+        :SimpleMultiTemplate user_{n:3}_{text}
+<
+    Use at least one of the following fields. Fields are case-sensitive.
+
+        {text}                  Original text, empty at an insertion cursor.
+        {n}                     1, 2, 3, ... in file order.
+        {n:width}               Pad with zeros to at least width digits.
+        {n:width:start}         Start at a value, e.g. {n:2:9} gives 09, 10.
+        {n:width:start:step}    Set a positive, zero or negative increment.
+
+    Width ranges from 0 to 64 and excludes a minus sign. Use 0 for no
+    padding. Start and step are signed decimal integers. Each counter
+    advances once per selection. For example, {n:3:10:-2} gives 010, 008,
+    006. Repeating {n} uses the same number within a single replacement.
+
+    Write {{ and }} for literal braces. For example, {{{text}}} wraps
+    each selection in braces. Backslashes, ampersands and inserted text
+    are copied verbatim. Templates never evaluate expressions.
+
+    Omit the argument or map <Plug>(simplemulti-template) in Normal mode
+    to preview the edit as you type. Large samples can skip the preview.
+    Press Enter to check the whole batch and apply it. One |u| restores
+    all changed lines. A successful edit clears the selections.
+
+    Requires an editable buffer with undo enabled. A template can contain
+    up to 4096 bytes on one line. Total replacement text is limited to
+    16 MiB. Invalid fields, unmatched braces, integer overflow, exceeding
+    either limit or unchanged output leave the text and selections intact.
+
                                                      *:SimpleMultiAdjust*
 :SimpleMultiAdjust [delta]
     Add [delta] to each selected decimal integer (default 1). Include
@@ -380,6 +414,9 @@ the selection or editing the buffer cancels a late paste.
                                                            *simplemulti-api*
 simplemulti#Number([{args}])
     Accept the argument string of |:SimpleMultiNumber|, e.g. '10 5 3'.
+    Return true if the command changed the buffer.
+simplemulti#Template([{template}])
+    Apply |:SimpleMultiTemplate| or prompt when omitted or empty.
     Return true if the command changed the buffer.
 simplemulti#Adjust([{delta}])
     Accept a signed decimal string as for |:SimpleMultiAdjust|.

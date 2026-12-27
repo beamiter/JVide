@@ -26,6 +26,7 @@ command! SimplePairsChange echo 'change'
 command! SimpleEditUnicode echo 'symbol'
 command! SimpleEditAlign g:aligned = true
 command! SimpleMultiNumber echo 'number'
+command! SimpleMultiTemplate g:template_prompted = true
 command! -nargs=? SimpleMultiAdjust g:amount = <q-args>
 command! -bang SimpleEditSortField g:descending = <bang>0 ? 'desc' : 'asc'
 command! SimpleCopyPaste echo 'paste'
@@ -141,9 +142,11 @@ VimrcAction simple_multi_writes
 assert_equal('write', g:reference_kind)
 assert_false(Has('multi_filter'))
 assert_false(Has('multi_number'))
+assert_false(Has('multi_template'))
 b:selections = {count: 2, kind: 'vertical'}
 assert_true(Has('multi_lines'))
 assert_true(Has('multi_number'))
+assert_true(Has('multi_template'))
 assert_true(Has('edit_align'))
 assert_false(Has('multi_increment'), 'cannot adjust vertical cursors')
 VimrcAction simple_edit_sort_field
@@ -154,6 +157,7 @@ assert_equal('desc', g:descending)
 var saved_undo = &l:undolevels
 setlocal undolevels=-1
 assert_false(Has('multi_number'))
+assert_false(Has('multi_template'))
 assert_false(Has('edit_align'))
 assert_false(Has('edit_sort_field'))
 assert_false(Has('edit_sort_field_desc'))
@@ -172,6 +176,8 @@ for name in ['multi_filter', 'multi_extract', 'multi_split', 'multi_unique', 'mu
   assert_false(Has(name), name)
 endfor
 b:selections = {count: 3}
+VimrcAction simple_multi_template
+assert_true(g:template_prompted)
 VimrcAction simple_multi_increment
 assert_equal('', g:amount)
 VimrcAction simple_multi_decrement
@@ -193,6 +199,7 @@ setlocal readonly
 assert_false(Has('multi_kebab'))
 assert_false(Has('multi_increment'))
 assert_false(Has('multi_decrement'))
+assert_false(Has('multi_template'))
 setlocal noreadonly
 assert_true(Has('multi_sort'))
 assert_true(Has('multi_reverse'))

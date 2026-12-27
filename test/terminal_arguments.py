@@ -1120,6 +1120,34 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
             self.pty.wait(lambda s: s["text"] == "文 x汉 新")
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_template_previews_selected_path_list_hits_and_undoes_in_one_step(self):
+        initial = "中 COST fee"
+
+        def launch(home):
+            (home / "client [1].py").write_text(initial + "\nfee\n")
+            (home / "skip.py").write_text("COST fee\n")
+            (home / "scope").write_bytes(b"client [1].py\0")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "COST|fee", "--paths-from", "scope", "-0"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual((start["name"], start["argc"]), ("client [1].py", 3))
+            self.pty.send(" ba\t\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["COST", "fee", "fee"])
+            self.pty.send(" xtid_{n:2:7:-2}_{text}")
+            preview = self.pty.wait(lambda s: "2 + id_03_fee" in s.get("multi_preview", []))
+            self.assertIn("1 + 中 id_07_COST id_05_fee", preview["multi_preview"])
+            self.assertEqual((preview["text"], preview["modified"]), (initial, False))
+            self.pty.send("\x1b")
+            cancelled = self.pty.wait(lambda s: not s["multi_preview"])
+            self.assertEqual(cancelled["multi"], ["COST", "fee", "fee"])
+            self.pty.send(" xtid_{n:2:7:-2}_{text}\r")
+            self.pty.wait(lambda s: s["text"] == "中 id_07_COST id_05_fee" and not s["multi"])
+            self.pty.send("G")
+            self.pty.wait(lambda s: s["text"] == "id_03_fee")
+            self.pty.send("u")
+            self.pty.wait(lambda s: not s["modified"] and not s["multi_preview"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_changed_lines_promote_only_mapped_staged_matches_and_preserve_case(self):
         name = "中文 [1].py"
         text = "中文 HTTP http Http hTtP HTTP2"

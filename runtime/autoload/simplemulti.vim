@@ -1516,8 +1516,7 @@ def Decimal(field: string): list<number>
   return string(value) ==# decimal ? [value] : []
 enddef
 
-def NumberArgs(args: string): list<number>
-  var fields = split(args, '\m[ \t]\+')
+def NumberFields(fields: list<string>): list<number>
   if len(fields) > 3
     return []
   endif
@@ -1543,29 +1542,36 @@ def EditableState(): dict<any>
     || len(state.items) > MaximumSelections() ? {} : state
 enddef
 
+# Advance a private [value, step, width] counter. Multiplying step by i
+# can overflow even when each term crossing zero is representable.
+def NumberValue(fields: list<number>, advance: bool): string
+  if advance
+    if AdditionOverflows(fields[0], fields[1])
+      return ''
+    endif
+    fields[0] += fields[1]
+  endif
+  return printf('%0*d', fields[2] + (fields[0] < 0 ? 1 : 0), fields[0])
+enddef
+
 export def Number(args: string = ''): bool
   var state = EditableState()
   if empty(state)
     return false
   endif
-  var fields = NumberArgs(args)
+  var fields = NumberFields(split(args, '\m[ \t]\+'))
   if empty(fields)
     echo '[SimpleMulti] Expected decimal start, step and digit width (0 to 64)'
     return false
   endif
-  var [current, step, width] = fields
   var values: list<string> = []
   for i in range(len(state.items))
-    if i > 0
-      # Check before adding. Multiplying step by i can overflow even
-      # when each term of a sequence crossing zero is representable.
-      if AdditionOverflows(current, step)
-        echo '[SimpleMulti] Number sequence exceeds the Vim integer range'
-        return false
-      endif
-      current += step
+    var value = NumberValue(fields, i > 0)
+    if empty(value)
+      echo '[SimpleMulti] Number sequence exceeds the Vim integer range'
+      return false
     endif
-    add(values, printf('%0*d', width + (current < 0 ? 1 : 0), current))
+    add(values, value)
   endfor
   var rows = Plan(FileOrder(state.items), 'replace', values)
   if empty(rows)
@@ -1641,14 +1647,14 @@ export def SelectionTexts(): list<string>
 enddef
 
 # A line can carry hundreds of matches. Copy it once for the whole run.
-def SelectedText(ordered: list<dict<any>>): list<string>
+def SelectedText(ordered: list<dict<any>>, cursors: bool = false): list<string>
   var rows: list<string> = []
   var lnum = 0
   var text = ''
   var first = 1
   var limit = 8193
   for item in ordered
-    if item.length == 0
+    if item.length == 0 && !cursors
       return []
     endif
     if lnum != item.lnum
@@ -1670,6 +1676,140 @@ def SelectedText(ordered: list<dict<any>>): list<string>
     add(rows, strpart(text, item.col - first, item.length))
   endfor
   return rows
+enddef
+
+# Bound each preview as well as the final edit. A short repeated {text}
+# can expand a large selection many times.
+const TEMPLATE_BYTES = 16 * 1024 * 1024
+
+def TemplateError(message: string, report: bool): list<dict<any>>
+  if report
+    echo '[SimpleMulti] ' .. message
+  endif
+  return []
+enddef
+
+# Find ASCII delimiters by byte. A regex matching the closing brace can
+# consume or reject a combining mark intended for the preceding field.
+def TemplateToken(pattern: string, offset: number): string
+  var left = stridx(pattern, '{', offset)
+  var right = stridx(pattern, '}', offset)
+  if left == offset || right == offset
+    var pair = strpart(pattern, offset, 2)
+    if pair ==# '{{' || pair ==# '}}'
+      return pair
+    endif
+    return left == offset && right > offset ? strpart(pattern, offset, right - offset + 1) : ''
+  endif
+  var stop = left < 0 ? right : right < 0 ? left : min([left, right])
+  return stop < 0 ? strpart(pattern, offset) : strpart(pattern, offset, stop - offset)
+enddef
+
+# Compile a single row of literal parts and reusable slots. A counter
+# holds only its current state, even for thousands of selections.
+def TemplatePlan(ordered: list<dict<any>>, _kind: string, input: list<string>,
+    report: bool = false): list<dict<any>>
+  var pattern = input[0]
+  var size = strlen(pattern)
+  if size > 4096
+    return TemplateError('Use at most 4096 bytes in a template', report)
+  elseif pattern =~# '\m[\r\n]'
+    return TemplateError('Use single-line text', report)
+  endif
+  var parts: list<string> = []
+  var texts: list<number> = []
+  var counters: list<dict<any>> = []
+  var width = 0
+  var offset = 0
+  var syntax = 'Expected {text}, {n} or {n:width[:start[:step]]}. Double literal braces'
+  while offset < size
+    var token = TemplateToken(pattern, offset)
+    if empty(token)
+      return TemplateError(syntax, report)
+    endif
+    offset += strlen(token)
+    var literal = ''
+    if token ==# '{text}'
+      add(texts, len(parts))
+    elseif token[0] ==# '{' && token !=# '{{'
+      var spec = split(strpart(token, 1, strlen(token) - 2), ':', true)
+      if get(spec, 0, '') !=# 'n' || len(spec) > 4
+        return TemplateError(syntax, report)
+      endif
+      var fields = NumberFields([get(spec, 2, '1'), get(spec, 3, '1'), get(spec, 1, '0')])
+      if empty(fields)
+        return TemplateError('Expected decimal width (0 to 64), start and step', report)
+      endif
+      add(counters, {index: len(parts), fields: fields})
+      width += max([1, fields[2]])
+    else
+      literal = token ==# '{{' || token ==# '}}' ? token[0] : token
+      width += strlen(literal)
+    endif
+    add(parts, literal)
+  endwhile
+  if empty(texts) && empty(counters)
+    return TemplateError(syntax, report)
+  endif
+  # Reject amplification before copying any selected text. Exact lengths
+  # can grow beyond the digit widths as counters advance or turn negative.
+  var minimum = width * len(ordered)
+  if !empty(texts)
+    for item in ordered
+      minimum += item.length * len(texts)
+    endfor
+  endif
+  var too_large = 'Template output exceeds 16 MiB'
+  if minimum > TEMPLATE_BYTES
+    return TemplateError(too_large, report)
+  endif
+  # A sample can still include thousands of slots on one source line.
+  # Keep typing responsive and run the full check only on confirmation.
+  if !report && (minimum > 1024 * 1024 || len(parts) * len(ordered) > 8192)
+    return []
+  endif
+  var originals = empty(texts) ? [] : SelectedText(ordered, true)
+  var values: list<string> = []
+  var remaining = TEMPLATE_BYTES
+  for i in range(len(ordered))
+    for index in texts
+      parts[index] = originals[i]
+    endfor
+    for counter in counters
+      var value = NumberValue(counter.fields, i > 0)
+      if empty(value)
+        return TemplateError('Number sequence exceeds the Vim integer range', report)
+      endif
+      parts[counter.index] = value
+    endfor
+    var replacement = join(parts, '')
+    remaining -= strlen(replacement)
+    if remaining < 0
+      return TemplateError(too_large, report)
+    endif
+    add(values, replacement)
+  endfor
+  return Plan(ordered, 'replace', values)
+enddef
+
+export def Template(pattern: string = ''): bool
+  var state = EditableState()
+  if empty(state)
+    return false
+  endif
+  var value = pattern
+  if empty(value)
+    value = PromptValue('template', state, TemplatePlan)
+    if empty(value) || EditableState() isnot state
+      return false
+    endif
+  endif
+  var rows = TemplatePlan(FileOrder(state.items), 'template', [value], true)
+  if empty(rows)
+    return false
+  endif
+  ApplyRows(rows)
+  return true
 enddef
 
 # Filtered lists can replace the title, context and order. Keep an
@@ -2213,6 +2353,23 @@ export def Surround(left: string, right: string): bool
   return b:changedtick != tick
 enddef
 
+# input() runs timers. Recheck the same buffer, text and selection after
+# leaving the prompt, even if a different session chose identical ranges.
+def PromptValue(kind: string, state: dict<any>, Planner: func): string
+  var origin = bufnr()
+  var tick = b:changedtick
+  var revision = get(b:, 'simplemulti_revision', 0)
+  var selected = deepcopy(state.items)
+  var value = simplemulti#preview#Prompt(kind, state, selected, Planner)
+  if empty(value) || bufnr() != origin || b:changedtick != tick
+      || get(b:, 'simplemulti_revision', 0) != revision
+      || get(b:, 'simplemulti_state', {}) isnot state || state.items != selected
+      || !&l:modifiable || &l:readonly
+    return ''
+  endif
+  return value
+enddef
+
 export def Edit(kind: string, argument: string)
   var state = ActionState()
   if !&l:modifiable || &l:readonly || empty(state.items)
@@ -2221,24 +2378,11 @@ export def Edit(kind: string, argument: string)
   endif
   var value = argument
   if empty(value) && kind !=# 'delete'
-    # input() runs timers while waiting. A reload, buffer switch or selection
-    # reset during the prompt must not apply the old byte ranges to new text.
-    var origin = bufnr()
-    var tick = b:changedtick
-    var selected = deepcopy(state.items)
-    value = simplemulti#preview#Prompt(kind, state, selected, Plan)
+    value = PromptValue(kind, state, Plan)
     # input() returns an empty string for Escape as well as an empty answer.
     # Neither is permission to replace every selection with nothing. Keep the
     # session intact so the user can retry; Delete is the explicit erase path.
     if empty(value)
-      return
-    endif
-    if bufnr() != origin
-      return
-    endif
-    var current = ActionState()
-    if current isnot state || b:changedtick != tick
-        || current.items != selected || !&l:modifiable || &l:readonly
       return
     endif
   endif

@@ -286,6 +286,7 @@ export const ACTIONS = [
   {id: 'simple_next_project_error', command: 'SimpleCCNextProjectDiag', label: '跳到下一个项目错误', title: 'Next error in project', scope: 'project-diagnostics', bang: '!'},
   {id: 'simple_prev_project_error', command: 'SimpleCCPrevProjectDiag', label: '跳到上一个项目错误', title: 'Previous error in project', scope: 'project-diagnostics', bang: '!'},
   {id: 'simple_multi_number', command: 'SimpleMultiNumber', label: '为多选区域连续编号', title: 'Number selections in document order', scope: 'selection-write', requires: 'undo'},
+  {id: 'simple_multi_template', command: 'SimpleMultiTemplate', label: '按模板填充多选区域', title: 'Fill selections from a template', scope: 'selection-write', requires: 'undo'},
   {id: 'simple_edit_align', command: 'SimpleEditAlign', label: '按等号对齐多行', title: 'Align lines at the equals sign', scope: 'edit', requires: 'undo'},
   {id: 'simple_finder_changes', command: 'SimpleFinderChanges', label: '搜索项目编辑位置', title: 'Find recent project edit locations', scope: 'local-project'},
   {id: 'simple_treesitter_scope', command: 'TsHlPickScope', label: '选择当前作用域', title: 'Pick an enclosing scope', scope: 'treesitter', requires: 'finder'},
