@@ -291,6 +291,146 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(result.stderr, b"")
         return result.stdout
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_review_search_roundtrip_preserves_ranges_and_checks_even_unmatched_lines(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        self.source.write_bytes("文 hit hit\r\nBEGIN\r\nEND\r\ntail secret".encode())
+        flags = ("--grep", "hit|BEGIN\\r?\\nEND", "--multiline", "--lines", "1:3")
+        data = self.exported("--print-review", *flags)
+        self.assertNotIn(b"secret", data)
+        self.assertNotIn(b"BEGIN", data)
+        document = json.loads(data)
+        self.assertEqual(document["kind"], "search")
+        self.assertEqual(document["files"], [[self.source.name, hashlib.sha256(self.source.read_bytes()).hexdigest()]])
+        self.assertEqual([row[:5] for row in document["items"]],
+                         [[0, 1, 5, 1, 3], [0, 1, 9, 1, 3], [0, 2, 1, 2, 0]])
+        direct = self.invoke(*flags)
+        reopened = json.loads(self.tty("--review-from", "-", payload=data))
+        self.assertEqual(reopened, direct)
+        saved = self.home / "review.json"
+        saved.write_bytes(data)
+        self.assertEqual(self.invoke("--review-from", saved, "--tabs"), self.invoke(*flags, "--tabs"))
+        self.assertEqual(self.invoke("--review-from", saved, "--lines", "1:2", "--skip-per-file", "1"),
+                         self.invoke(*flags, "--exclude-lines", "3", "--skip-per-file", "1"))
+        self.assertIn("no locations", self.invoke("--review-from", saved, "--lines", "2", ok=False))
+        self.source.write_bytes(self.source.read_bytes().replace(b"tail", b"edit"))
+        self.assertIn("stale", self.invoke("--review-from", saved, ok=False))
+        self.assertEqual(self.exported("--print-review", "--grep", "absent", status=1), b"")
+        # rg ignores the leading BOM but counts a final bare CR as text.
+        self.source.write_bytes("\ufeff中文 hit hit\r".encode())
+        data = self.exported("--print-review", "--grep", "hit")
+        self.assertEqual([r[2] for r in json.loads(data)["items"]], [8, 12])
+        saved.write_bytes(data)
+        self.assertEqual(self.invoke("--review-from", saved), self.invoke("--grep", "hit"))
+        self.source.write_bytes(b"hello\r\n")
+        for search in [("--grep", "$"), ("--grep", r"\n", "--multiline")]:
+            saved.write_bytes(self.exported("--print-review", *search))
+            self.assertEqual(json.loads(saved.read_bytes())["items"][0][2:5], [7, 1, 0])
+            self.assertEqual(self.invoke("--review-from", saved), self.invoke(*search))
+
+    def test_review_saved_search_verifies_all_files_before_export_and_reopen(self):
+        other = self.cwd / " -# | 中:7"
+        other.write_text("word\n")
+        def event(name, text):
+            return json.dumps({"type": "match", "data": {
+                "path": {"text": str(name)}, "lines": {"text": text}, "line_number": 1, "submatches": []}})
+        first = event(self.source, "one\n")
+        saved = self.home / "matches"
+        saved.write_text("\n".join((first, event(other.name, "word\n"), first)))
+        args = ("--rg-json", saved)
+        data = self.exported("--print-review", *args)
+        review = self.home / "review"
+        review.write_bytes(data)
+        self.assertEqual(self.invoke("--review-from", review), self.invoke(*args))
+        self.assertEqual(len(json.loads(data)["files"]), 2)
+        filters = ("--glob", "*.py", "--limit-per-file", "1")
+        self.assertEqual(self.invoke("--review-from", review, *filters), self.invoke(*args, *filters))
+        other.write_text("changed\n")
+        self.assertIn(b"stale", self.exported("--print-review", *args, status=2))
+        self.assertIn("stale", self.invoke("--review-from", review, ok=False))
+        self.assertIn("stale", self.invoke("--review-from", review, *filters, ok=False))
+        self.assertEqual(len(json.loads(self.exported("--print-review", *args, "--exclude-path", other))["items"]), 2)
+        renamed = self.home / "other"
+        other.rename(renamed)
+        renamed.write_text("word\n")
+        other.symlink_to(renamed)
+        self.assertIn("symlinks", self.invoke("--review-from", review, ok=False))
+        self.assertIn(b"symlinks", self.exported("--print-review", *args, status=2))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_review_sparse_matches_check_skipped_prefixes_and_tail(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        original = b"x\n" * 25000 + b"hit\r\n" + b"\n" * 12000 + b"hit\ntail"
+        self.source.write_bytes(original)
+        saved = self.home / "review"
+        saved.write_bytes(self.exported("--print-review", "--grep", "hit"))
+        self.assertEqual(self.invoke("--review-from", saved), self.invoke("--grep", "hit"))
+        for start in (0, 51000, len(original) - 1):
+            self.source.write_bytes(original[:start] + b"!" + original[start + 1:])
+            self.assertIn("stale", self.invoke("--review-from", saved, "--lines", "25001", ok=False))
+
+    def test_review_validates_structure_bounds_and_utf8_columns(self):
+        review = self.home / "review"
+        saved = self.home / "rg"
+        saved.write_text(json.dumps({"type": "match", "data": {
+            "path": {"text": self.source.name}, "lines": {"text": "中文 x\n"}, "line_number": 2,
+            "submatches": [{"start": 0, "end": 3, "match": {"text": "中"}}]}}))
+        data = self.exported("--print-review", "--rg-json", saved)
+        for raw in (b"", b"[]", b"\xff", b"[]\n" + data, b"[" * 1200, b"x" * (8 * 1024 * 1024 + 1),
+                    b'{"kind":"search",' + data[1:]):
+            review.write_bytes(raw)
+            self.assertIn("--review-from", self.invoke("--review-from", review, ok=False))
+        alias = json.loads(data)
+        (self.cwd / "中").write_bytes(self.source.read_bytes())
+        alias["files"][0][0] = "\udce4\udcb8\udcad"
+        review.write_text(json.dumps(alias))
+        self.assertIn("normalized relative path", self.invoke("--review-from", review, ok=False))
+        for key, value in (("format", 1), ("files", []), ("kind", {}), ("items", [True]),
+                           ("items", [[0] * 6] * 5001), ("files", [[str(self.source), "0" * 64]])):
+            review.write_text(json.dumps(dict(json.loads(data), **{key: value})))
+            self.invoke("--review-from", review, ok=False)
+        for field, value in [(0, -1), (0, 1), (1, True), (1, 0), (2, 2), (2, 1000),
+                             (3, 0), (3, 1 << 24), (4, 1), (4, -1), (5, "0" * 16), (5, 12)]:
+            doc = json.loads(data)
+            doc["items"][0][field] = value
+            review.write_text(json.dumps(doc))
+            with self.subTest(field=field, value=value):
+                self.invoke("--review-from", review, ok=False)
+        review.write_bytes(data)
+        for extra in (("--literal",), ("-0",), ("--doctor",), ("--changed-lines",),
+                      ("--locations-from", "-"), ("--grep", "one"), ("--host", "forge")):
+            self.invoke("--review-from", review, *extra, ok=False)
+        for extra in ((), ("--grep", "x", "--tui"), ("--git-changes", "--print-locations")):
+            self.assertIn(b"--print-review", self.exported("--print-review", *extra, status=2))
+
+    def test_review_git_deletions_and_staged_hunks_roundtrip_without_git(self):
+        self.git("init", "-q")
+        self.source.write_text("old\nkeep\nremove\nlast\n")
+        (self.cwd / "empty").write_text("gone\n")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "base")
+        self.assertEqual(self.exported("--print-review", "--git-changes", status=1), b"")
+        self.source.write_text("edit\nkeep\nlast\n")
+        (self.cwd / "empty").write_text("")
+        self.git("add", "--update")
+        self.source.write_text("prefix\nedit\nkeep\nlast\n")
+        flags = ("--git-changes", "--staged")
+        index = self.cwd / ".git/index"
+        before = index.read_bytes()
+        direct = self.invoke(*flags)
+        page = self.invoke(*flags, "--lines", "1:2", "--limit-per-file", "1")
+        data = self.exported("--print-review", *flags)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(json.loads(data)["kind"], "git")
+        self.assertEqual(sorted(item[3] for item in json.loads(data)["items"]), [0, 0, 1])
+        saved = self.home / "review"
+        saved.write_bytes(data)
+        (self.cwd / ".git").rename(self.home / "detached")
+        self.assertEqual(self.invoke("--review-from", saved), direct)
+        self.assertEqual(self.invoke("--review-from", saved, "--lines", "1:2", "--limit-per-file", "1"), page)
+        (self.cwd / "empty").write_text("changed\n")
+        self.assertIn("stale", self.invoke("--review-from", saved, ok=False))
+
     def test_locations_keep_order_and_duplicate_points_even_with_literal_name_collisions(self):
         name = "- [项目] :3"
         for item in [name, name + ":2", name + ":2:5"]:

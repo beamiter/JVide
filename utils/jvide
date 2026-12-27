@@ -25,6 +25,10 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep FIXME --changed-lines --print-paths
     jvide --grep TODO --print-locations > review.locations
     jvide --locations-from review.locations
+    jvide --grep TODO --print-review > review.json
+    jvide --review-from review.json
+    jvide --review-from review.json --lines 50: --limit-per-file 10
+    jvide --git-changes --staged --print-review | jvide --review-from -
     jvide --git-changes --staged --print-locations -0 | jvide --locations-from - -0
     jvide --git-changes --print-paths -0 | jvide --grep TODO --paths-from - -0
     git ls-files -z -- src | jvide --grep TODO --paths-from - -0
@@ -69,6 +73,14 @@ a literal file with the full record name exists. Each target must be an
 existing file. These are navigation points without text or range checks.
 Limit 5000 locations, 8 MiB total, 4096 bytes per path. Use -0 for NUL
 separators. Export exits 1 on no results and 2 on invalid input.
+Use --print-review instead to save match lengths or Git hunk ranges
+and file checksums as JSON. Reopen with --review-from FILE or - from
+the same directory. Any changed file cancels the entire review. This
+checks worktree contents, not current staging or the original query.
+Use only trusted reviews. No source text is saved. Up to 5000 items,
+8 MiB JSON and 64 MiB of regular local files in total. No symlinks.
+On replay, use path, glob, line or per-file limits to open a smaller
+page, e.g. to fit system argument limits. All files are checked first.
 Use --grep for a case-sensitive ripgrep regex in the current directory.
 Repeat --grep to match any pattern in one search. All search options
 apply to every pattern. With --multiline use \n for a line break or
@@ -1160,12 +1172,14 @@ def verify_staged(blobs):
                 raise staged_error(path)
 
 
-def verify_changed_lines(checks, option):
+def verify_changed_lines(checks, option, reviews=None):
     # Git and ripgrep are separate snapshots. A saved JSON result can even
     # predate this checkout. Verify both the containing hunk and each match
     # against the same worktree read before publishing any arguments.
     remaining = 64 * 1024 * 1024
+    range_budget = 64 * 1024 * 1024
     for path, spans in checks.items():
+        review = reviews[path] if reviews is not None else None
         stale = ValueError(f"{option}: {path} changed or has stale matches; rerun the search")
         pending = sorted(spans, reverse=True)
         active = []
@@ -1174,6 +1188,18 @@ def verify_changed_lines(checks, option):
                 raise stale
             row = 0
             while pending or active:
+                # A late match may follow millions of short lines. Hash
+                # whole buffered prefixes, stopping before its first byte.
+                if review and not active and pending[-1][0] - row > 4096:
+                    block = stream.peek(1)
+                    end = block.rfind(b"\n") + 1
+                    if end and row + block.count(b"\n") < pending[-1][0]:
+                        remaining -= end
+                        if remaining < 0:
+                            raise ValueError(f"{option} verification exceeds 64 MiB, narrow the paths")
+                        review.consume(stream.read(end))
+                        row = review.rows
+                        continue
                 raw = stream.readline(remaining + 1)
                 remaining -= len(raw)
                 if remaining < 0:
@@ -1181,11 +1207,20 @@ def verify_changed_lines(checks, option):
                 if not raw:
                     raise stale
                 row += 1
+                if review:
+                    review.consume(raw)
+                    review.check_columns(row, raw)
                 while pending and pending[-1][0] == row:
                     span = pending.pop()
                     active.append((span, hashlib.sha256()))
                 if active:
                     text = git_line(raw, row) + b"\n"
+                    if review:
+                        # Repeated hits on a line share a digest. Bound the
+                        # extra work of many overlapping multiline spans.
+                        range_budget -= len(raw) * len(active)
+                        if range_budget < 0:
+                            raise ValueError(f"{option} ranges exceed 64 MiB, narrow the selection")
                     # Git's patch writer adds an LF to an unterminated
                     # line. A final bare CR then looks like a DOS ending.
                     # rg and untracked text retain the CR as source data.
@@ -1204,6 +1239,166 @@ def verify_changed_lines(checks, option):
                             if digest.hexdigest()[:16] != expected:
                                 raise stale
                             active.pop(i)
+            if review:
+                # Complete the file fingerprint from the same descriptor.
+                # This also covers pure deletions with no positive span.
+                while block := stream.read(min(65536, remaining + 1)):
+                    remaining -= len(block)
+                    if remaining < 0:
+                        raise ValueError(f"{option} verification exceeds 64 MiB, narrow the paths")
+                    review.consume(block)
+                review.finish(stale)
+
+
+class ReviewFile:
+    """Validate a saved file and all its byte positions in one worktree read."""
+
+    def __init__(self, expected=None):
+        self.expected = expected
+        self.digest = hashlib.sha256()
+        self.rows = 0
+        self.unterminated = False
+        self.anchor = 1
+        self.columns = {}
+        self.spans = {}
+
+    def consume(self, raw):
+        if b"\0" in raw:
+            raise ValueError("Review files must not contain NUL bytes")
+        self.digest.update(raw)
+        self.rows += raw.count(b"\n")
+        self.unterminated = not raw.endswith(b"\n")
+
+    def check_columns(self, row, raw):
+        if row not in self.columns:
+            return
+        text = git_line(raw, row)
+        if raw.endswith(b"\r"):
+            text += b"\r"  # A bare CR is data. The first-line BOM still is not.
+        for column, length in self.columns[row]:
+            start = column - 1
+            end = start + length
+            # rg places a $ anchor (or a match of just LF) after CR.
+            # This is a valid jump, never an editable byte range.
+            if length == 0 and start == len(text) + 1 and raw.endswith(b"\r\n"):
+                continue
+            if (end > len(text) or (start < len(text) and text[start] & 0xc0 == 0x80)
+                    or (end < len(text) and text[end] & 0xc0 == 0x80)):
+                raise ValueError(f"Invalid review byte range at line {row}")
+
+    def finish(self, stale):
+        if (self.anchor > max(1, self.rows + self.unterminated)
+                or self.expected is not None and self.digest.hexdigest() != self.expected):
+            raise stale
+
+
+def verify_review(paths, items, git, expected=None):
+    option = "--review-from" if expected is not None else "--print-review"
+    reviews = {}
+    for i, name in enumerate(paths):
+        if (not isinstance(name, str) or len(os.fsencode(name)) > PATH_BYTES or os.fsdecode(os.fsencode(name)) != name
+                or not name or os.path.isabs(name) or os.path.normpath(name) != name):
+            raise ValueError(f"{option}: expected a normalized relative path of at most 4096 bytes")
+        path = Path(search_absolute(location(name, literal=True)[0]))
+        if path in reviews or not path.is_file() or path.resolve() != path:
+            raise ValueError(f"{option}: expected distinct regular files without symlinks: {name}")
+        reviews[path] = ReviewFile(expected[i] if expected is not None else None)
+    entries = list(reviews.values())
+    for i, item in enumerate(items, 1):
+        if (not isinstance(item, list) or len(item) != 6 or any(type(v) is not int for v in item[:5])
+                or not isinstance(item[5], str) or not re.fullmatch("[0-9a-f]{16}", item[5])):
+            raise ValueError(f"{option}: invalid review item {i}")
+        index, line, column, count, length, digest = item
+        if (not 0 <= index < len(paths) or not 1 <= line <= 2147483647 or not 1 <= column <= 2147483647
+                or not 0 <= count <= 2147483648 - line or not 0 <= length <= 0xffffff
+                or (git and (column != 1 or length != 0))
+                or (not git and (not 1 <= count <= 0xffffff or count != 1 and length != 0))):
+            raise ValueError(f"{option}: invalid review coordinates at item {i}")
+        entry = entries[index]
+        if count:
+            entry.spans[line, line + count, digest] = git
+            if not git:
+                entry.columns.setdefault(line, set()).add((column, length))
+        else:
+            if digest != hashlib.sha256(b"").hexdigest()[:16]:
+                raise ValueError(f"{option}: invalid deletion digest at item {i}")
+            entry.anchor = max(entry.anchor, line)
+    if len({item[0] for item in items}) != len(paths):
+        raise ValueError(f"{option}: unexpected unused files")
+    verify_changed_lines({path: entry.spans for path, entry in reviews.items()}, option, reviews)
+    return reviews
+
+
+def write_review(files, counts, metadata):
+    if not files:
+        raise SystemExit(1)
+    git = counts is not None
+    names, items = {}, []
+    for i, (path, (line, column)) in enumerate(files):
+        name = result_name(path)
+        index = names.setdefault(name, len(names))
+        if git:
+            count, length = counts[i], 0
+            digest = metadata["JVIDE_HUNK_DIGESTS"][i * 16:(i + 1) * 16]
+        else:
+            token = metadata["JVIDE_MATCH_RANGES"][i * 22:(i + 1) * 22]
+            count, digest = int(token[:6], 16), token[6:]
+            length = int(metadata["JVIDE_MATCH_LENGTHS"][i * 6:(i + 1) * 6], 16)
+        items.append([index, line, column, count, length, digest])
+    reviews = verify_review(list(names), items, git)
+    data = {"format": "jvide-review-1", "kind": "git" if git else "search",
+            "files": [[name, entry.digest.hexdigest()] for name, entry in zip(names, reviews.values())],
+            "items": items}
+    encoded = json.dumps(data, separators=(",", ":")).encode("ascii") + b"\n"
+    if len(encoded) > PATH_LIST_BYTES:
+        raise ValueError("--print-review exceeds 8 MiB")
+    sys.stdout.buffer.write(encoded)
+
+
+def review_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key in review")
+    return obj
+
+
+def read_review(stream, scope):
+    raw = stream.read(PATH_LIST_BYTES + 1)
+    if len(raw) > PATH_LIST_BYTES:
+        raise ValueError("--review-from exceeds 8 MiB")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=review_object)
+    except (ValueError, RecursionError) as error:
+        raise ValueError("--review-from expects UTF-8 JSON from --print-review") from error
+    if (not isinstance(data, dict) or data.keys() != {"format", "kind", "files", "items"}
+            or data["format"] != "jvide-review-1" or data["kind"] not in ("git", "search")):
+        raise ValueError("--review-from expects a JVide review")
+    git = data["kind"] == "git"
+    files, items = data["files"], data["items"]
+    if (not isinstance(items, list) or not 1 <= len(items) <= LOCATION_COUNT
+            or not isinstance(files, list) or not 1 <= len(files) <= len(items)):
+        raise ValueError("--review-from expects 1 to 5000 items and a nonempty file table")
+    for pair in files:
+        if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str)
+                or not re.fullmatch("[0-9a-f]{64}", pair[1])):
+            raise ValueError("--review-from has an invalid file table")
+    paths, expected = zip(*files)
+    verified = list(verify_review(paths, items, git, expected))
+    # A page is a view of one verified review. Never silently skip a
+    # stale file just because none of its hits are in this page.
+    allowed = [scope.accepts(path) for path in verified]
+    items = [item for item in items if allowed[item[0]]
+             and (scope.lines is None or scope.lines.accepts(item[1], item[1] + max(1, item[3])))
+             and (scope.window is None or scope.window.take(verified[item[0]]))]
+    if not items:
+        raise ValueError("--review-from selected no locations")
+    points = [(verified[index], (line, column)) for index, line, column, *_ in items]
+    if git:
+        return points, [item[3] for item in items], {"JVIDE_HUNK_DIGESTS": "".join(item[5] for item in items)}
+    return points, None, {
+        "JVIDE_MATCH_RANGES": "".join(f"{item[3]:06x}{item[5]}" for item in items),
+        "JVIDE_MATCH_LENGTHS": "".join(f"{item[4]:06x}" for item in items),
+    }
 
 
 def untracked_hunk(stream, remaining):
@@ -1427,7 +1622,7 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
         hunks = [h for h in hunks if scope.window.take(h[0])]
     if not args.print_paths and len(hunks) > LOCATION_COUNT:
         raise ValueError("--git-changes found more than 5000 locations")
-    if not hunks and not (args.print_paths or args.print_locations):
+    if not hunks and not (args.print_paths or args.print_locations or args.print_review):
         kind = "text" if args.include_untracked else "tracked text"
         raise ValueError(f"--git-changes found no {kind} changes to open")
     return hunks
@@ -1608,6 +1803,8 @@ def main():
                          help="read one path or location per line, or use - for stdin (implies --tui)")
     sources.add_argument("--locations-from", metavar="FILE",
                          help="reopen PATH:LINE:BYTE points from a file or - for stdin (implies --tui)")
+    sources.add_argument("--review-from", metavar="FILE",
+                         help="verify and reopen a saved JVide review or - for stdin (implies --tui)")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
     sources.add_argument("--grep", metavar="PATTERN", action="append",
@@ -1663,6 +1860,8 @@ def main():
                         help="print unique paths from --grep, --rg-json or --git-changes and exit")
     export.add_argument("--print-locations", action="store_true",
                         help="print every PATH:LINE:BYTE from --grep, --rg-json or --git-changes and exit")
+    export.add_argument("--print-review", action="store_true",
+                        help="save search or Git ranges and worktree checksums as JSON and exit")
     parser.add_argument("--lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
                         help="keep matches or Git hunks contained in these lines (repeatable)")
     parser.add_argument("--exclude-lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
@@ -1677,19 +1876,24 @@ def main():
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
     search = args.rg_json is not None or args.grep is not None
-    if (args.lines or args.exclude_lines) and not (search or args.git_changes):
-        parser.error("--lines and --exclude-lines require --grep, --rg-json or --git-changes")
+    filterable = search or args.git_changes or args.review_from is not None
+    if (args.lines or args.exclude_lines) and not filterable:
+        parser.error("--lines and --exclude-lines require --grep, --rg-json, --git-changes or --review-from")
     if args.skip_per_file is not None or args.limit_per_file is not None:
-        if not (search or args.git_changes):
-            parser.error("--skip-per-file and --limit-per-file require --grep, --rg-json or --git-changes")
+        if not filterable:
+            parser.error("--skip-per-file and --limit-per-file require --grep, --rg-json, --git-changes or --review-from")
         if args.skip_per_file is not None and not 0 <= args.skip_per_file <= 2147483647:
             parser.error("--skip-per-file expects 0 to 2147483647 locations")
         if args.limit_per_file is not None and not 1 <= args.limit_per_file <= 2147483647:
             parser.error("--limit-per-file expects 1 to 2147483647 locations")
     if args.locations_from is not None and args.literal:
         parser.error("--locations-from cannot be combined with --literal")
-    if args.print_paths or args.print_locations:
-        option = "--print-paths" if args.print_paths else "--print-locations"
+    if args.review_from is not None and args.literal:
+        parser.error("--review-from reads JSON and cannot be combined with --literal")
+    if args.print_paths or args.print_locations or args.print_review:
+        option = "--print-review"
+        if not args.print_review:
+            option = "--print-paths" if args.print_paths else "--print-locations"
         if not (search or args.git_changes):
             parser.error(f"{option} requires --grep, --rg-json or --git-changes")
         if args.layout or args.mode or args.host or args.doctor or args.setup_debug or args.at is not None:
@@ -1705,9 +1909,8 @@ def main():
             args.git_changes or args.change_mode):
         parser.error("Git comparison options require --git-changes, --changed-files or --changed-lines")
     path_lists = args.paths_from + args.exclude_paths_from
-    if (path_lists or args.include_path or args.exclude_path or args.glob or args.exclude_glob) and not (
-            args.git_changes or search):
-        parser.error("Path and glob filters require --git-changes, --rg-json or --grep")
+    if (path_lists or args.include_path or args.exclude_path or args.glob or args.exclude_glob) and not filterable:
+        parser.error("Path and glob filters require --git-changes, --rg-json, --grep or --review-from")
     options = args.grep_options or []
     if "" in args.types or "" in args.skip_types:
         parser.error("--type and --type-not require a non-empty file type")
@@ -1735,7 +1938,8 @@ def main():
     if revision is not None and (len(args.base) != 1 or not revision or not revision.isprintable()
                                  or revision.startswith(("-", "^")) or ".." in revision or ":" in revision):
         parser.error("--base expects a single commit, branch or tag")
-    input_source = next((s for s in (args.rg_json, args.files_from, args.locations_from) if s is not None), None)
+    inputs = (args.rg_json, args.files_from, args.locations_from, args.review_from)
+    input_source = next((source for source in inputs if source is not None), None)
     files = []
     counts = None
     env = os.environ.copy()
@@ -1751,7 +1955,7 @@ def main():
     if input_source is not None or args.git_changes or search:
         if (args.mode not in (None, "tui") or args.host or args.paths
                 or args.at is not None or args.doctor or args.setup_debug):
-            parser.error("--files-from, --locations-from, --rg-json, --grep and --git-changes "
+            parser.error("--files-from, --locations-from, --review-from, --rg-json, --grep and --git-changes "
                          "replace paths and open in this terminal")
         args.mode = "tui"
         try:
@@ -1774,7 +1978,7 @@ def main():
                 # Like SimpleGit, anchor pure deletions on the preceding line.
                 files = [(path, (max(1, row), 1)) for path, row, _, _ in hunks]
                 counts = [h[2] for h in hunks]
-                env["JVIDE_HUNK_DIGESTS"] = "".join(h[3] for h in hunks)
+                metadata = {"JVIDE_HUNK_DIGESTS": "".join(h[3] for h in hunks)}
             elif args.grep is not None:
                 files, metadata = scan.search(changes, output)
             else:
@@ -1785,11 +1989,15 @@ def main():
                         files, metadata = read_rg(records, scope, "--rg-json", changes, output)
                     elif args.locations_from is not None:
                         files = read_locations(stream, args.null)
+                    elif args.review_from is not None:
+                        files, counts, metadata = read_review(stream, scope)
                     else:
                         args.paths = read_paths(stream, args.null)
             if args.print_locations:
                 return write_locations(files, args.null)
-            if search:
+            if args.print_review:
+                return write_review(files, counts, metadata)
+            if search or args.git_changes or args.review_from is not None:
                 if output is not None:
                     return output.write()
                 if not files:
@@ -1859,7 +2067,8 @@ def main():
         if mode in ("here", "tui"):
             if stdin_count or (args.grep is not None and sys.stdout.isatty()):
                 restore_terminal_input()
-            in_place(files, args.layout, env, search=search or args.locations_from is not None, counts=counts)
+            use_hits = search or args.locations_from is not None or args.review_from is not None
+            in_place(files, args.layout, env, search=use_hits, counts=counts)
         # Never lend a new window the parent's screen or title ownership.
         for key in ("JTERM_JVIDE_TUI", "JTERM_JVIDE_BACKGROUND", "VIM_TERMINAL", "VIM_SERVERNAME", "NVIM",
                     "TMUX", "TMUX_PANE", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME"):
