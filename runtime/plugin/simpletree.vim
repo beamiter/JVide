@@ -450,6 +450,7 @@ command! -bang SimpleTreeFilterGit call simpletree#FilterGit(<bang>0)
 command! SimpleTreeClearFilter call simpletree#ClearFilter()
 command! SimpleTreeFilterBack call simpletree#FilterBack()
 command! SimpleTreeFilterForward call simpletree#FilterForward()
+command! -nargs=1 -complete=customlist,simpletree#CompleteFilterCombine SimpleTreeFilterCombine simpletree#CombineFilters(<q-args>)
 nnoremap <silent> <Plug>(simpletree-mark-quickfix) <Cmd>SimpleTreeMarkQuickfix<CR>
 nnoremap <silent> <Plug>(simpletree-marked-quickfix) <Cmd>SimpleTreeMarkedQuickfix<CR>
 command! SimpleTreeMarkClear     call simpletree#OnMarkClear()

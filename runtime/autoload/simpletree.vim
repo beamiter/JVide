@@ -230,7 +230,9 @@ var s_filter_query: string = ''
 var s_filter_memo: dict<bool> = {}       # dir -> 已加载后代中是否有匹配（'loaded' 模式）
 var s_filter_source = ''                # See :SimpleTreeClearFilter for source names.
 var s_git_filter: dict<any> = {}
-var s_filter_hits: dict<bool> = {}       # 匹配到的路径
+# For path snapshots true means file, false means explicit directory.
+# Match membership by key, including for transient name searches.
+var s_filter_hits: dict<bool> = {}
 var s_filter_ancestors: dict<bool> = {}  # 匹配路径到根之间的每一级目录
 var s_filter_search_id: number = 0
 var s_filter_pending: bool = false
@@ -3293,6 +3295,7 @@ const LIST_FILTER_LABELS = {
   paths: '路径', 'paths-marked': '已标路径',
   file: '清单', 'file-marked': '已标清单',
   register: '寄存器', 'register-marked': '已标寄存器',
+  union: '并集', intersect: '交集', subtract: '差集', xor: '对称差',
 }
 
 def ListFilter(): bool
@@ -3398,8 +3401,16 @@ const FILTER_HISTORY_LIMIT = 32
 var s_filter_history: list<dict<any>> = []
 var s_filter_at = -1
 var s_filter_cost = 0
+var s_filter_revision = 0
+
+# Menus can check that their operands still belong to the same view,
+# even after navigating away and back to an identical-looking filter.
+export def FilterRevision(): number
+  return s_filter_revision
+enddef
 
 def ResetFilter()
+  s_filter_revision += 1
   ClearFilterHits()
   s_filter_query = ''
   s_filter_source = ''
@@ -3410,9 +3421,6 @@ def ResetFilter()
 enddef
 
 def RememberFilter(query: string, source: string, paths: dict<bool>)
-  if query ==# '' && s_filter_source ==# source && s_filter_hits ==# paths
-    return
-  endif
   while len(s_filter_history) > s_filter_at + 1
     s_filter_cost -= remove(s_filter_history, -1).cost
   endwhile
@@ -3446,14 +3454,15 @@ export def CanFilterForward(): bool
   return s_filter_at + 1 < len(s_filter_history) && s_open && s_bufnr > 0 && bufwinid(s_bufnr) > 0
 enddef
 
-def ValidFilterStep(step: dict<any>): bool
+def ValidFilterStep(step: dict<any>, parents: dict<bool> = {}): bool
   if len(step.paths) > FilterMaxResults()
     return false
   endif
-  var directories = index(['marked', 'bookmarks', 'file', 'register'], step.source) >= 0
-  var parents: dict<bool> = {}
-  for path in keys(step.paths)
-    if !EligibleTreePath(path, parents, directories)
+  for [path, file] in items(step.paths)
+    # A replacement directory cannot stand in for a missing file or vice
+    # versa. Combined views can contain both kinds from different sources.
+    if file ? !EligibleTreePath(path, parents)
+        : !ParentInTree(path, parents) || getftype(path) !=# 'dir'
       return false
     endif
   endfor
@@ -3491,6 +3500,80 @@ enddef
 
 export def FilterForward(): bool
   return TravelFilter(1)
+enddef
+
+const FILTER_OPERATIONS = ['union', 'intersect', 'subtract', 'xor']
+
+export def CompleteFilterCombine(lead: string, _cmdline: string, _cursorpos: number): list<string>
+  var prefix = tolower(lead)
+  return filter(copy(FILTER_OPERATIONS), (_, mode) => stridx(mode, prefix) == 0)
+enddef
+
+def PreviousPathFilter(): number
+  if !CanFilterBack() || !ReviewingPaths() || GitFilterPending()
+      || s_filter_at >= len(s_filter_history)
+    return -1
+  endif
+  # Skip unfiltered views without moving the cursor or pruning history.
+  # Validate the nearest pair on execution, never silently substitute an
+  # older operand when a file in the intended one has gone missing.
+  var at = s_filter_at - 1
+  while at >= 0 && empty(s_filter_history[at].paths)
+    at -= 1
+  endwhile
+  return at
+enddef
+
+export def CanCombineFilters(): bool
+  return PreviousPathFilter() >= 0
+enddef
+
+export def CombineFilters(mode: string): bool
+  var op = tolower(trim(mode))
+  if index(FILTER_OPERATIONS, op) < 0
+    echo '[SimpleTree] choose union, intersect, subtract or xor'
+    return false
+  endif
+  var at = PreviousPathFilter()
+  if at < 0
+    echo '[SimpleTree] two completed path filters are required in this tab'
+    return false
+  endif
+  var previous = s_filter_history[at]
+  var current = s_filter_history[s_filter_at]
+  var parents: dict<bool> = {}
+  if !ValidFilterStep(previous, parents) || !ValidFilterStep(current, parents)
+    echo '[SimpleTree] a filter contains missing, changed or too many paths'
+    return false
+  endif
+  var result: dict<bool> = copy(previous.paths)
+  if op ==# 'union'
+    extend(result, current.paths)
+  elseif op ==# 'xor'
+    for [path, file] in items(current.paths)
+      if has_key(result, path)
+        remove(result, path)
+      else
+        result[path] = file
+      endif
+    endfor
+  else
+    var keep = op ==# 'intersect'
+    filter(result, (path, _) => !!has_key(current.paths, path) == keep)
+  endif
+  if empty(result)
+    echo '[SimpleTree] the filter combination has no paths'
+    return false
+  elseif len(result) > FilterMaxResults()
+    echo printf('[SimpleTree] more than %d paths in combined filter', FilterMaxResults())
+    return false
+  endif
+  # Back must still reach both operands, so another comparison is possible.
+  if previous.cost + current.cost + MarkCost(keys(result)) > MARK_HISTORY_BUDGET
+    echo '[SimpleTree] filters and their result exceed the 4 MiB history budget'
+    return false
+  endif
+  return ApplyPathSnapshot(op, result)
 enddef
 
 def StartFilterSearch(query: string)
@@ -3559,14 +3642,19 @@ enddef
 # 所有设置过滤的入口都走这里，包括测试钩子：模式判定、命中集合和渲染失效必须
 # 只有一份。
 def ApplyFilter(query: string, source: string = '', files: dict<bool> = {}, remember: bool = true)
-  if remember
-    RememberFilter(query, source, files)
+  var next_source = query ==# '' ? source : FilterMode()
+  if s_filter_source !=# next_source || s_filter_query !=# query
+      || (query ==# '' && s_filter_hits !=# files)
+    s_filter_revision += 1
+    if remember
+      RememberFilter(query, source, files)
+    endif
   endif
   # A pending reveal from the previous view must not move this selection.
   CancelReveal()
   s_filter_query = query
   s_filter_memo = {}
-  s_filter_source = query ==# '' ? source : FilterMode()
+  s_filter_source = next_source
   if s_filter_source ==# 'daemon'
     StartFilterSearch(query)
   else
@@ -8523,7 +8611,7 @@ def FilterSavedPaths(bookmarks: bool)
         || !EligibleTreePath(path, parents, true)
       continue
     endif
-    paths[path] = true
+    paths[path] = !isdirectory(path)
     if len(paths) > limit
       echo printf('[SimpleTree] more than %d %s paths in this tree', limit, label)
       return
@@ -8845,7 +8933,7 @@ def FilterRows(rows: list<string>, source: string, marked_only: bool): bool
         || (marked_only && (!IsMarked(path) || (!absolute_files && isdirectory(path))))
       continue
     endif
-    paths[path] = true
+    paths[path] = absolute_files || marked_only || !isdirectory(path)
     if len(paths) > limit
       echo printf('[SimpleTree] more than %d paths. Narrow the list', limit)
       return false

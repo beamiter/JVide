@@ -456,7 +456,8 @@ simpletree#FilterPaths({paths} [, {marked_only}])
         simpletree#FilterSource() returns 'quickfix', 'location', 'args',
         'args-marked', 'file', 'file-marked', 'register', 'register-marked',
         'paths', 'paths-marked', 'git', 'staged', 'marked', 'bookmarks',
-        'daemon' or 'loaded' while filtering, otherwise ''.
+        'union', 'intersect', 'subtract', 'xor', 'daemon' or 'loaded' while
+        filtering, otherwise ''.
         The SimpleTreeFilterChanged event includes source, query and
         count. For a snapshot, count is the number of eligible paths
         and the query is empty. For a name filter, count is zero.
@@ -490,6 +491,50 @@ simpletree#FilterPaths({paths} [, {marked_only}])
         Resetting the tree root or closing its last window clears history.
         simpletree#CanFilterBack() and simpletree#CanFilterForward() check
         for a candidate in this tab. Paths are checked on navigation.
+
+                                             *:SimpleTreeFilterCombine*
+:SimpleTreeFilterCombine {mode}
+        Compare the previous saved path set with the current one. For
+        example, to see files in the argument list that are also in
+        quickfix, run these commands with the tree open in this tab >
+          :SimpleTreeFilterArgs
+          :SimpleTreeFilterQuickfix
+          :SimpleTreeFilterCombine intersect
+<
+        Press [F to return to quickfix and try another mode. Use Tab to
+        complete the mode name.
+
+          union       paths in either set, including those in both
+          intersect   paths in both sets
+          subtract    paths in the previous set but absent from the current
+          xor         paths in exactly one set
+
+        The current view must be a saved path filter. Looking back skips
+        cleared views. Name searches are temporary and never take part.
+        Wait for a pending Git filter to finish before comparing. Inputs
+        can be from different sources, including earlier combinations.
+        The command compares exact paths without reading the sources
+        again. A directory matches only itself. Ancestors shown to reach
+        a match do not count unless explicitly present in a path set.
+
+        The result is a snapshot with the mode as its source. The usual
+        |:SimpleTreeFilterBack| history rules apply. Marks, mark history
+        and lists are unchanged. Neither the view nor history changes if
+        a path in either input is missing, ineligible or has changed type,
+        even if the operation would exclude it. The same applies to an
+        empty result, any set above |g:simpletree_filter_max_results|, or
+        two inputs and a result exceeding the 4 MiB history budget together.
+
+        simpletree#CanCombineFilters() checks for two candidate snapshots
+        without testing paths on disk. simpletree#CombineFilters(mode)
+        returns true on success and false if it cannot apply the result.
+
+                                             *simpletree#FilterRevision()*
+        simpletree#FilterRevision() returns a counter for menu integrations.
+        Compare it before and after a prompt to detect a filter change,
+        including navigation, clearing a filter, resetting the root or
+        closing the last tree window. Applying the same source and path set
+        again leaves it unchanged. This check reads no paths or files.
 
                                                  *:SimpleTreeGrepMarked*
 :SimpleTreeGrepMarked[!] [pattern]          *<Plug>(simpletree-grep-marked)*
