@@ -28,6 +28,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --print-review > review.json
     jvide --review-from review.json
     jvide --review-from review.json --lines 50: --limit-per-file 10
+    jvide --review-from a.json --review-from b.json --unique-items --print-review
+    jvide --review-from review.json --items 51:100 --print-paths
     jvide --git-changes --staged --print-review | jvide --review-from -
     jvide --git-changes --staged --print-locations -0 | jvide --locations-from - -0
     jvide --git-changes --print-paths -0 | jvide --grep TODO --paths-from - -0
@@ -81,6 +83,12 @@ Use only trusted reviews. No source text is saved. Up to 5000 items,
 8 MiB JSON and 64 MiB of regular local files in total. No symlinks.
 On replay, use path, glob, line or per-file limits to open a smaller
 page, e.g. to fit system argument limits. All files are checked first.
+Repeat --review-from to combine reviews of the same kind in order.
+Use --items FIRST:LAST to select original item numbers across inputs
+(1-based, inclusive). Exclusions take priority. Use --unique-items
+to keep only the first copy of each identical record before per-file
+paging. Export the result with --print-review, --print-locations or
+--print-paths. Combined inputs share the same size and item limits.
 Use --grep for a case-sensitive ripgrep regex in the current directory.
 Repeat --grep to match any pattern in one search. All search options
 apply to every pattern. With --multiline use \n for a line break or
@@ -1323,8 +1331,6 @@ def verify_review(paths, items, git, expected=None):
             if digest != hashlib.sha256(b"").hexdigest()[:16]:
                 raise ValueError(f"{option}: invalid deletion digest at item {i}")
             entry.anchor = max(entry.anchor, line)
-    if len({item[0] for item in items}) != len(paths):
-        raise ValueError(f"{option}: unexpected unused files")
     verify_changed_lines({path: entry.spans for path, entry in reviews.items()}, option, reviews)
     return reviews
 
@@ -1346,9 +1352,12 @@ def write_review(files, counts, metadata):
             length = int(metadata["JVIDE_MATCH_LENGTHS"][i * 6:(i + 1) * 6], 16)
         items.append([index, line, column, count, length, digest])
     reviews = verify_review(list(names), items, git)
-    data = {"format": "jvide-review-1", "kind": "git" if git else "search",
-            "files": [[name, entry.digest.hexdigest()] for name, entry in zip(names, reviews.values())],
-            "items": items}
+    files = [[name, entry.digest.hexdigest()] for name, entry in zip(names, reviews.values())]
+    emit_review(files, items, git)
+
+
+def emit_review(files, items, git):
+    data = {"format": "jvide-review-1", "kind": "git" if git else "search", "files": files, "items": items}
     encoded = json.dumps(data, separators=(",", ":")).encode("ascii") + b"\n"
     if len(encoded) > PATH_LIST_BYTES:
         raise ValueError("--print-review exceeds 8 MiB")
@@ -1362,10 +1371,7 @@ def review_object(pairs):
     return obj
 
 
-def read_review(stream, scope):
-    raw = stream.read(PATH_LIST_BYTES + 1)
-    if len(raw) > PATH_LIST_BYTES:
-        raise ValueError("--review-from exceeds 8 MiB")
+def decode_review(raw):
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=review_object)
     except (ValueError, RecursionError) as error:
@@ -1379,19 +1385,89 @@ def read_review(stream, scope):
             or not isinstance(files, list) or not 1 <= len(files) <= len(items)):
         raise ValueError("--review-from expects 1 to 5000 items and a nonempty file table")
     for pair in files:
-        if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str)
+        if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str) or not isinstance(pair[1], str)
                 or not re.fullmatch("[0-9a-f]{64}", pair[1])):
             raise ValueError("--review-from has an invalid file table")
+    # Check each input's local identities before mapping them into a
+    # shared table. A second document cannot repair a broken first one.
+    if len({pair[0] for pair in files}) != len(files):
+        raise ValueError("--review-from has duplicate files")
+    if any(not isinstance(it, list) or len(it) != 6 or type(it[0]) is not int for it in items):
+        raise ValueError("--review-from has an invalid review item")
+    if {it[0] for it in items} != set(range(len(files))):
+        raise ValueError("--review-from has unused files or invalid file references")
+    return files, items, git
+
+
+def read_reviews(sources):
+    remaining = PATH_LIST_BYTES
+    files, items, indices = [], [], {}
+    git = None
+    for source in sources:
+        with input_stream(source) as stream:
+            raw = stream.read(remaining + 1)
+        remaining -= len(raw)
+        if remaining < 0:
+            raise ValueError("--review-from exceeds 8 MiB in total")
+        table, rows, kind = decode_review(raw)
+        if git is not None and git != kind:
+            raise ValueError("--review-from cannot combine search results with Git hunks")
+        git = kind
+        if len(items) + len(rows) > LOCATION_COUNT:
+            raise ValueError("--review-from exceeds 5000 items in total")
+        mapping = []
+        for pair in table:
+            name, digest = pair
+            index = indices.setdefault(name, len(files))
+            if index == len(files):
+                files.append(pair)
+            elif files[index][1] != digest:
+                raise ValueError(f"--review-from has conflicting file versions for {name!r}")
+            mapping.append(index)
+        for row in rows:
+            row[0] = mapping[row[0]]
+            items.append(row)
     paths, expected = zip(*files)
-    verified = list(verify_review(paths, items, git, expected))
-    # A page is a view of one verified review. Never silently skip a
-    # stale file just because none of its hits are in this page.
+    verified = verify_review(paths, items, git, expected)
+    return files, items, git, list(verified)
+
+
+def select_review(args, scope, items, verified):
+    # Number before filtering. Deduplicate only complete records, since
+    # the same jump can refer to different selections or deletion anchors.
+    numbers = LineFilter(args.items, args.exclude_items)
     allowed = [scope.accepts(path) for path in verified]
-    items = [item for item in items if allowed[item[0]]
-             and (scope.lines is None or scope.lines.accepts(item[1], item[1] + max(1, item[3])))
-             and (scope.window is None or scope.window.take(verified[item[0]]))]
-    if not items:
+    seen = set()
+    selected = []
+    for number, item in enumerate(items, 1):
+        index, line, _, count, _, _ = item
+        if not allowed[index] or not numbers.accepts(number, number + 1):
+            continue
+        if scope.lines and not scope.lines.accepts(line, line + max(1, count)):
+            continue
+        if args.unique_items:
+            key = tuple(item)
+            if key in seen:
+                continue
+            seen.add(key)
+        if scope.window is None or scope.window.take(verified[index]):
+            selected.append(item)
+    if not selected:
+        if args.print_paths or args.print_locations or args.print_review:
+            raise SystemExit(1)
         raise ValueError("--review-from selected no locations")
+    return selected
+
+
+def export_review_subset(files, items, git):
+    # Reuse the fingerprints we verified. A second disk read might give
+    # a stale range a new file digest if the user edited an unrelated line.
+    indices = {}
+    selected = [[indices.setdefault(index, len(indices)), *rest] for index, *rest in items]
+    emit_review([files[i] for i in indices], selected, git)
+
+
+def review_arguments(verified, items, git):
     points = [(verified[index], (line, column)) for index, line, column, *_ in items]
     if git:
         return points, [item[3] for item in items], {"JVIDE_HUNK_DIGESTS": "".join(item[5] for item in items)}
@@ -1821,8 +1897,14 @@ def main():
                          help="read one path or location per line, or use - for stdin (implies --tui)")
     sources.add_argument("--locations-from", metavar="FILE",
                          help="reopen PATH:LINE:BYTE points from a file or - for stdin (implies --tui)")
-    sources.add_argument("--review-from", metavar="FILE",
-                         help="verify and reopen a saved JVide review or - for stdin (implies --tui)")
+    sources.add_argument("--review-from", metavar="FILE", action="append",
+                         help="verify and reopen saved reviews in order (repeatable, - for stdin)")
+    parser.add_argument("--items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
+                        help="include these original review item numbers (1-based, repeatable)")
+    parser.add_argument("--exclude-items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
+                        help="omit these original review item numbers (repeatable)")
+    parser.add_argument("--unique-items", action="store_true",
+                        help="keep the first identical record across saved reviews before per-file limits")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
     sources.add_argument("--grep", metavar="PATTERN", action="append",
@@ -1875,9 +1957,9 @@ def main():
                         help="separate entries in file and path lists with NUL instead of newlines")
     export = parser.add_mutually_exclusive_group()
     export.add_argument("--print-paths", action="store_true",
-                        help="print unique paths from --grep, --rg-json or --git-changes and exit")
+                        help="print unique paths from search results, Git changes or reviews and exit")
     export.add_argument("--print-locations", action="store_true",
-                        help="print every PATH:LINE:BYTE from --grep, --rg-json or --git-changes and exit")
+                        help="print every PATH:LINE:BYTE from search results, Git changes or reviews and exit")
     export.add_argument("--print-review", action="store_true",
                         help="save search or Git ranges and worktree checksums as JSON and exit")
     parser.add_argument("--lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
@@ -1895,6 +1977,8 @@ def main():
     args = parser.parse_args()
     search = args.rg_json is not None or args.grep is not None
     filterable = search or args.git_changes or args.review_from is not None
+    if (args.items or args.exclude_items or args.unique_items) and not args.review_from:
+        parser.error("--items, --exclude-items and --unique-items require --review-from")
     if (args.lines or args.exclude_lines) and not filterable:
         parser.error("--lines and --exclude-lines require --grep, --rg-json, --git-changes or --review-from")
     if args.skip_per_file is not None or args.limit_per_file is not None:
@@ -1912,8 +1996,8 @@ def main():
         option = "--print-review"
         if not args.print_review:
             option = "--print-paths" if args.print_paths else "--print-locations"
-        if not (search or args.git_changes):
-            parser.error(f"{option} requires --grep, --rg-json or --git-changes")
+        if not filterable:
+            parser.error(f"{option} requires --grep, --rg-json, --git-changes or --review-from")
         if args.layout or args.mode or args.host or args.doctor or args.setup_debug or args.at is not None:
             parser.error(f"{option} cannot be combined with editor or utility options")
     if args.change_mode and not search:
@@ -1956,7 +2040,7 @@ def main():
     if revision is not None and (len(args.base) != 1 or not revision or not revision.isprintable()
                                  or revision.startswith(("-", "^")) or ".." in revision or ":" in revision):
         parser.error("--base expects a single commit, branch or tag")
-    inputs = (args.rg_json, args.files_from, args.locations_from, args.review_from)
+    inputs = (args.rg_json, args.files_from, args.locations_from)
     input_source = next((source for source in inputs if source is not None), None)
     files = []
     counts = None
@@ -1964,13 +2048,13 @@ def main():
     env.pop("JVIDE_HUNK_DIGESTS", None)
     env.pop("JVIDE_MATCH_RANGES", None)
     env.pop("JVIDE_MATCH_LENGTHS", None)
-    stdin_count = (input_source == "-") + path_lists.count("-")
+    stdin_count = (input_source == "-") + path_lists.count("-") + (args.review_from or []).count("-")
     if stdin_count > 1:
         parser.error("Only one input may read stdin (-)")
     if args.null and not (args.files_from is not None or args.locations_from is not None
                           or path_lists or args.print_paths or args.print_locations):
         parser.error("--null needs a file, path or location list")
-    if input_source is not None or args.git_changes or search:
+    if input_source is not None or filterable:
         if (args.mode not in (None, "tui") or args.host or args.paths
                 or args.at is not None or args.doctor or args.setup_debug):
             parser.error("--files-from, --locations-from, --review-from, --rg-json, --grep and --git-changes "
@@ -1999,6 +2083,16 @@ def main():
                 metadata = {"JVIDE_HUNK_DIGESTS": "".join(h[3] for h in hunks)}
             elif args.grep is not None:
                 files, metadata = scan.search(changes, output)
+            elif args.review_from:
+                table, items, git, verified = read_reviews(args.review_from)
+                items = select_review(args, scope, items, verified)
+                if args.print_review:
+                    return export_review_subset(table, items, git)
+                if output is not None:
+                    for item in items:
+                        output.add(verified[item[0]])
+                    return output.write()
+                files, counts, metadata = review_arguments(verified, items, git)
             else:
                 with replay if replay is not None else input_stream(input_source) as stream:
                     if args.rg_json is not None:
@@ -2007,15 +2101,13 @@ def main():
                         files, metadata = read_rg(records, scope, "--rg-json", changes, output)
                     elif args.locations_from is not None:
                         files = read_locations(stream, args.null)
-                    elif args.review_from is not None:
-                        files, counts, metadata = read_review(stream, scope)
                     else:
                         args.paths = read_paths(stream, args.null)
             if args.print_locations:
                 return write_locations(files, args.null)
             if args.print_review:
                 return write_review(files, counts, metadata)
-            if search or args.git_changes or args.review_from is not None:
+            if filterable:
                 if output is not None:
                     return output.write()
                 if not files:

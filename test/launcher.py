@@ -328,6 +328,84 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertEqual(json.loads(saved.read_bytes())["items"][0][2:5], [7, 1, 0])
             self.assertEqual(self.invoke("--review-from", saved), self.invoke(*search))
 
+    def test_review_merge_remaps_files_and_exports_only_selected_items(self):
+        second = self.cwd / " 文件:3"
+        second.write_text("one\n")
+
+        def event(path, length):
+            row = {"path": {"text": path.name}, "lines": {"text": "one\n"}, "line_number": 1,
+                   "submatches": [{"start": 0, "end": length, "match": {"text": "one"[:length]}}]}
+            return json.dumps({"type": "match", "data": row}).encode() + b"\n"
+
+        first = event(self.source, 3)
+        other = event(second, 3)
+        short = event(self.source, 1)
+        export = ("--print-review", "--rg-json", "-")
+        left = self.home / "left"
+        right = self.home / "right"
+        left.write_bytes(self.exported(*export, payload=first + other))
+        right.write_bytes(self.exported(*export, payload=other + short + first))
+        pair = ("--review-from", left, "--review-from", right)
+        combined = first + other + other + short + first
+        self.assertEqual(self.exported("--print-review", *pair), self.exported(*export, payload=combined))
+        self.assertEqual(self.invoke(*pair), json.loads(self.tty("--rg-json", "-", payload=combined)))
+        args = ("--review-from", left, "--review-from", "-", "--unique-items")
+        self.assertEqual(self.exported("--print-review", *args, payload=right.read_bytes()),
+                         self.exported(*export, payload=first + other + short))
+        self.assertEqual(self.printed(*pair, "--items", "2:", "-0"),
+                         os.fsencode(second.name + "\0" + self.source.name + "\0"))
+        self.assertEqual(self.locations(*pair, "--items", "2:3", "--items", "3:4", "--exclude-items", "4", "-0"),
+                         os.fsencode(second.name + ":1:1\0") * 2)
+        # Numbers address the full input before filtering. After removing
+        # duplicates, per-file paging sees each distinct range exactly once.
+        filters = ("--items", "2:", "--glob", "*.py", "--unique-items", "--skip-per-file", "1")
+        self.assertEqual(self.exported("--print-review", *pair, *filters), self.exported(*export, payload=first))
+        self.assertEqual(self.invoke(*pair, "--unique-items", "--skip-per-file", "1"),
+                         json.loads(self.tty("--rg-json", "-", payload=short)))
+        subset = self.home / "subset"
+        subset.write_bytes(self.exported("--print-review", *pair, "--items", "2"))
+        self.assertEqual(subset.read_bytes(), self.exported(*export, payload=other))
+        self.source.write_text("outdated\n")
+        self.assertEqual(self.locations("--review-from", subset), os.fsencode(second.name + ":1:1\n"))
+        for option in ("--print-review", "--print-paths", "--print-locations"):
+            self.assertEqual(self.exported(option, "--review-from", subset, "--exclude-items", ":1", status=1), b"")
+            self.assertIn(b"stale", self.exported(option, *pair, "--items", "2", status=2))
+
+    def test_review_merge_rejects_conflicts_corrupt_tables_and_combined_overflow(self):
+        self.git("init", "-q")
+        self.git("add", "--all")
+        original = self.exported("--git-changes", "--staged", "--print-review")
+        saved = self.home / "review"
+        saved.write_bytes(original)
+        args = ("--review-from", saved, "--review-from", "-", "--print-review")
+        self.assertEqual(self.exported(*args, "--unique-items", payload=original), original)
+        for flags in (("--items", "1"), ("--exclude-items", "1"), ("--unique-items",)):
+            self.assertIn("require --review-from", self.invoke(*flags, "--git-changes", ok=False))
+        for value in ("0", ":", "2:1", "1:3:2", "-1"):
+            self.invoke("--review-from", saved, "--items", value, ok=False)
+        for extra in (("--review-from", "-"), ("--paths-from", "-")):
+            self.assertIn(b"stdin", self.exported(*args, *extra, status=2))
+        for edit in ("kind", "conflict", "unused", "duplicate", "reference", "overflow"):
+            doc = json.loads(original)
+            if edit == "kind":
+                doc["kind"] = "search"
+            elif edit == "conflict":
+                doc["files"][0][1] = "0" * 64
+            elif edit == "unused":
+                doc["files"].append(["absent", "0" * 64])
+                doc["items"] *= 2
+            elif edit == "duplicate":
+                doc["files"] *= 2
+                doc["items"].append([1, *doc["items"][0][1:]])
+            elif edit == "reference":
+                doc["items"][0][0] = 1
+            else:
+                doc["items"] *= 5000
+            with self.subTest(edit=edit):
+                self.assertIn(b"--review-from", self.exported(*args, "--items", "1", "--unique-items",
+                                                             payload=json.dumps(doc).encode(), status=2))
+        self.assertIn(b"8 MiB", self.exported(*args, payload=original.ljust(8 * 1024 * 1024), status=2))
+
     def test_review_saved_search_verifies_all_files_before_export_and_reopen(self):
         other = self.cwd / " -# | 中:7"
         other.write_text("word\n")
@@ -428,6 +506,10 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         (self.cwd / ".git").rename(self.home / "detached")
         self.assertEqual(self.invoke("--review-from", saved), direct)
         self.assertEqual(self.invoke("--review-from", saved, "--lines", "1:2", "--limit-per-file", "1"), page)
+        repeated = ("--review-from", saved, "--review-from", saved)
+        self.assertEqual(self.exported("--print-review", *repeated, "--unique-items"), data)
+        self.assertEqual(self.invoke(*repeated, "--items", "4:"), direct)
+        self.assertEqual(self.invoke(*repeated, "--items", ":3", "--lines", "1:2", "--limit-per-file", "1"), page)
         (self.cwd / "empty").write_text("changed\n")
         self.assertIn("stale", self.invoke("--review-from", saved, ok=False))
 
