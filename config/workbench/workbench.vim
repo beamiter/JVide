@@ -373,6 +373,8 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return TreeVisible() && Boolean(Cached('simpletree#CanFilterBack'))
   elseif scope ==# 'tree-filter-forward'
     return TreeVisible() && Boolean(Cached('simpletree#CanFilterForward'))
+  elseif scope ==# 'tree-filter-combine'
+    return TreeVisible() && Boolean(Cached('simpletree#CanCombineFilters'))
   elseif scope ==# 'tree-quickfix' || scope ==# 'tree-locations'
     return get(scope ==# 'tree-quickfix' ? getqflist({size: 0}) : getloclist(0, {size: 0}), 'size', 0) > 0 && TreeVisible()
   elseif scope ==# 'tree-git'
@@ -465,7 +467,7 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
       cache.alignable = writable && Boolean(Cached('simplemulti#CanAlign'))
     endif
     return cache.alignable
-  elseif index(['selection-transpose', 'selection-sort-rows', 'selection-unique-rows'], scope) >= 0
+  elseif index(['selection-transpose', 'selection-sort-rows', 'selection-unique-rows', 'selection-repeated-rows'], scope) >= 0
     # Grid operations require a rectangular group. Check the shape once
     # per action catalog, even with thousands of selections.
     if !has_key(cache, 'rectangular')
@@ -984,6 +986,10 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
         endif
       elseif entry.scope ==# 'git-review'
         if !g:VimrcGitReview(get(entry, 'argument', ''))
+          return false
+        endif
+      elseif entry.scope ==# 'tree-filter-combine'
+        if !call('simpletree#CombineFilters', [entry.argument])
           return false
         endif
       elseif entry.scope ==# 'merge'

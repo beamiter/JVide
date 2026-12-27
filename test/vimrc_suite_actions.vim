@@ -40,6 +40,30 @@ def ArgumentMarkHistory()
   assert_equal('', Args.Replay(menu, true))
   assert_equal(3, menu.marked)
 
+  # Hide one duplicate of each file. Visible B is now a singleton.
+  # Dropping the focus picks the next survivor, or the last at EOF.
+  execute 'source ' .. fnameescape(g:vimrc_root .. '/config/buffers/preview_text.vim')
+  writefile(lines, a)
+  writefile(lines, b)
+  assert_equal('', Args.Replay(menu, false))
+  menu.rows = rows[: 2]
+  result = Args.FilterMarks(menu, rows[2], 'repeated')
+  assert_true(result.keep is rows[1])
+  assert_equal([true, true, false, true, true], mapnew(rows, (_, row) => row.marked))
+  assert_false(empty(Args.FilterMarks(menu, rows[0], 'single').error))
+  assert_false(empty(Args.FilterMarks(menu, rows[0], 'invalid').error))
+  assert_equal(4, menu.marked)
+  assert_equal('', Args.Replay(menu, false))
+  assert_equal([1, 3], [rows[2].anchor, rows[2].lnum])
+  result = Args.FilterMarks(menu, rows[0], 'single')
+  assert_true(result.keep is rows[2])
+  assert_equal([false, false, true, true, true], mapnew(rows, (_, row) => row.marked))
+  assert_false(empty(Args.Replay(menu, true)))
+  assert_equal('', Args.Replay(menu, false))
+  assert_equal([3, 1], [rows[0].anchor, rows[0].lnum])
+  assert_equal('', Args.Replay(menu, true))
+  assert_equal(3, menu.marked)
+
   rows = Args.Rows(repeat([a], 8194))
   menu = {rows: rows[: 8191], marked: 0}
   for i in range(34)
@@ -93,6 +117,10 @@ command! -bang SimpleMultiAlign g:aligned_edge = <bang>0 ? 'end' : 'start'
 command! -bang SimpleMultiTranspose g:transpose = <bang>0 ? 'inverse' : 'columns'
 command! -bang -nargs=* SimpleMultiSortRows echo 'sort rows'
 command! -bang -nargs=? SimpleMultiUniqueRows g:unique_rows = [<q-args>, <bang>0 ? true : false]
+command! -bang -nargs=? SimpleMultiRepeatedRows g:repeated_rows = [<q-args>, <bang>0 ? true : false]
+command! -bang SimpleMultiRepeated g:single = <bang>0 ? true : false
+assert_false(Has('multi_repeated_rows'))
+assert_false(Has('multi_single'))
 assert_false(Has('multi_unique_rows'))
 assert_false(Has('multi_sort_rows'))
 assert_false(Has('multi_transpose'))
@@ -204,6 +232,9 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
   "  return get(b:, 'transposable', false)", 'enddef',
   'export def CanSortRows(): bool', '  return CanTranspose()', 'enddef',
   'export def CanUniqueRows(): bool', '  return CanTranspose()', 'enddef',
+  'export def CanRepeatedRows(): bool', '  return CanTranspose()', 'enddef',
+  "export def RepeatedRows(args: string = '', single: bool = false): bool",
+  '  g:repeated_rows = [args, single]', '  return true', 'enddef',
   "export def UniqueRows(args: string = '', last: bool = false): bool",
   '  g:unique_rows = [args, last]', '  return true', 'enddef',
   "export def SortRows(args: string = '', descending: bool = false): bool",
@@ -233,6 +264,10 @@ writefile(['vim9script', 'export def MarkedCount(): number',
   'export def CanRedoMarks(): bool', "  return get(g:, 'redo_marks', false)", 'enddef',
   'export def CanFilterBack(): bool', "  return get(g:, 'filter_back', false)", 'enddef',
   'export def CanFilterForward(): bool', "  return get(g:, 'filter_forward', false)", 'enddef',
+  'export def CanCombineFilters(): bool', "  return get(g:, 'combine_filters', false)", 'enddef',
+  'export def FilterRevision(): number', "  return get(g:, 'filter_revision', 0)", 'enddef',
+  'export def CombineFilters(mode: string): bool', '  g:filter_action = mode',
+  "  return !get(g:, 'combine_failed', false)", 'enddef',
   'export def FilterSource(): string',
   "  return get(g:, 'filter_source', '')", 'enddef'], TMP .. '/autoload/simpletree.vim')
 for provider in ['simplecc', 'simplemulti', 'simpletree']
@@ -320,8 +355,22 @@ feedkeys(":VimrcAction simple_multi_unique_column\<CR>2\<CR>", 'xt')
 assert_equal(['2', false], g:unique_rows)
 feedkeys(":VimrcAction simple_multi_unique_column_last\<CR>-2|let g:injected=1\<CR>", 'xt')
 assert_equal(['-2|let g:injected=1', true], g:unique_rows)
+VimrcAction simple_multi_repeated_rows
+assert_equal(['', false], g:repeated_rows)
+VimrcAction simple_multi_single_rows
+assert_equal(['', true], g:repeated_rows)
+feedkeys(":VimrcAction simple_multi_repeated_column\<CR>2\<CR>", 'xt')
+assert_equal(['2', false], g:repeated_rows)
+feedkeys(":VimrcAction simple_multi_single_column\<CR>-2|let g:injected=1\<CR>", 'xt')
+assert_equal(['-2|let g:injected=1', true], g:repeated_rows)
+VimrcAction simple_multi_repeated
+assert_false(g:single)
+VimrcAction simple_multi_single
+assert_true(g:single)
 assert_false(exists('g:injected'))
 setlocal readonly
+assert_false(Has('multi_repeated_column'))
+assert_false(Has('multi_single'))
 assert_false(Has('multi_unique_column'))
 assert_false(Has('multi_sort_rows'))
 assert_false(Has('multi_align'))
@@ -416,6 +465,7 @@ cnoremap <expr> <F6> <SID>ChangeSelections()
 b:transposable = true
 for action in ['simple_multi_filter', 'simple_multi_split', 'simple_multi_extract',
     'simple_multi_unique_column', 'simple_multi_unique_column_last',
+    'simple_multi_repeated_column', 'simple_multi_single_column',
     'simple_multi_slice', 'simple_multi_exclude', 'simple_multi_sort_rows', 'simple_multi_sort_rows_desc']
   feedkeys("\<F6>\<CR>", 't')
   try
@@ -455,6 +505,10 @@ command! -bang SimpleTreeFilterQuickfix g:filter_source = <bang>0 ? 'location' :
 command! SimpleTreeClearFilter g:filter_source = ''
 command! SimpleTreeFilterBack g:filter_action = 'back'
 command! SimpleTreeFilterForward g:filter_action = 'forward'
+command! -nargs=1 SimpleTreeFilterCombine g:filter_action = <q-args>
+g:combine_filters = true
+assert_false(Has('tree_filter_union'))
+g:combine_filters = false
 g:filter_back = true
 assert_false(Has('tree_filter_back'))
 command! -bang SimpleTreeFilterGit g:filter_source = <bang>0 ? 'staged' : 'git'
@@ -494,6 +548,16 @@ var edit_window = win_getid()
 new
 setlocal buftype=nofile filetype=simpletree
 var tree_window = win_getid()
+assert_false(Has('tree_filter_intersect'))
+g:combine_filters = true
+for mode in ['union', 'intersect', 'subtract', 'xor']
+  assert_true(Has('tree_filter_' .. mode))
+  assert_true(g:VimrcWorkbenchAction('simple_tree_filter_' .. mode))
+  assert_equal(mode, g:filter_action)
+endfor
+g:combine_failed = true
+assert_false(g:VimrcWorkbenchAction('simple_tree_filter_intersect'))
+unlet g:combine_failed
 assert_true(Has('tree_filter_back'))
 assert_false(Has('tree_filter_forward'))
 VimrcAction simple_tree_filter_back
@@ -607,6 +671,15 @@ VimrcAction simple_tree_mark_redo
 assert_equal('redo', g:mark_action)
 VimrcAction simple_tree_filter_forward
 assert_equal('forward', g:filter_action)
+# The edit window stays unchanged while a background filter finishes.
+VimrcActions simple_tree_filter_union
+assert_equal(1, len(Lines()))
+g:filter_revision = 1
+feedkeys("\<CR>", 'xt')
+assert_equal('forward', g:filter_action)
+VimrcActions simple_tree_filter_union
+feedkeys("\<CR>", 'xt')
+assert_equal('union', g:filter_action)
 VimrcAction simple_tree_filter_marked
 assert_equal('marked', g:filter_source)
 assert_true(Has('tree_clear_filter'))

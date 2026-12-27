@@ -39,6 +39,12 @@ def Source(): list<any>
   return [win_getid(), bufnr(), bufname(), b:changedtick, line('.'), col('.'), getcwd()]
 enddef
 
+# A filter can change in a different window without touching the source
+# buffer. Read only the revision, never the paths or the filesystem.
+def FilterRevision(): number
+  return exists('*simpletree#FilterRevision') ? call('simpletree#FilterRevision', []) : -1
+enddef
+
 # Cache only candidate keys. A Normal-mode listing changes with global or
 # buffer-local remaps. Only index targets from the fixed action catalog.
 # Resolve each active binding again, in particular the expression flag which
@@ -371,6 +377,10 @@ def HandleKey(menu: dict<any>, id: number, event: string): bool
         g:VimrcWarn('选区已变化，请重新打开动作面板')
         return true
       endif
+      if stridx(action, 'simple_tree_filter_') == 0 && menu.filter_revision != FilterRevision()
+        g:VimrcWarn('文件树筛选已变化，请重新打开动作面板')
+        return true
+      endif
       try
         if g:VimrcWorkbenchAction(action)
           Remember(action)
@@ -420,6 +430,7 @@ def g:VimrcOpenActions(query: string)
     catalog: catalog, query_history: query_history,
     all: [], source: Source(), rows: [],
     selection_revision: get(b:, 'simplemulti_revision', 0),
+    filter_revision: FilterRevision(),
     query: substitute(strcharpart(query, 0, 80), '[[:cntrl:]]', ' ', 'g'),
   }
   Order(menu)
