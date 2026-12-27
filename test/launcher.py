@@ -1212,6 +1212,24 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         (self.bin / "rg").symlink_to(shutil.which("rg"))
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_changed_files_ignores_timestamps_without_refreshing_the_index(self):
+        self.init_changed_search("TODO\n")
+        touched = self.cwd / "touched.py"
+        touched.write_text("TODO\n")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "tracked file")
+        index = self.cwd / ".git/index"
+        before = index.read_bytes()
+        os.utime(touched, (10000, 10000))
+        flags = ("--grep", "TODO", "--changed-files")
+        self.assertEqual(self.printed(*flags, "--unstaged", status=1), b"")
+        self.source.write_text("TODO edit\n")
+        for mode in ((), ("--unstaged",)):
+            self.assertEqual(self.printed(*flags, *mode), os.fsencode(self.source.name) + b"\n")
+        self.assertEqual(index.read_bytes(), before)
+        self.assertFalse((self.cwd / ".git/index.lock").exists())
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_changed_files_search_worktree_text_including_unchanged_lines_and_renames(self):
         self.init_changed_search("中文 TODO TODO\nnot changed\nremove\n")
         unchanged = self.cwd / "unchanged.py"

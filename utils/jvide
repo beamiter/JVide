@@ -1477,7 +1477,9 @@ def git_output(command, budget=None):
     budget = budget or GitBudget()
     # Even with optional locks off, diff may refresh stat information
     # for touched files. Early termination can then strand index.lock.
-    child = [command[0], "-c", "diff.autoRefreshIndex=false", *command[1:]] if command[1] == "diff" else command
+    child = command
+    if command[1] == "diff":
+        child = [command[0], "-c", "diff.autoRefreshIndex=false", *command[1:]]
     with command_output(child, budget.deadline, env) as proc:
         yield budget.lines(proc.stdout, command[1])
         if proc.wait():
@@ -1491,8 +1493,12 @@ def git_changed_files(commands, root, accept, scan):
     # it can walk. read_rg verifies the paths of actual hits in both modes.
     paths = {}
     for command in commands:
+        stats = command[1] == "diff" and "--numstat" in command
         with git_output(command) as names:
             for name in names:
+                if stats:
+                    # With --no-renames this is always added<TAB>deleted<TAB>path.
+                    name = name.split(b"\t", 2)[-1]
                 path = git_destination(name.removesuffix(b"\n"), root)
                 if not accept(path):
                     continue
@@ -1552,7 +1558,10 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
     if args.staged:
         base.insert(0, "--cached")
     if args.change_mode == "--changed-files":
-        commands = [[*command, "--name-only", "--no-renames", *base, "--"]]
+        # Without an index refresh, --name-only can report untouched
+        # content with a changed mtime. Make Git compare worktree bytes.
+        listing_mode = "--name-only" if args.staged else "--numstat"
+        commands = [[*command, listing_mode, "--no-renames", *base, "--"]]
         if args.include_untracked:
             commands.append(listing)
         return git_changed_files(commands, root, accept, scan)
