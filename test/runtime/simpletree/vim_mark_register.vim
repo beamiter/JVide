@@ -65,6 +65,66 @@ execute "normal \"bgY"
 assert_equal(NAMES, getreg('b', true, true))
 SimpleTreeYankMarked! c
 assert_equal(MARKS, getreg('c', true, true))
+
+# In a filter showing only A, the hidden marks must participate too.
+# Operations on sub/ affect its own mark independently of its child.
+def CheckSet(expected: list<string>)
+  assert_equal(expected, simpletree#ExternalMarkedPaths())
+  normal gU
+  assert_equal(MARKS, simpletree#ExternalMarkedPaths())
+  normal gR
+  assert_equal(expected, simpletree#ExternalMarkedPaths())
+  normal gU
+  assert_equal(MARKS, simpletree#ExternalMarkedPaths())
+  assert_equal('quickfix', simpletree#FilterSource())
+enddef
+
+setqflist([], ' ', {items: [{filename: A, lnum: 1}]})
+normal gQ
+const DIR = ROOT .. '/sub'
+const WITHOUT_DIR = [ROOT .. '/.hidden', A, ROOT .. '/' .. NAME]
+const INPUT = ['./sub/', B, 'b.txt', DIR]
+setreg('"', INPUT, 'V')
+SimpleTreeStats!
+SimpleTreeMarkRegister!
+assert_equal(1, simpletree#TestGetState().render_stats.renders)
+CheckSet([B, DIR])
+SimpleTreeMarkIntersectRegister
+CheckSet([DIR])
+SimpleTreeMarkSubtractRegister
+CheckSet(WITHOUT_DIR)
+assert_equal(INPUT, getreg('"', true, true))
+setreg('"', NAMES, 'V')
+setreg('r', 'b.txt')
+SimpleTreeMarkIntersectRegister r
+CheckSet([])
+writefile(mapnew(INPUT, (_, row) => row .. "\r"), LIST)
+execute 'SimpleTreeMarkFile! ' .. fnameescape(LIST)
+CheckSet([B, DIR])
+execute 'SimpleTreeMarkIntersectFile ' .. fnameescape(LIST)
+CheckSet([DIR])
+execute 'SimpleTreeMarkSubtractFile ' .. fnameescape(LIST)
+CheckSet(WITHOUT_DIR)
+
+# A no-op or a bad final row must preserve the redo step. Redo must
+# replay the original paths, even after changing the file and register.
+SimpleTreeStats!
+SimpleTreeMarkRegister! b
+SimpleTreeMarkIntersectRegister c
+SimpleTreeMarkSubtractRegister r
+setreg('r', ['sub/', '../b.txt'], 'V')
+writefile(['sub/', 'missing'], LIST)
+for mode in ['replace', 'intersect', 'subtract', 'invalid']
+  assert_false(simpletree#MarkRegister('r', mode))
+  assert_false(simpletree#MarkFile(LIST, mode))
+endfor
+assert_equal(0, simpletree#TestGetState().render_stats.renders)
+assert_equal(MARKS, simpletree#ExternalMarkedPaths())
+normal gR
+assert_equal(WITHOUT_DIR, simpletree#ExternalMarkedPaths())
+normal gU
+normal gF
+assert_equal(['original'], readfile(ROOT .. '/' .. NAME))
 normal gM
 SimpleTreeYankMarked b
 assert_equal(NAMES, getreg('b', true, true))
@@ -164,6 +224,29 @@ assert_match('user_put', maparg('gPz', 'n'))
 execute "normal \"agT"
 execute "normal \"dgZ"
 assert_equal(['a.txt'], getreg('d', true, true))
+if has('linux') && strlen(ROOT) < 400
+  # Two individually valid lists. The combined removals and additions
+  # exceed 4 MiB, so replacement must not destroy the pending redo step.
+  var deep = ROOT .. repeat('/' .. repeat('d', 225), 16)
+  mkdir(deep, 'p')
+  var files = mapnew(range(1200), (_, i) => deep .. printf('/%04d', i))
+  for path in files
+    writefile([], path)
+  endfor
+  setreg('m', files[: 599], 'V')
+  setreg('n', files[600 :], 'V')
+  SimpleTreeMarkRegister! m
+  SimpleTreeMarkRegister a
+  SimpleTreeMarkUndo
+  assert_false(simpletree#MarkRegister('n', 'replace'))
+  assert_true(simpletree#CanRedoMarks())
+  assert_equal(files[: 599], simpletree#ExternalMarkedPaths())
+  assert_true(simpletree#MarkRegister('n'))
+  assert_false(simpletree#MarkRegister('a', 'intersect'))
+  assert_equal(1200, simpletree#MarkedCount())
+  SimpleTreeMarkUndo
+  assert_equal(files[: 599], simpletree#ExternalMarkedPaths())
+endif
 SimpleTreeClose
 
 if !empty(v:errors)

@@ -177,37 +177,60 @@ and rebuild all services together.
         collapsed children and marked directories are included.
 
                                               *:SimpleTreeMarkRegister*
-:SimpleTreeMarkRegister [register]
+:SimpleTreeMarkRegister[!] [register]
         Add paths from a characterwise or linewise register to the marks.
-        Both commands default to the unnamed register. Specify a letter,
-        digit, - or, with a working Vim clipboard, + or *. Uppercase
-        letters append on export. In the tree, "agY saves the marks in
-        register a and "agP imports them. For absolute paths use >
+        Use ! to replace all marks with the listed paths.
+
+        All mark commands taking a register default to the unnamed one.
+        Specify a letter, digit, - or, with a working Vim clipboard, + or
+        *. Uppercase letters append on export. In the tree, "agY saves
+        the marks in register a and "agP adds them. To save absolute
+        paths and later restore that exact set, use >
           :SimpleTreeYankMarked! a
-          :SimpleTreeMarkRegister a
+          :SimpleTreeMarkRegister! a
 <
                                               *:SimpleTreeMarkFile*
-:SimpleTreeMarkFile {file}
-        Read a local regular file of up to 8 MiB with LF or CRLF line
-        endings. The list filename follows the current working directory.
-        For example, run this in a shell at the project root >
+:SimpleTreeMarkFile[!] {file}
+        Add paths from a local regular file of up to 8 MiB with LF or
+        CRLF line endings. Use ! to replace all marks. The list filename
+        follows the current working directory. For example, run this in
+        a shell at the project root >
           jvide --grep TODO --print-paths > /tmp/review.txt
-<       Then open a tree at that root and run >
-          :SimpleTreeMarkFile /tmp/review.txt
+<       Then open a tree at that root and mark only those files >
+          :SimpleTreeMarkFile! /tmp/review.txt
 <
-        All three transfers require a tree in this tab. Use one literal
+                                           *:SimpleTreeMarkIntersectFile*
+                                       *:SimpleTreeMarkIntersectRegister*
+:SimpleTreeMarkIntersectFile {file}
+:SimpleTreeMarkIntersectRegister [register]
+        Keep only existing marks also present in the file or register.
+        A valid list with no matches clears all marks.
+
+                                            *:SimpleTreeMarkSubtractFile*
+                                        *:SimpleTreeMarkSubtractRegister*
+:SimpleTreeMarkSubtractFile {file}
+:SimpleTreeMarkSubtractRegister [register]
+        Remove only the listed marks. For example, use this to exclude
+        paths saved in register b from the current selection >
+          :SimpleTreeMarkSubtractRegister b
+<
+        All these transfers require a tree in this tab. Use one literal
         file or directory path per line, relative to the tree root or
         absolute. Spaces, wildcards and suffixes such as :1 are part of
         the name. A leading ./ and a trailing / on directories are allowed.
-        Imports merge duplicate paths and preserve other marks, the
-        current view and filter. Use gU or gR for the entire change.
+        Each path matches exactly. A directory represents only its own
+        mark. Imports merge duplicates and include hidden and collapsed
+        paths while preserving the view and filter. No files change on
+        disk. Use gU or gR for the entire change, even after editing
+        the input list.
 
         An empty list, blank line, embedded CR, LF or NUL, missing file,
         unreadable file, symlink leaf, .. component, or path outside or
         equal to the root cancels the transfer. Limits are 50000 paths,
         4096 bytes per input path and 4 MiB for the distinct paths
-        (absolute path length in bytes plus 64 per entry). A failed
-        transfer leaves marks, history and the target register intact.
+        (absolute path length in bytes plus 64 per entry). The combined
+        additions and removals must also fit in one 4 MiB history step.
+        A failed transfer leaves marks, history and registers intact.
 
                                               *:SimpleTreeMarkVisible*
 :SimpleTreeMarkVisible[!]
@@ -1163,8 +1186,9 @@ history. No mark history is saved to disk.
 
 The tree retains up to 64 changes within a 4 MiB budget, counting each
 changed path as its byte length plus 64 bytes. The oldest changes expire
-first. A single batch larger than the budget still changes all requested
-marks and resets history.
+first. File and register imports reject changes that exceed this budget.
+Other batches larger than the budget still change all requested marks
+and reset history.
 
 ==============================================================================
 10. TAB PAGES                                       *simpletree-tabpages*

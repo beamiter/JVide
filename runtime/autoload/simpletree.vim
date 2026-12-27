@@ -8502,16 +8502,54 @@ export def YankMarked(register: string = '', absolute: bool = false): bool
   return false
 enddef
 
-def ImportMarkRows(rows: list<string>): bool
+def ImportMarkRows(rows: list<string>, mode: string): bool
+  if index(['add', 'replace', 'intersect', 'subtract'], mode) < 0
+    echo '[SimpleTree] unknown mark operation'
+    return false
+  endif
   var paths = CheckedMarkPaths(rows, TreePathPrefix())
   if empty(paths)
     return false
   endif
-  AddImportedMarks(paths)
+  if mode ==# 'add'
+    AddImportedMarks(paths)
+    return true
+  endif
+
+  # Paths are unique. Match the full marked set, including hidden rows,
+  # by exact path. A directory never stands for its children.
+  var changed: list<string> = []
+  if mode ==# 'subtract'
+    changed = filter(paths, (_, path) => IsMarked(path))
+  else
+    var removed = copy(s_marked)
+    for path in paths
+      if has_key(removed, path)
+        remove(removed, path)
+      elseif mode ==# 'replace'
+        add(changed, path)
+      endif
+    endfor
+    extend(changed, keys(removed))
+  endif
+  # A small input can remove many marks. Check the combined undo step
+  # before changing any mark or discarding the redo branch.
+  if MarkCost(changed) > MARK_HISTORY_BUDGET
+    echo '[SimpleTree] mark changes exceed the mark history budget'
+    return false
+  endif
+  if !empty(changed)
+    for path in changed
+      SetMark(path, !IsMarked(path))
+    endfor
+    RecordMarks(changed)
+    Render()
+  endif
+  echo printf('[SimpleTree] %d marks changed, %d total', len(changed), len(s_marked))
   return true
 enddef
 
-export def MarkRegister(register: string = ''): bool
+export def MarkRegister(register: string = '', mode: string = 'add'): bool
   var reg = PathRegister(register)
   if reg ==# ''
     return false
@@ -8532,10 +8570,10 @@ export def MarkRegister(register: string = ''): bool
     echo '[SimpleTree] expected one path per line in register ' .. reg
     return false
   endif
-  return ImportMarkRows(info.regcontents)
+  return ImportMarkRows(info.regcontents, mode)
 enddef
 
-export def MarkFile(file: string): bool
+export def MarkFile(file: string, mode: string = 'add'): bool
   if s_root ==# '' || !WinValid()
     echo '[SimpleTree] open the tree in this tab first'
     return false
@@ -8577,7 +8615,7 @@ export def MarkFile(file: string): bool
   if rows[-1] ==# ''
     remove(rows, -1)
   endif
-  return ImportMarkRows(rows)
+  return ImportMarkRows(rows, mode)
 enddef
 
 # Only finite, ordinary local files. Take text from the exact loaded buffer
