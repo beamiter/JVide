@@ -285,6 +285,65 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(result.stderr, b"")
         return result.stdout
 
+    def test_line_filters_validate_ranges_before_opening_inputs(self):
+        for flag in ("--lines", "--exclude-lines"):
+            for span in ("", ":", "1::2", "0", "3:2", "1:0", "1+2", " 1", "１", "2147483648:", ":2147483648"):
+                with self.subTest(flag=flag, span=span):
+                    error = self.invoke("--rg-json", "missing", flag, span, ok=False)
+                    self.assertIn("FIRST:LAST", error)
+                    self.assertNotIn("No such file", error)
+            for source in ((), ("--doctor",), ("--files-from", "-"), (self.source.name,)):
+                self.assertIn("require --grep", self.invoke(*source, flag, "5", ok=False))
+
+    def test_line_filters_boundaries_union_and_malformed_hidden_events(self):
+        def inverted(row, text):
+            return json.dumps({"type": "match", "data": {
+                "path": {"text": self.source.name}, "line_number": row,
+                "lines": {"text": text}, "submatches": []}})
+
+        data = "\n".join([inverted(1, "first\n"), inverted(3, "a\nb\nc\n"), inverted(6, "six\n"),
+                          inverted(2147483647, "last")])
+        saved = self.home / "hits"
+        saved.write_text(data)
+        flags = ("--rg-json", saved, "--lines", "5:6", "--lines", ":3", "--lines", "3:4",
+                 "--lines", "2147483647:", "--exclude-lines", "2", "--exclude-lines", "6:10")
+        argv, _, env = self.invoke(*flags)
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[1,1],[3,1],[2147483647,1]], 0)")
+        self.assertEqual(env["JVIDE_MATCH_RANGES"],
+                         match_record("first") + match_record("a", "b", "c") + match_record("last"))
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000000" * 3)
+        # Excluding a middle line rejects the whole block. Separate
+        # inclusions cannot bridge a missing line even with both ends in.
+        self.assertEqual(self.invoke(*flags, "--exclude-lines", "4")[0][4],
+                         "+call JVideOpenMatches([[1,1],[2147483647,1]], 0)")
+        for extra in [("--lines", "3", "--lines", "5"), ("--exclude-lines", ":6", "--exclude-lines", "7:")]:
+            self.assertEqual(self.printed("--rg-json", saved, *extra, status=1), b"")
+        saved.write_text(data + "\n" + inverted(2147483647, "a\nb\n"))
+        self.assertIn(b"line 5", self.printed("--rg-json", saved, "--lines", "1", status=2))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_line_filters_multiline_and_trailing_lf_match_saved_search_before_paging(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        self.source.write_bytes("文 hit hit\r\nBEGIN\r\nEND\r\nhit\r\nhit\r\nhit".encode())
+        pattern = r"BEGIN\r?\nEND|hit"
+        saved = self.home / "saved"
+        saved.write_bytes(subprocess.check_output(["rg", "--no-config", "--json", "-U", pattern, self.source.name],
+                                                  cwd=self.cwd, env=self.env))
+        for source in [("--grep", pattern, "--multiline"), ("--rg-json", saved)]:
+            flags = (*source, "--lines", "1:2", "--lines", "3:", "--exclude-lines", "5",
+                     "--skip-per-file", "2")
+            argv, _, env = self.invoke(*flags)
+            self.assertEqual(argv[4:], ["+call JVideOpenMatches([[2,1],[4,1],[6,1]], 0)",
+                                         "--", *([str(self.source)] * 3)])
+            self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("BEGIN", "END") + match_record("hit") * 2)
+            self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000000000003000003")
+            self.assertEqual(self.printed(*source, "--lines", "2", status=1), b"")
+            self.assertEqual(self.printed(*source, "--lines", "2:3", "--exclude-lines", "3", status=1), b"")
+            self.assertEqual(self.printed(*source, "--lines", "2:3", "-0"), os.fsencode(self.source.name) + b"\0")
+        argv, _, env = self.invoke("--grep", r"hit\r?\n", "--multiline", "--lines", "1")
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[1,9]], 0)")
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("文 hit hit"))
+
     def test_per_file_options_validate_sources_and_bounds(self):
         for flag in ("--skip-per-file", "--limit-per-file"):
             for source in [(), ("--doctor",), ("--files-from", "-"), (self.source.name,)]:
@@ -344,6 +403,11 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                     self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000003" * 2)
             self.assertEqual(self.printed(*source, "--changed-lines", "--skip-per-file", "3",
                                           "--staged", status=1), b"")
+            selected = self.invoke(*source, "--changed-lines", "--change-context", "1", "--staged",
+                                   "--lines", "4:7", "--exclude-lines", "5", "--skip-per-file", "1")
+            self.assertEqual(selected[0][4], "+call JVideOpenMatches([[4,9],[7,1]], 0)")
+            self.assertEqual(self.invoke(*source, "--changed-lines", "--change-context", "1", "--staged",
+                                         "--lines", "3")[0][4], "+call JVideOpenMatches([[3,1]], 0)")
         self.source.write_text(self.source.read_text().replace("hit new", "hit changed"))
         self.assertIn(b"stale", self.printed("--rg-json", saved, "--changed-lines", "--skip-per-file", "2",
                                             "--limit-per-file", "1", status=2))
@@ -1325,6 +1389,10 @@ os.execv({shutil.which('rg')!r}, sys.argv)
             "+call JVideOpenMatches([[1,1],[3,1],[7,1],[1,1]], 0, [0,0,0,0])", "--",
             str(source), str(source), str(source), str(empty)])
         self.assertEqual(env["JVIDE_HUNK_DIGESTS"], hashlib.sha256(b"").hexdigest()[:16] * 4)
+        anchors, _, meta = self.invoke("--git-changes", "--lines", "1")
+        self.assertEqual(anchors[4:], ["+call JVideOpenMatches([[1,1],[1,1]], 0, [0,0])",
+                                      "--", str(source), str(empty)])
+        self.assertEqual(meta["JVIDE_HUNK_DIGESTS"], hashlib.sha256(b"").hexdigest()[:16] * 2)
         self.git("add", "--update")
         self.assertEqual(self.invoke("--git-changes", "--staged")[0], argv)
 
@@ -1360,11 +1428,15 @@ os.execv({shutil.which('rg')!r}, sys.argv)
         self.assertEqual(page[4:], ["+call JVideOpenMatches([[13,1],[15,1]], 0, [1,0])",
                                      "--", str(self.source), str(self.source)])
         self.assertEqual(meta["JVIDE_HUNK_DIGESTS"], env["JVIDE_HUNK_DIGESTS"][16:48])
+        self.assertEqual(self.invoke(*flags, "--lines", "4:15", "--exclude-lines", "5")[0], page)
+        self.assertEqual(self.printed(*flags, "--lines", "3:4", status=1), b"")
+        self.assertEqual(self.invoke(*flags, "--lines", "4:15", "--skip-per-file", "1")[0], page)
         self.assertEqual(index.read_bytes(), before)
         lines.insert(15, "line 15\n")  # Restore the staged deletion only on disk.
         self.source.write_text("".join(lines))
         self.assertIn("cannot map", self.invoke(*flags, ok=False))
         self.assertIn("cannot map", self.invoke(*flags, "--limit-per-file", "1", ok=False))
+        self.assertIn("cannot map", self.invoke(*flags, "--lines", "4:5", ok=False))
         self.assertEqual(index.read_bytes(), before)
 
     def test_git_staged_before_first_commit_rejects_overlaps_and_respects_path_filters(self):
@@ -1581,6 +1653,7 @@ os.execv({shutil.which('rg')!r}, sys.argv)
         argv, _, _ = self.invoke("--git-changes", "--skip-per-file", "5000", "--limit-per-file", "1")
         self.assertEqual(argv[4:], ["+call JVideOpenMatches([[10002,1]], 0, [1])", "--", str(many)])
         self.assertEqual(self.printed("--git-changes", "--skip-per-file", "5001", status=1), b"")
+        self.assertEqual(self.invoke("--git-changes", "--lines", "10002:")[0], argv)
         many.write_text(many.read_text().removesuffix(" changed\n") + "\n")
         (self.cwd / "new").write_text("one more\n")
         self.assertIn("5000", self.invoke("--git-changes", "--include-untracked", ok=False))
