@@ -248,6 +248,26 @@ are skipped. Each list must supply at least one path. Control characters
 are invalid. All lists together can contain up to 50000 paths and 8 MiB,
 with at most 4096 bytes per path. Git path checks have a 20-second limit.
 
+                                                      *jvide-per-file*
+To review a few hits in each file, use --skip-per-file N (default 0)
+and --limit-per-file M (positive, no limit by default). For example >
+    jvide --grep TODO --changed-lines --limit-per-file 1
+    jvide --rg-json matches.jsonl --skip-per-file 5 --limit-per-file 5
+    jvide --git-changes --staged --limit-per-file 2
+    jvide --grep FIXME --skip-per-file 1 --print-paths
+<
+After path and change filters, skip N locations per file, then keep at
+most M. Count each match, even several on one line. For --git-changes
+count hunks, including deletion anchors. Staged hunks are mapped and
+verified before paging. Interleaved JSON events share a counter per
+normalized path. A path with .. that would point to another file after
+normalization is rejected. Order is preserved. The last example lists only files
+with at least two hits. For repeatable pages, use the same saved JSON.
+
+Per-file selection tracks up to 50000 paths. Git review accepts up to
+50000 input hunks when paging. Input byte and time limits still apply.
+Vim can open at most 5000 retained locations in total.
+
                                                     *jvide-print-paths*
 Use --print-paths with --grep, --rg-json or --git-changes to write a
 path list to stdout without opening Vim. For example >
@@ -266,6 +286,9 @@ With the tree rooted at the launch directory, import a newline list
 using |:SimpleTreeMarkFile| review.txt. In the tree gY copies marked
 paths relative to the root and gP marks paths from a register. See
 |:SimpleTreeYankMarked| and |:SimpleTreeMarkRegister|.
+Use |:SimpleTreeMarkFile|! to replace marks, |:SimpleTreeMarkIntersectFile|
+to keep only shared paths and |:SimpleTreeMarkSubtractFile| to remove
+listed paths. gU and gR undo and redo a whole set change.
 
 To limit a search or import to Git changes, choose one of the following.
 See |jvide-git-changes| for --base, --merge-base and index options.
@@ -319,9 +342,13 @@ After a Grep, IGrep or GrepBuffers search, press F9 to mark the focused
 file's matching rows or F10 to mark all current results. Repeat to clear
 the group. Press F4 to review marks in first-mark order, Tab to remove
 one row and Esc to return. See |:SimpleFinderReview| and |simplefinder-keys|.
+Shift-F9 undoes a mark change, including clearing the entire review.
+Shift-F10 redoes it. See |:SimpleFinderMarkUndo| and |:SimpleFinderMarkRedo|.
 To reorder selections press Space xo.
 Use |:SimpleMultiSort| with line natural to keep the rows independent.
 Space x[ and Space x] rotate all selections left and right respectively.
+Before saving or editing again, press Space x. to select the resulting
+text, even when byte lengths changed. See |:SimpleMultiReselect|.
 
                                                       *jvide-git-changes*
 Review tracked changes from anywhere in a Git worktree. For example: >

@@ -1015,6 +1015,35 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    def test_finder_mark_history_restores_empty_review_and_handoff(self):
+        setup = self.setup + self.multi + """
+let g:watch_finder = 1
+let g:simplefinder_preview = 0
+let g:simplefinder_root = getcwd()
+let g:simplefinder_include_globs = ['*.txt']
+call writefile(['one hit', 'two hit', 'three hit hit'], 'test.txt')
+"""
+        f4, f10 = "\x1bOS", "\x1b[21~"
+        undo, redo = "\x1b[20;2~", "\x1b[21;2~"
+        with self.pty.editor("forge", setup, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(":SimpleFinderIGrep hit\r")
+            self.pty.wait(lambda s: "3 results" in s["finder_status"] and "searching" not in s["finder_status"])
+            self.pty.send(f10 + f4 + "\t")
+            pruned = self.pty.wait(lambda s: "2 marked" in s["finder_status"] and "标记复核" in s["finder_status"])
+            self.assertIn("two hit", pruned["results"][0])
+            self.pty.send(f10)
+            self.pty.wait(lambda s: "0 marked" in s["finder_status"])
+            self.pty.send(undo)
+            restored = self.pty.wait(lambda s: "2 marked" in s["finder_status"])
+            self.assertEqual(restored["results"], pruned["results"])
+            self.pty.send(undo)
+            self.pty.wait(lambda s: "3 marked" in s["finder_status"] and "one hit" in s["results"][0])
+            self.pty.send(redo)
+            self.pty.wait(lambda s: "2 marked" in s["finder_status"] and s["results"] == pruned["results"])
+            self.pty.send("\x02")
+            selected = self.pty.wait(lambda s: s["multi"] == ["hit"] * 3)
+            self.assertEqual((selected["name"], selected["line"]), ("test.txt", 2))
+
     def test_finder_review_prunes_marks_before_handoff_and_restores_search(self):
         setup = self.setup + self.multi + """
 let g:watch_finder = 1
@@ -1263,6 +1292,31 @@ call writefile(['TODO'], 'outside.py')
             self.pty.wait(lambda s: s["multi"] == ["x汉", "x汉"])
             self.pty.send(" xIline 1\r:SimpleMultiReplace 新\r")
             self.pty.wait(lambda s: s["text"] == "文 x汉 新")
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_per_file_page_reselects_changed_widths_for_a_second_edit(self):
+        initial = "中 v0 | v100, v2 | v8"
+
+        def launch(home):
+            (home / "versions.txt").write_text(initial + "\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "v[0-9]+", "--path", "versions.txt",
+                    "--skip-per-file", "1", "--limit-per-file", "2"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual((start["argc"], start["col"]), (2, 10))
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["v100", "v2"])
+            self.pty.send(":SimpleMultiSort natural\r")
+            sorted_line = "中 v0 | v2, v100 | v8"
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == sorted_line)
+            self.pty.send(" x.")
+            self.pty.wait(lambda s: s["multi"] == ["v2", "v100"])
+            self.pty.send(" xt{i}_{col}_{text}\r")
+            self.pty.wait(lambda s: not s["multi"] and s["text"] == "中 v0 | 1_10_v2, 2_14_v100 | v8")
+            self.pty.send("u")
+            self.pty.wait(lambda s: s["text"] == sorted_line)
+            self.pty.send("u")
+            self.pty.wait(lambda s: s["text"] == initial and not s["modified"])
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_print_paths_to_line_aware_template_keeps_original_byte_columns(self):

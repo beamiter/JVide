@@ -156,6 +156,25 @@ jvide --rg-json matches.jsonl --paths-from review.txt --exclude-path src/vendor
 每条路径最多 4,096 字节。Git 会核对每条路径是否留在工作树内，校验限时 20 秒。
 如果想直接按清单中的行号、列号和顺序打开文件，用 =--files-from=。
 
+要在多个文件中各看几处结果，用 =--skip-per-file N= 跳过每个文件的前 N 处，
+再用 =--limit-per-file M= 每个文件最多保留 M 处。两项可以单独使用。
+
+#+begin_src sh
+jvide --grep TODO --changed-lines --limit-per-file 1
+jvide --rg-json matches.jsonl --skip-per-file 5 --limit-per-file 5
+jvide --git-changes --staged --limit-per-file 2
+jvide --grep FIXME --skip-per-file 1 --print-paths
+#+end_src
+
+第一条每个文件只打开改动行内的首个命中，第二条取每个文件的第 6 至 10 处。
+第三条每个文件最多查看两个已暂存的改动块。第四条只列出至少两处命中的文件。
+先应用路径、类型和 Git 范围筛选，再按结果原顺序分别计数。同一行的多次命中各算一处。
+导入 JSON 时，即使同一文件的记录交错出现，相对路径和相应的绝对路径也共用计数。
+如果路径中的 =..= 跨过符号链接，简化后指向另一个文件，分批和导出都会拒绝该路径。
+Git 改动按块计数，删除块占一处。分批时最多跟踪 50,000 个文件或检查 50,000 个
+Git 改动块，交给 Vim 的结果合计仍以 5,000 处为限。只需复查某一批时，建议保存
+=rg --json= 的结果，再对同一个文件分批读取。
+
 要保存命中的文件名，给 =--grep=、=--rg-json= 或 =--git-changes= 加
 =--print-paths=。例如，先找出改动行中包含 FIXME 的文件，再只在这些文件内搜索 TODO。
 
@@ -558,6 +577,20 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 =:数字= 后缀。遇到缺失、越界等无效条目时整批取消，成功后用一次 =gU= 撤销导入。
 导入上限为 50,000 条，清单文件最多 8 MiB。去重后每个绝对路径的字节数加 64，
 合计须在 4 MiB 的标记历史预算内。
+
+多份清单可以叠加使用。例如先按 =review.txt= 替换原有标记，再只保留属于
+=frontend.txt= 的项，最后剔除已检查的路径。也可用寄存器 a 中的逐行路径。
+
+| 操作 | 从文件读取 | 从寄存器读取 |
+|-
+| 追加 | =:SimpleTreeMarkFile review.txt= | =:SimpleTreeMarkRegister a= |
+| 替换 | =:SimpleTreeMarkFile! review.txt= | =:SimpleTreeMarkRegister! a= |
+| 只保留两边共有的路径 | =:SimpleTreeMarkIntersectFile frontend.txt= | =:SimpleTreeMarkIntersectRegister a= |
+| 剔除指定路径 | =:SimpleTreeMarkSubtractFile done.txt= | =:SimpleTreeMarkSubtractRegister a= |
+
+按完整路径匹配，包括隐藏和折叠的标记。目录标记与子文件各自独立。
+有效清单与原标记没有交集时，求交集会清空标记。按 =gU= 恢复，按 =gR= 重做。
+每次操作新增和移除的路径合计需在同一个 4 MiB 撤销预算内。
 
 想限定查找范围时，先在文件树中标记文件，再按 =Space sM= 输入 Vim 正则。
 用 =:SimpleTreeGrepMarked! a.b= 可以按原文搜索。结果写入 quickfix，超过搜索
@@ -2396,6 +2429,25 @@ Git 树筛选读取树根下的磁盘状态，包含未跟踪文件，忽略未�
 长行预览只截取选区和附近的文字。样本合计超过 1 MiB 时省略实时预览，
 确认时仍会校验全部选区并在完整原文上编辑。
 
+*** 接着编辑上次的结果
+
+批量编辑后，在保存或继续修改文件前，按 =Space x.= 或运行 =:SimpleMultiReselect= 选中新文字。
+例如在 =甲,x10,x2= 和 =乙,x8,x1,x3= 两行中保留第一列，先对其余字段逐行
+自然排序，再给它们编号。
+
+#+begin_src vim
+:SimpleMultiSearch [^,]\+
+:SimpleMultiSlice line 2:
+:SimpleMultiSort line natural
+:SimpleMultiReselect
+:SimpleMultiTemplate {i:2}_{text}
+#+end_src
+
+结果为 =甲,01_x2,02_x10= 和 =乙,01_x1,02_x3,03_x8=。按一次 =u= 撤销编号，
+再按一次撤销排序。重选使用编辑后的字节位置，包括同批未变化的非空项。
+缓冲区版本变化（包括撤销、重做及写入已修改的文件）、文件身份改变或已有活动选区时，
+不会套用旧位置。若输出全为空，或选区边界会切开组合字符，也不会提供重选。
+
 *** 只重排选中的文字
 
 选中多个版本号后按 =Space xo= 打开重排动作面板，输入 =line natural=，
@@ -2973,6 +3025,11 @@ quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被�
 复核时用 =Tab= 移除一行，=F9= 清除当前文件的标记，=F10= 清空全部标记。
 清空后会停留在空列表，按 =F4= 或 =Esc= 回到原来的搜索位置。保留需要的行后，
 可直接用 =Ctrl-B= 转为多选，或用 =Ctrl-Q= 导出到 quickfix。
+
+误删标记时按 =Shift-F9= 撤销，按 =Shift-F10= 重做。=F9= 和 =F10= 的整组
+变更各算一步。在复核列表里清空全部标记后，仍可用撤销恢复原顺序。
+终端不传递组合键时，可在面板内运行 =:SimpleFinderMarkUndo= 和
+=:SimpleFinderMarkRedo=。这些操作只影响 Finder 标记，文件树仍用 =gU= 和 =gR=。
 
 在 =:SimpleFinderFiles= 中退格或重新输入刚才的查询时，后端可以直接恢复排名、
 高亮和命中数，中文和特殊匹配符也适用。至少有 2,000 个文件时，后端在同一份

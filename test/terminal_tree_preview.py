@@ -112,6 +112,32 @@ class TreePreview(unittest.TestCase):
             self.pty.send("gU")
             self.pty.wait(lambda s: not s["tree_marks"] and s["tree_redo"])
 
+    def test_tree_set_operations_include_collapsed_marks_and_undo_as_one_batch(self):
+        setup = SETUP + """
+let g:watch_tree_marks = 1
+call writefile(['cart.txt', 'nested/other.txt'], 'initial')
+call writefile(['checkout.txt', 'nested/other.txt'], 'update')
+call setreg('a', ['nested/other.txt'], 'V')
+"""
+        with self.pty.editor("forge", setup):
+            tree = self.open_tree()
+            folder = self.pty.state.parent / "src"
+            cart, bundle, nested = [str(folder / name) for name in ("cart.txt", "checkout.txt", "nested/other.txt")]
+
+            def marks(keys, *expected):
+                self.pty.send(keys)
+                result = self.pty.wait(lambda s: set(s["tree_marks"]) == set(expected))
+                self.assertEqual(result["origin"], tree["origin"])
+
+            marks(":SimpleTreeMarkFile initial\r", cart, nested)
+            marks(":SimpleTreeMarkFile! update\r", bundle, nested)
+            marks("gU", cart, nested)
+            marks("gR", bundle, nested)
+            marks(":SimpleTreeMarkIntersectFile initial\r", nested)
+            marks("gU", bundle, nested)
+            marks(":SimpleTreeMarkSubtractRegister a\r", bundle)
+            marks("gU", bundle, nested)
+
     def test_title_skips_binary_and_opens_only_selected_neighbor(self):
         with self.pty.editor("anvil", SETUP):
             (self.pty.state.parent / "src" / "cast.bin").write_bytes(b"\x00binary")

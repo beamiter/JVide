@@ -154,6 +154,8 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderLines	simplefinder.txt	/*:SimpleFinderLines*
 :SimpleFinderLoclist	simplefinder.txt	/*:SimpleFinderLoclist*
 :SimpleFinderLog	simplefinder.txt	/*:SimpleFinderLog*
+:SimpleFinderMarkRedo	simplefinder.txt	/*:SimpleFinderMarkRedo*
+:SimpleFinderMarkUndo	simplefinder.txt	/*:SimpleFinderMarkUndo*
 :SimpleFinderMarks	simplefinder.txt	/*:SimpleFinderMarks*
 :SimpleFinderQuickfix	simplefinder.txt	/*:SimpleFinderQuickfix*
 :SimpleFinderRecent	simplefinder.txt	/*:SimpleFinderRecent*
@@ -285,6 +287,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiPaste	simplemulti.txt	/*:SimpleMultiPaste*
 :SimpleMultiRemove	simplemulti.txt	/*:SimpleMultiRemove*
 :SimpleMultiReplace	simplemulti.txt	/*:SimpleMultiReplace*
+:SimpleMultiReselect	simplemulti.txt	/*:SimpleMultiReselect*
 :SimpleMultiReverse	simplemulti.txt	/*:SimpleMultiReverse*
 :SimpleMultiRotate	simplemulti.txt	/*:SimpleMultiRotate*
 :SimpleMultiSearch	simplemulti.txt	/*:SimpleMultiSearch*
@@ -357,9 +360,13 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeLog	simpletree.txt	/*:SimpleTreeLog*
 :SimpleTreeMarkClear	simpletree.txt	/*:SimpleTreeMarkClear*
 :SimpleTreeMarkFile	simpletree.txt	/*:SimpleTreeMarkFile*
+:SimpleTreeMarkIntersectFile	simpletree.txt	/*:SimpleTreeMarkIntersectFile*
+:SimpleTreeMarkIntersectRegister	simpletree.txt	/*:SimpleTreeMarkIntersectRegister*
 :SimpleTreeMarkQuickfix	simpletree.txt	/*:SimpleTreeMarkQuickfix*
 :SimpleTreeMarkRedo	simpletree.txt	/*:SimpleTreeMarkRedo*
 :SimpleTreeMarkRegister	simpletree.txt	/*:SimpleTreeMarkRegister*
+:SimpleTreeMarkSubtractFile	simpletree.txt	/*:SimpleTreeMarkSubtractFile*
+:SimpleTreeMarkSubtractRegister	simpletree.txt	/*:SimpleTreeMarkSubtractRegister*
 :SimpleTreeMarkUndo	simpletree.txt	/*:SimpleTreeMarkUndo*
 :SimpleTreeMarkVisible	simpletree.txt	/*:SimpleTreeMarkVisible*
 :SimpleTreeMarkedQuickfix	simpletree.txt	/*:SimpleTreeMarkedQuickfix*
@@ -851,6 +858,7 @@ jvide-daemon	jvide.txt	/*jvide-daemon*
 jvide-excerpts	jvide.txt	/*jvide-excerpts*
 jvide-git-batch	jvide.txt	/*jvide-git-batch*
 jvide-git-changes	jvide.txt	/*jvide-git-changes*
+jvide-per-file	jvide.txt	/*jvide-per-file*
 jvide-print-paths	jvide.txt	/*jvide-print-paths*
 jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
@@ -942,6 +950,7 @@ simplefinder-highlights	simplefinder.txt	/*simplefinder-highlights*
 simplefinder-intro	simplefinder.txt	/*simplefinder-intro*
 simplefinder-keys	simplefinder.txt	/*simplefinder-keys*
 simplefinder-mappings	simplefinder.txt	/*simplefinder-mappings*
+simplefinder-mark-history	simplefinder.txt	/*simplefinder-mark-history*
 simplefinder-plugs	simplefinder.txt	/*simplefinder-plugs*
 simplefinder-preview	simplefinder.txt	/*simplefinder-preview*
 simplefinder-remote	simplefinder.txt	/*simplefinder-remote*
