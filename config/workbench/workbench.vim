@@ -84,7 +84,16 @@ def TreePromptTarget(): list<any>
   if buf <= 0 || type(root) != v:t_string || empty(root)
     return []
   endif
-  return [buf, root, getbufvar(buf, 'changedtick')]
+  return [buf, root, call('simpletree#MarkPatternView', [])]
+enddef
+
+def PromptOrigin(tree_prompt: bool): list<any>
+  # Git decorations can redraw the tree while input() is active. The
+  # path/mark snapshot guards that view independently of its display.
+  if tree_prompt && &filetype ==# 'simpletree'
+    return [win_getid(), bufnr(), bufname()]
+  endif
+  return [win_getid(), bufnr(), bufname(), b:changedtick, line('.'), col('.')]
 enddef
 
 def CachedHunks(): bool
@@ -829,18 +838,18 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
       elseif has_key(entry, 'prompt')
         # Prompt values are data. In particular a Vim pattern can contain
         # quotes, command separators and backslashes. Never :execute it.
-        var origin = [win_getid(), bufnr(), bufname(), b:changedtick, line('.'), col('.')]
+        var tree_prompt = entry.handler ==# 'simpletree#MarkPattern'
+        var origin = PromptOrigin(tree_prompt)
         # A selection can change without changing text. SimpleMulti increments
         # the revision even if the user restores the same spans before Enter.
         var selection_prompt = entry.scope ==# 'selection-edit-text'
         var revision = get(b:, 'simplemulti_revision', 0)
-        var tree_prompt = entry.handler ==# 'simpletree#MarkPattern'
         var tree_target = tree_prompt ? TreePromptTarget() : []
         var value = input(entry.prompt .. ' ')
         if empty(value)
           return false
         endif
-        if origin !=# [win_getid(), bufnr(), bufname(), b:changedtick, line('.'), col('.')]
+        if origin !=# PromptOrigin(tree_prompt)
             || (selection_prompt && revision != get(b:, 'simplemulti_revision', 0))
             || empty(AvailableActions([entry]))
           throw '[JVide] 输入期间源文件或选区已变化，请重新执行'

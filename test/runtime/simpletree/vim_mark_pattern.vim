@@ -40,6 +40,7 @@ enddef
 
 execute 'edit ' .. fnameescape(A)
 const EDITOR = win_getid()
+assert_equal({}, simpletree#MarkPatternView())
 execute 'SimpleTree ' .. fnameescape(ROOT)
 const TREE = win_getid()
 simpletree#OnRevealActive(A)
@@ -61,6 +62,15 @@ const BEFORE = getqflist()
 setreg('"', 'unchanged')
 @/ = 'original search'
 
+# Ignore redraws, ordering and decorations, but report visible mark changes.
+const FILES = simpletree#MarkPatternView()
+assert_equal(sort([A, B, TOP]), sort(keys(FILES)))
+assert_equal([false, false, false], values(FILES))
+const TICK = getbufvar(winbufnr(TREE), 'changedtick')
+SimpleTreeSortReverse
+assert_true(getbufvar(winbufnr(TREE), 'changedtick') > TICK)
+assert_equal(FILES, simpletree#MarkPatternView())
+
 # API callers can have their own cwd/root. Reject even existing relative
 # paths, and accept explicitly named hidden files without revealing them.
 # A panel may temporarily squeeze the tree below its preferred width.
@@ -69,10 +79,16 @@ const WIDTHS = [winwidth(TREE), winwidth(EDITOR)]
 assert_notequal(g:simpletree_width, WIDTHS[0])
 assert_true(simpletree#MarkPaths(BASE))
 Check(BASE)
+assert_equal(FILES, simpletree#MarkPatternView())
 assert_equal(WIDTHS, [winwidth(TREE), winwidth(EDITOR)])
 const INPUT = [A, C, A]
 assert_true(simpletree#MarkPaths(INPUT, 'replace'))
 Check([A, C])
+var marks = simpletree#MarkPatternView()
+assert_true(marks[A])
+assert_false(FILES[A])
+marks[B] = true
+assert_false(simpletree#MarkPatternView()[B])
 SimpleTreeMarkUndo
 Check(BASE)
 SimpleTreeStats!
@@ -145,6 +161,7 @@ assert_equal(BEFORE, getqflist())
 assert_equal('unchanged', getreg('"'))
 assert_equal('original search', @/)
 tabnew
+assert_equal({}, simpletree#MarkPatternView())
 assert_false(simpletree#MarkPaths([A]))
 assert_false(simpletree#MarkPattern('.*'))
 tabclose
@@ -155,6 +172,7 @@ Check(BASE)
 SimpleTreeClearFilter
 win_gotoid(TREE)
 assert_equal(0, delete(GONE))
+assert_true(has_key(simpletree#MarkPatternView(), GONE), 'snapshot uses displayed rows only')
 SimpleTreeMarkPattern .*
 Check(BASE + [A, B, TOP])
 normal gU

@@ -144,6 +144,8 @@ writefile(['vim9script', 'export def SelectRanges(ranges: list<any>)', 'enddef',
 writefile(['vim9script', 'export def MarkedCount(): number',
   "  return get(g:, 'tree_marks', 1)", 'enddef',
   'export def GetRoot(): string', "  return get(g:, 'tree_root', '/project')", 'enddef',
+  'export def MarkPatternView(): dict<bool>',
+  "  return get(g:, 'tree_rows', {'a.txt': true})", 'enddef',
   'export def MarkPattern(pattern: string, unmark: bool = false): bool',
   '  g:mark_pattern = [pattern, unmark]', '  return true', 'enddef',
   'export def CanUndoMarks(): bool', "  return get(g:, 'undo_marks', false)", 'enddef',
@@ -402,7 +404,11 @@ assert_false(Has('tree_subtract_register'))
 VimrcAction simple_tree_filter_bookmarks
 assert_equal('bookmarks', g:filter_source)
 unlet g:tree_marks
-feedkeys(":VimrcAction simple_tree_unmark_pattern\<CR>test_\<CR>", 'xt')
+# An asynchronous Git status decoration changes text but no paths.
+autocmd CmdlineLeave * ++once call setline(1, 'M a.txt')
+feedkeys("test_\<CR>", 't')
+assert_true(g:VimrcWorkbenchAction('simple_tree_unmark_pattern'))
+assert_equal('M a.txt', getline(1))
 assert_equal(['test_', true], g:mark_pattern)
 VimrcAction simple_tree_mark_visible
 assert_equal('mark', g:mark_action)
@@ -413,16 +419,14 @@ assert_equal('git', g:filter_source)
 win_gotoid(edit_window)
 # A background refresh can change the visible files under the same root
 # without modifying the source buffer or moving focus.
-g:tree_buffer = winbufnr(tree_window)
-autocmd CmdlineLeave * ++once call setbufline(g:tree_buffer, 1, 'new row')
+autocmd CmdlineLeave * ++once g:tree_rows = {'a.txt': true, 'b.txt': true}
 feedkeys("changed\<CR>", 't')
 try
   g:VimrcWorkbenchAction('simple_tree_unmark_pattern')
   assert_report('a changed tree view during input must cancel unmarking')
 catch /输入期间文件树已变化/
 endtry
-assert_equal(['new row'], getbufline(g:tree_buffer, 1))
-unlet g:tree_buffer
+unlet g:tree_rows
 assert_equal(['test_', true], g:mark_pattern)
 VimrcAction simple_tree_yank_marked
 assert_equal('relative', g:mark_action)

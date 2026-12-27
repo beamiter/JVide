@@ -3130,6 +3130,25 @@ export def OnMarkSiblings()
   echo printf('[SimpleTree] %d marked', len(s_marked))
 enddef
 
+def VisibleFileRow(node: dict<any>): bool
+  return IsActionableNode(node) && !node.is_dir && !get(node, 'non_utf8', false)
+enddef
+
+# A prompt can outlive a Git update or a resort. Compare the visible
+# candidates and marks without probing disk or claiming a tab window.
+export def MarkPatternView(): dict<bool>
+  var snapshot: dict<bool> = {}
+  if !s_open || s_root ==# '' || s_bufnr <= 0 || bufwinid(s_bufnr) <= 0
+    return snapshot
+  endif
+  for node in s_line_index
+    if VisibleFileRow(node)
+      snapshot[node.path] = IsMarked(node.path)
+    endif
+  endfor
+  return snapshot
+enddef
+
 export def MarkVisible(invert: bool = false)
   if s_root ==# '' || !WinValid()
     echo '[SimpleTree] open the tree in this tab first'
@@ -3138,7 +3157,7 @@ export def MarkVisible(invert: bool = false)
   var parents: dict<bool> = {}
   var changed: list<string> = []
   for node in s_line_index
-    if !IsActionableNode(node) || node.is_dir || get(node, 'non_utf8', false)
+    if !VisibleFileRow(node)
       continue
     endif
     var marked = IsMarked(node.path)
@@ -3193,8 +3212,7 @@ export def MarkPattern(pattern: string, unmark: bool = false): bool
     # first so an error while matching a later path leaves no partial batch.
     match('', query)
     for node in s_line_index
-      if !IsActionableNode(node) || node.is_dir || get(node, 'non_utf8', false)
-          || IsMarked(node.path) != unmark
+      if !VisibleFileRow(node) || IsMarked(node.path) != unmark
         continue
       endif
       var path = WINDOWS_PATHS ? substitute(node.path, '\\', '/', 'g') : node.path
