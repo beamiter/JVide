@@ -1747,7 +1747,10 @@ enddef
 # Truncate a string to a maximum display width (handles wide/ambiguous glyphs),
 # appending an ellipsis when content is cut.
 def TruncDisplay(str: string, maxwidth: number): string
-  if strdisplaywidth(str) <= maxwidth
+  # Bound display measurement and split() to visible base characters.
+  # Retain combining marks even on the last visible glyph.
+  var head = strlen(str) > maxwidth ? strcharpart(str, 0, max([1, maxwidth]), true) : str
+  if strlen(head) == strlen(str) && strdisplaywidth(head) <= maxwidth
     return str
   endif
   if maxwidth <= 1
@@ -1756,7 +1759,7 @@ def TruncDisplay(str: string, maxwidth: number): string
   var budget = maxwidth - strwidth('…')
   var out = ''
   var cells = 0
-  for ch in split(str, '\zs')
+  for ch in split(head, '\zs')
     cells += strdisplaywidth(ch, cells)
     if cells > budget
       break
@@ -1901,10 +1904,15 @@ def PanelRender()
   endif
   s_scroll_off = scroll_off
 
+  # Reuse the rendered rows and clip offsets for highlighting. Formatting
+  # each result twice is particularly expensive for long source lines.
+  var clips: list<dict<number>> = []
   var display_count = 0
   var idx = scroll_off
   while display_count < max_items && idx < len(s_items)
-    add(lines, FormatItemLine(idx, width))
+    var clip: dict<number> = {}
+    add(lines, FormatItemLine(idx, width, clip))
+    add(clips, clip)
     display_count += 1
     idx += 1
   endwhile
@@ -1990,13 +1998,9 @@ def PanelRender()
     prop_remove({type: 'sf_match', bufnr: s_panel_bufnr, all: true})
   catch
   endtry
-  var pidx = scroll_off
-  var pcount = 0
-  while pcount < max_items && pidx < len(s_items)
-    AddItemProps(pidx)
-    pcount += 1
-    pidx += 1
-  endwhile
+  for i in range(len(clips))
+    AddItemProps(scroll_off + i, lines[i + 3], clips[i])
+  endfor
 
   SyncCursorLine()
   PreviewUpdate()
@@ -2084,16 +2088,22 @@ def GrepRow(marker: string, item: dict<any>, width: number, clip: dict<number>):
   var start = get(item, 'col', 0) - 1 + offset
   var stop = get(item, 'col_end', 0) - 1 + offset
   if start >= 0 && start < strlen(text) && stop > start
-      && strdisplaywidth(prefix .. strpart(text, 0, stop)) > width - 1
+      && ((stop > width && strlen(strcharpart(text, 0, width, true)) < stop)
+        || strdisplaywidth(prefix .. strpart(text, 0, stop)) > width - 1)
     if strdisplaywidth(path) > width / 3
       prefix = marker .. TruncDisplay(path, width / 3) .. tail
     endif
     var room = width - strdisplaywidth(prefix .. '……')
     var hit = strpart(text, start, stop - start)
     var keep = max([0, min([room / 3, room - strdisplaywidth(hit)])])
-    var index = charidx(text, start)
-    if index > keep || strdisplaywidth(strpart(text, 0, start)) > keep
-      var before = strcharpart(text, max([0, index - keep]), min([index, keep]), true)
+    # Slice a printable ASCII suffix without walking the entire line.
+    # Fall back for combining marks and partial multibyte starts too.
+    var before = strpart(text, max([0, start - keep]), min([keep, start]))
+    if strchars(before, true) != strlen(before) || before =~# '\m[^ -~]'
+      var index = charidx(text, start)
+      before = strcharpart(text, max([0, index - keep]), min([index, keep]), true)
+    endif
+    if strlen(before) < start || strdisplaywidth(before) > keep
       var lead = strdisplaywidth(prefix .. '…')
       while !empty(before) && strdisplaywidth(before, lead) > keep
         before = strcharpart(before, 1, strlen(before), true)
@@ -2113,7 +2123,7 @@ def GrepRow(marker: string, item: dict<any>, width: number, clip: dict<number>):
   return line
 enddef
 
-def FormatItemLine(idx: number, width: number, clip: dict<number> = {}): string
+def FormatItemLine(idx: number, width: number, clip: dict<number>): string
   var item = s_items[idx]
   var marker = ItemMarker(idx)
   var line = ''
@@ -2148,13 +2158,11 @@ def DisplaySpans(item: dict<any>): list<any>
 enddef
 
 # Add match-highlight text properties for one visible item row.
-def AddItemProps(idx: number)
+def AddItemProps(idx: number, line: string, clip: dict<number>)
   if idx < s_scroll_off || s_panel_bufnr < 0
     return
   endif
   var bufline = idx - s_scroll_off + 4
-  var clip: dict<number> = {}
-  var line = FormatItemLine(idx, s_eff_width, clip)
   var item = s_items[idx]
   try
     if s_mode ==# 'grep' || s_mode ==# 'igrep' || s_mode ==# 'symbols'
@@ -2240,30 +2248,21 @@ def PanelMoveCursor(old_idx: number, new_idx: number, redraw_footer: bool)
   var new_bufline = new_idx - s_scroll_off + 4
 
   setbufvar(s_panel_bufnr, '&modifiable', 1)
-  if old_idx >= 0 && old_idx < len(s_items)
-    var old_line = FormatItemLine(old_idx, width)
-    setbufline(s_panel_bufnr, old_bufline, old_line)
-    # Keep the paste-diff reference in sync one row at a time rather than
-    # reading the whole buffer back.
-    if old_bufline - 1 < len(s_panel_snapshot)
-      s_panel_snapshot[old_bufline - 1] = old_line
+  for [idx, bufline] in [[old_idx, old_bufline], [new_idx, new_bufline]]
+    if idx < 0 || idx >= len(s_items)
+      continue
     endif
-  endif
-  if new_idx >= 0 && new_idx < len(s_items)
-    var new_line = FormatItemLine(new_idx, width)
-    setbufline(s_panel_bufnr, new_bufline, new_line)
-    if new_bufline - 1 < len(s_panel_snapshot)
-      s_panel_snapshot[new_bufline - 1] = new_line
+    var clip: dict<number> = {}
+    var line = FormatItemLine(idx, width, clip)
+    setbufline(s_panel_bufnr, bufline, line)
+    # Keep the paste-diff reference in sync one row at a time.
+    if bufline - 1 < len(s_panel_snapshot)
+      s_panel_snapshot[bufline - 1] = line
     endif
-  endif
+    AddItemProps(idx, line, clip)
+  endfor
   s_panel_tick = getbufvar(s_panel_bufnr, 'changedtick')
   setbufvar(s_panel_bufnr, '&modified', 0)
-  if old_idx >= 0 && old_idx < len(s_items)
-    AddItemProps(old_idx)
-  endif
-  if new_idx >= 0 && new_idx < len(s_items)
-    AddItemProps(new_idx)
-  endif
   SyncCursorLine()
   PreviewUpdate()
 enddef
@@ -4893,6 +4892,7 @@ def SendGrepRequest(pattern: string, may_start: bool = true)
     # predates streaming on its single-reply path instead of relying on it to
     # ignore a field it has never heard of.
     stream: simplefinder#core#HasCap('stream'),
+    extended_lines: simplefinder#core#HasCap('extended_lines'),
     file_cache: RequestFileCache(),
     threads: RequestThreads(),
   })

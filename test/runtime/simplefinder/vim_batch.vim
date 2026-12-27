@@ -223,14 +223,18 @@ try
     SimpleMultiClear
   endif
 
-  " Clip only the panel. Each hit is past column 38, the second beyond
-  " byte 512. A tab must not displace a real ellipsis in the third hit.
+  " Each hit is past column 38. The second needs an extended source line,
+  " the fourth is navigation-only. Tabs must not displace a real ellipsis.
   let s:prefixes = [repeat('中', 32), repeat('🙂', 180), repeat('x', 64) .. "\t"]
-  let s:hits = ['hit', 'hit', 'quoted_IDENTIFIER…']
+  call add(s:prefixes, repeat('x', 4094))
+  let s:hits = ['hit', 'hit', 'quoted_IDENTIFIER…', 'hit']
   call writefile(map(copy(s:prefixes), {i, text -> text .. s:hits[i] .. "\r"}), 'b.txt')
   let g:simplefinder_regex = 1
   call s:Search('(hit|quoted_IDENTIFIER…)$')
-  for s:n in [4, 5, 6]
+  " Change the active marker's byte length without repainting all rows.
+  call feedkeys("\<C-j>", 'xt')
+  call assert_equal(5, line('.'))
+  for s:n in [4, 5, 6, 7]
     let s:props = filter(prop_list(s:n), {_, p -> p.type ==# 'sf_match'})
     call assert_equal(1, len(s:props), getline(s:n))
     call assert_equal(s:hits[s:n - 4], strpart(getline(s:n), s:props[0].col - 1, s:props[0].length))
@@ -238,9 +242,47 @@ try
   call feedkeys("\<C-q>", 'xt')
   cclose
   let s:results = getqflist()
-  call assert_equal([97, 721, 66], map(copy(s:results), {_, item -> item.col}))
+  call assert_equal([97, 721, 66, 4095], map(copy(s:results), {_, item -> item.col}))
   call assert_equal([[96, 99]], s:results[0].user_data.matches)
-  call assert_false(has_key(s:results[1], 'user_data'))
+  call assert_equal([[720, 723]], s:results[1].user_data.matches)
+  call assert_equal(s:prefixes[1] .. 'hit', s:results[1].text)
+  call assert_false(has_key(s:results[3], 'user_data'))
+
+  " An early hit and one outside the panel belong to one source line.
+  " Both must round-trip to the owner's list, even with a CRLF terminator.
+  let s:middle = repeat('中', 1362)
+  let s:long = 'token' .. s:middle .. 'token'
+  call assert_equal(4096, strlen(s:long))
+  call writefile([s:long .. "\r"], 'b.txt')
+  edit! b.txt
+  call s:Search('token')
+  call feedkeys("\<C-l>", 'xt')
+  lclose
+  let s:item = getloclist(0)[0]
+  call assert_equal(s:long, s:item.text)
+  call assert_equal([[0, 5], [4091, 4096]], s:item.user_data.matches)
+  if s:real
+    SimpleMultiFromQuickfix!
+    call assert_equal([[1, 1, 5], [1, 4092, 5]], s:Positions())
+    SimpleMultiClear
+  endif
+  call s:Search('token')
+  call feedkeys("\<C-b>", 'xt')
+  call assert_equal([[1, 1, 5], [1, 4092, 5]], s:Positions())
+  if s:real
+    SimpleMultiReplace ok
+    call assert_equal('ok' .. s:middle .. 'ok', getline(1))
+    silent undo
+    call assert_equal(s:long, getline(1))
+    SimpleMultiClear
+  endif
+  " Refuse a stale hidden region even if the hits and their columns agree.
+  call s:Search('token')
+  call setbufline(bufnr('b.txt'), 1, strpart(s:long, 0, 2000) .. '文' .. strpart(s:long, 2003))
+  call feedkeys("\<C-b>", 'xt')
+  call assert_equal('SimpleFinder', bufname(), 'a changed hidden region prevents the selection')
+  call assert_equal([], s:Positions())
+  call feedkeys("\<Esc>", 'xt')
 catch
   call assert_report(v:throwpoint .. ' ' .. v:exception)
 finally

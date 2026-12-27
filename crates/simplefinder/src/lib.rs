@@ -84,6 +84,9 @@ enum Request {
         /// at most CACHE_TTL_SECS old — keeps walking for every request.
         #[serde(default)]
         file_cache: bool,
+        /// Opt in to bounded, complete long lines for selection and export.
+        #[serde(default)]
+        extended_lines: bool,
         #[serde(default)]
         threads: usize,
     },
@@ -174,6 +177,7 @@ fn capabilities() -> BTreeMap<&'static str, bool> {
         ("path_globs", true),
         ("stream", true),
         ("grep_cache", true),
+        ("extended_lines", true),
         ("invalidate_files", true),
     ])
 }
@@ -211,6 +215,11 @@ struct GrepItem {
 
 /// Cap stored line length so minified/generated files don't flood the UI.
 const MAX_LINE_BYTES: usize = 512;
+// Preserve the 512-byte excerpt for older clients and oversized rows.
+// At most 1 MiB of longer source lines may enter a single response.
+const MAX_EDIT_BYTES: usize = 4096;
+const MAX_LONG_ROWS: usize = 256;
+
 // Keep a dense regex from expanding every byte of 5,000 rows into a JSON
 // array. Navigation still works when a line is too dense for a batch edit.
 const MAX_SPANS_PER_LINE: usize = 64;
@@ -250,8 +259,21 @@ fn grep_line(line: &str, start: usize, end: usize) -> (String, Option<usize>) {
 }
 
 impl GrepItem {
-    fn fill_spans(&mut self, matcher: &grep_regex::RegexMatcher) {
-        if self.truncated || self.col >= self.col_end {
+    fn fill_spans(&mut self, matcher: &grep_regex::RegexMatcher, long_rows: &mut usize) {
+        if self.truncated {
+            return;
+        }
+        // Apply the global budget in sorted order so worker scheduling
+        // never decides which rows can be selected.
+        if self.text.len() > MAX_LINE_BYTES {
+            if *long_rows == MAX_LONG_ROWS {
+                (self.text, self.skipped) = grep_line(&self.text, self.col - 1, self.col_end - 1);
+                self.truncated = true;
+                return;
+            }
+            *long_rows += 1;
+        }
+        if self.col >= self.col_end {
             return;
         }
         let mut spans = Vec::new();
@@ -810,6 +832,7 @@ struct GrepOptions {
     /// the walk *cheaper*: nothing consumes the list on that path, so building
     /// one is pure overhead the option exists to avoid.
     file_cache: bool,
+    extended_lines: bool,
     /// 0 means one worker per core; see worker_threads().
     threads: usize,
 }
@@ -891,6 +914,7 @@ struct GrepScan {
     stream: Option<GrepSink>,
     max_results: usize,
     ceiling: usize,
+    extended_lines: bool,
 }
 
 // Expressions with text anchors (\A, \z) or explicit line breaks cannot
@@ -935,6 +959,7 @@ impl GrepScan {
         matcher: grep_regex::RegexMatcher,
         max_results: usize,
         ceiling: usize,
+        extended_lines: bool,
         stream: Option<GrepSink>,
     ) -> Self {
         GrepScan {
@@ -954,6 +979,7 @@ impl GrepScan {
             stream,
             max_results,
             ceiling,
+            extended_lines,
         }
     }
 
@@ -1007,6 +1033,7 @@ impl GrepScan {
         let mut local_items: Vec<GrepItem> = Vec::new();
         let mut local_total: usize = 0;
         let mut keep = self.max_results;
+        let mut long_rows = 0;
         let sink = UTF8(|lnum, line: &str| {
             local_total += 1;
             // Check once, on the first match. Files with no matches
@@ -1033,7 +1060,18 @@ impl GrepScan {
                     .flatten()
                     .map(|m| (m.start() + 1, m.end() + 1))
                     .unwrap_or((1, 1));
-                let (text, skipped) = grep_line(line, col - 1, col_end - 1);
+                // Later long lines in this file cannot win a slot in
+                // the global prefix. Bound each worker's temporary list too.
+                let extended = self.extended_lines
+                    && line.len() > MAX_LINE_BYTES
+                    && line.len() <= MAX_EDIT_BYTES
+                    && long_rows < MAX_LONG_ROWS;
+                let (text, skipped) = if extended {
+                    long_rows += 1;
+                    (line.to_owned(), None)
+                } else {
+                    grep_line(line, col - 1, col_end - 1)
+                };
                 local_items.push(GrepItem {
                     path: rel.to_string(),
                     lnum: lnum as usize,
@@ -1042,7 +1080,7 @@ impl GrepScan {
                     text,
                     skipped,
                     spans: Vec::new(),
-                    truncated: line.len() > MAX_LINE_BYTES,
+                    truncated: !extended && line.len() > MAX_LINE_BYTES,
                 });
             }
             // One pathological file must not outrun the global ceiling on
@@ -1096,11 +1134,12 @@ impl GrepScan {
             }
         };
         if let Some(mut items) = snapshot {
+            let mut long_rows = 0;
             for item in &mut items {
                 if token.is_cancelled() {
                     return;
                 }
-                item.fill_spans(matcher);
+                item.fill_spans(matcher, &mut long_rows);
             }
             sink(
                 items,
@@ -1120,11 +1159,12 @@ impl GrepScan {
         // Only enumerate matches on retained rows, outside the heap lock.
         // Counting a broad query across a large tree stays one hit per line.
         let mut items = heap.into_sorted_vec();
+        let mut long_rows = 0;
         for item in &mut items {
             if token.is_cancelled() {
                 return GrepOutcome::default();
             }
-            item.fill_spans(&self.matcher);
+            item.fill_spans(&self.matcher, &mut long_rows);
         }
         GrepOutcome {
             items,
@@ -1177,9 +1217,10 @@ fn grep_by_list_in_order(
     files: &[String],
     max_results: usize,
     ceiling: usize,
+    extended_lines: bool,
     token: &CancellationToken,
 ) -> GrepOutcome {
-    let scan = GrepScan::new(matcher, max_results, ceiling, None);
+    let scan = GrepScan::new(matcher, max_results, ceiling, extended_lines, None);
     let matcher = scan.matcher_for_worker();
     let mut searcher = new_searcher();
     for rel in files {
@@ -1253,7 +1294,13 @@ fn handle_grep_at(
     let ceiling = max_results
         .saturating_mul(GREP_SCAN_CEILING_FACTOR)
         .max(GREP_SCAN_CEILING_MIN);
-    let scan = GrepScan::new(matcher, max_results, ceiling, stream);
+    let scan = GrepScan::new(
+        matcher,
+        max_results,
+        ceiling,
+        options.extended_lines,
+        stream,
+    );
 
     let mut walked = if let Some(files) = &cached {
         grep_by_list(&scan, root_path, files, options.threads, token);
@@ -1308,6 +1355,7 @@ fn handle_grep_at(
                 files,
                 max_results,
                 ceiling,
+                options.extended_lines,
                 token,
             ));
         }
@@ -1730,6 +1778,7 @@ where
                 exclude_globs,
                 stream,
                 file_cache: use_file_cache,
+                extended_lines,
                 threads,
             } => {
                 let tx = out_tx.clone();
@@ -1816,6 +1865,7 @@ where
                                 include_globs,
                                 exclude_globs,
                                 file_cache: use_file_cache,
+                                extended_lines,
                                 threads,
                             },
                             cached,
@@ -1973,6 +2023,7 @@ mod tests {
             "the handshake the Vim side gates its features on"
         );
         assert_eq!(event["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(event["capabilities"]["extended_lines"], true);
     }
 
     #[tokio::test]
@@ -2263,6 +2314,7 @@ mod tests {
                 grep_regex::RegexMatcher::new("partial$").unwrap(),
                 1,
                 10,
+                false,
                 None,
             );
             let token = CancellationToken::new();
@@ -2335,6 +2387,7 @@ mod tests {
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
                 file_cache: true,
+                extended_lines: false,
                 threads: 0,
             },
             None,
@@ -2354,6 +2407,7 @@ mod tests {
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
                 file_cache: true,
+                extended_lines: false,
                 threads: 0,
             },
             None,
@@ -2388,6 +2442,7 @@ mod tests {
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
                 file_cache: true,
+                extended_lines: false,
                 threads: 0,
             },
             None,
@@ -2405,6 +2460,89 @@ mod tests {
         assert_eq!(items.items[0].col, 601);
         assert_eq!(items.items[0].col_end, 607);
         assert_eq!(items.items[0].skipped, Some(long.len() - MAX_LINE_BYTES));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_lines_keep_all_hits_and_reject_partial_ranges() {
+        let root = temp_project();
+        let line = format!("hit{}hit", "x".repeat(MAX_EDIT_BYTES - 6));
+        let dense = format!(
+            "{}{}",
+            "hit".repeat(MAX_SPANS_PER_LINE + 1),
+            "x".repeat(600)
+        );
+        fs::write(root.join("a"), format!("{line}\r\n{line}!\r\n{dense}")).unwrap();
+        let mut options = grep_options(10);
+        options.extended_lines = true;
+        let result = handle_grep_sync(
+            root.to_str().unwrap(),
+            "hit",
+            options,
+            None,
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let items = result.items;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].text, line);
+        assert_eq!(items[0].spans, [[1, 4], [4094, 4097]]);
+        assert!(items[1].truncated);
+        assert!(items[1].text.starts_with("hit"));
+        assert!(
+            items[1].spans.is_empty(),
+            "the second hit is outside the excerpt"
+        );
+        assert!(
+            items[2].spans.is_empty(),
+            "never export a subset of a dense row"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extended_line_budget_is_shared_in_path_order() {
+        let root = temp_project();
+        let line = format!("{}hit", "x".repeat(MAX_LINE_BYTES - 2));
+        fs::write(root.join("a"), format!("{line}\n")).unwrap();
+        fs::write(
+            root.join("z"),
+            format!("{}hit\n", format!("{line}\n").repeat(MAX_LONG_ROWS + 1)),
+        )
+        .unwrap();
+        // A later path arrives first. The first long line over budget
+        // should degrade just like a line clipped before entering the heap.
+        let pattern = grep_regex::RegexMatcher::new("hit").unwrap();
+        let scan = GrepScan::new(pattern, MAX_LONG_ROWS + 3, 1000, true, None);
+        let token = CancellationToken::new();
+        for path in ["z", "a"] {
+            scan.visit(
+                &mut new_searcher(),
+                &scan.matcher,
+                &root.join(path),
+                path,
+                &token,
+            );
+        }
+        let items = scan.finish(&token, None).items;
+        assert_eq!(items.len(), MAX_LONG_ROWS + 3);
+        assert_eq!(items[0].path, "a");
+        assert!(
+            items[..MAX_LONG_ROWS]
+                .iter()
+                .all(|item| item.text == line && item.spans.len() == 1)
+        );
+        for item in &items[MAX_LONG_ROWS..MAX_LONG_ROWS + 2] {
+            assert!(item.truncated && item.spans.is_empty());
+            assert_eq!(item.skipped, Some(1));
+            assert!(item.text.ends_with("hit"));
+        }
+        assert_eq!(
+            items.last().unwrap().spans,
+            [[1, 4]],
+            "short lines are independent"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2522,6 +2660,7 @@ mod tests {
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
                 file_cache: true,
+                extended_lines: false,
                 threads: 0,
             },
             None,
@@ -2561,6 +2700,7 @@ mod tests {
                 include_globs: Vec::new(),
                 exclude_globs: Vec::new(),
                 file_cache: true,
+                extended_lines: false,
                 threads: 0,
             },
             None,
@@ -2630,6 +2770,7 @@ mod tests {
                     include_globs: Vec::new(),
                     exclude_globs: Vec::new(),
                     file_cache: true,
+                    extended_lines: false,
                     threads: 0,
                 },
                 None,
@@ -2687,7 +2828,7 @@ mod tests {
             tx.send((items, total, exact)).unwrap();
         });
         let matcher = grep_regex::RegexMatcher::new("hit").unwrap();
-        let scan = GrepScan::new(matcher, 2, 1000, Some(sink));
+        let scan = GrepScan::new(matcher, 2, 1000, false, Some(sink));
         let matcher = scan.matcher_for_worker();
         let mut searcher = new_searcher();
         let token = CancellationToken::new();
@@ -2813,6 +2954,7 @@ mod tests {
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
             file_cache: true,
+            extended_lines: false,
             threads: 0,
         }
     }
@@ -3169,6 +3311,7 @@ mod tests {
                 include_globs: include,
                 exclude_globs: exclude,
                 file_cache: true,
+                extended_lines: false,
                 threads: 0,
             },
             None,
