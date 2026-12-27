@@ -195,9 +195,12 @@ struct GrepItem {
     path: String,
     lnum: usize,
     col: usize,
-    /// 1-based exclusive byte offset of the match end within `text`.
+    /// 1-based exclusive byte offset in the original line, even if clipped.
     col_end: usize,
     text: String,
+    /// Original bytes omitted before a leading ellipsis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<usize>,
     /// Omitted for incomplete lines and for non-editable matches. A consumer
     /// must never treat one legacy (col, col_end) as all hits on the line.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -212,17 +215,38 @@ const MAX_LINE_BYTES: usize = 512;
 // array. Navigation still works when a line is too dense for a batch edit.
 const MAX_SPANS_PER_LINE: usize = 64;
 
-fn grep_line(line: &str) -> (&str, bool) {
-    let trimmed = line.strip_suffix('\n').unwrap_or(line);
-    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-    if trimmed.len() <= MAX_LINE_BYTES {
-        return (trimmed, false);
+fn grep_line(line: &str, start: usize, end: usize) -> (String, Option<usize>) {
+    if line.len() <= MAX_LINE_BYTES {
+        return (line.to_owned(), None);
     }
-    let mut end = MAX_LINE_BYTES;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
+    // Keep short matches whole and center the excerpt around them. A
+    // match larger than the budget still needs its beginning visible.
+    let mut left = if end <= MAX_LINE_BYTES {
+        0
+    } else {
+        let context = MAX_LINE_BYTES.saturating_sub(end - start) / 2;
+        start
+            .saturating_sub(context)
+            .min(line.len() - MAX_LINE_BYTES)
+    };
+    // Round toward the hit first. Rounding back at the start of a
+    // trailing window could otherwise discard the line's last glyph.
+    while left < start && !line.is_char_boundary(left) {
+        left += 1;
     }
-    (&trimmed[..end], true)
+    while !line.is_char_boundary(left) {
+        left -= 1;
+    }
+    let mut right = (left + MAX_LINE_BYTES).min(line.len());
+    while !line.is_char_boundary(right) {
+        right -= 1;
+    }
+    let before = if left > 0 { "…" } else { "" };
+    let after = if right < line.len() { "…" } else { "" };
+    (
+        format!("{before}{}{after}", &line[left..right]),
+        (left > 0).then_some(left),
+    )
 }
 
 impl GrepItem {
@@ -869,6 +893,24 @@ struct GrepScan {
     ceiling: usize,
 }
 
+// Expressions with text anchors (\A, \z) or explicit line breaks cannot
+// use grep's fast line matcher. In CRLF mode the slow searcher removes
+// exactly "\r\n", leaving a lone LF on Unix lines in mixed files.
+struct LogicalLine<'a>(&'a grep_regex::RegexMatcher);
+
+impl Matcher for LogicalLine<'_> {
+    type Captures = grep_matcher::NoCaptures;
+    type Error = grep_matcher::NoError;
+
+    fn find_at(&self, line: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, Self::Error> {
+        self.0.find_at(line.strip_suffix(b"\n").unwrap_or(line), at)
+    }
+
+    fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
+        Ok(grep_matcher::NoCaptures::new())
+    }
+}
+
 /// A sparse or absent match can leave the sink silent for an entire file.
 /// Check between reads too, including when another worker hits the ceiling.
 struct GrepReader<'a, R> {
@@ -965,49 +1007,53 @@ impl GrepScan {
         let mut local_items: Vec<GrepItem> = Vec::new();
         let mut local_total: usize = 0;
         let mut keep = self.max_results;
-        let _ = searcher.search_reader(
-            matcher,
-            reader,
-            UTF8(|lnum, line| {
-                local_total += 1;
-                // Check once, on the first match. Files with no matches
-                // never touch the heap, and count-only hits avoid a second
-                // regex search, line clipping and path/text allocations.
-                if local_total == 1 && !self.may_place(rel) {
-                    keep = 0;
-                }
-                // Matches arrive in ascending line order within one file, so
-                // its first `max_results` are the only ones that can survive
-                // the global ordering; the rest are only counted.  Reading on
-                // past that point is what makes `total` honest, and the file
-                // is open either way.
-                if local_items.len() < keep {
-                    let (col, col_end) = matcher
-                        .find(line.as_bytes())
-                        .ok()
-                        .flatten()
-                        .map(|m| (m.start() + 1, m.end() + 1))
-                        .unwrap_or((1, 1));
-                    let (content, truncated) = grep_line(line);
-                    local_items.push(GrepItem {
-                        path: rel.to_string(),
-                        lnum: lnum as usize,
-                        col,
-                        col_end,
-                        text: if truncated {
-                            format!("{content}…")
-                        } else {
-                            content.to_owned()
-                        },
-                        spans: Vec::new(),
-                        truncated,
-                    });
-                }
-                // One pathological file must not outrun the global ceiling on
-                // its own, so bound this scan too.
-                Ok(local_total < self.ceiling && self.running(token))
-            }),
-        );
+        let sink = UTF8(|lnum, line: &str| {
+            local_total += 1;
+            // Check once, on the first match. Files with no matches
+            // never touch the heap, and count-only hits avoid a second
+            // regex search, line clipping and path/text allocations.
+            if local_total == 1 && !self.may_place(rel) {
+                keep = 0;
+            }
+            // Matches arrive in ascending line order within one file, so
+            // its first `max_results` are the only ones that can survive
+            // the global ordering; the rest are only counted.  Reading on
+            // past that point is what makes `total` honest, and the file
+            // is open either way.
+            if local_items.len() < keep {
+                // The searcher passes the terminator to its sink. Use
+                // the same logical line for anchors, columns and spans.
+                let line = line
+                    .strip_suffix("\r\n")
+                    .or_else(|| line.strip_suffix('\n'))
+                    .unwrap_or(line);
+                let (col, col_end) = matcher
+                    .find(line.as_bytes())
+                    .ok()
+                    .flatten()
+                    .map(|m| (m.start() + 1, m.end() + 1))
+                    .unwrap_or((1, 1));
+                let (text, skipped) = grep_line(line, col - 1, col_end - 1);
+                local_items.push(GrepItem {
+                    path: rel.to_string(),
+                    lnum: lnum as usize,
+                    col,
+                    col_end,
+                    text,
+                    skipped,
+                    spans: Vec::new(),
+                    truncated: line.len() > MAX_LINE_BYTES,
+                });
+            }
+            // One pathological file must not outrun the global ceiling on
+            // its own, so bound this scan too.
+            Ok(local_total < self.ceiling && self.running(token))
+        });
+        if matcher.line_terminator().is_some() {
+            let _ = searcher.search_reader(matcher, reader, sink);
+        } else {
+            let _ = searcher.search_reader(LogicalLine(matcher), reader, sink);
+        }
 
         if local_total == 0 || token.is_cancelled() {
             return;
@@ -1147,6 +1193,7 @@ fn grep_by_list_in_order(
 
 fn new_searcher() -> grep_searcher::Searcher {
     SearcherBuilder::new()
+        .line_terminator(grep_matcher::LineTerminator::crlf())
         .binary_detection(BinaryDetection::quit(b'\x00'))
         .build()
 }
@@ -1183,9 +1230,23 @@ fn handle_grep_at(
     } else {
         regex_syntax::escape(pattern)
     };
-    let matcher = grep_regex::RegexMatcherBuilder::new()
+    let mut builder = grep_regex::RegexMatcherBuilder::new();
+    builder
         .case_insensitive(options.ignore_case)
+        // Compile line anchors for both LF and CRLF. Guarantee that the
+        // matcher cannot cross LF so grep can skip non-candidate lines.
+        .multi_line(true)
+        .crlf(true);
+    let matcher = builder
         .build(&expression)
+        .or_else(|error| match error.kind() {
+            // An explicit LF (e.g. one branch of an alternation) still
+            // works with the original line-at-a-time search strategy.
+            grep_regex::ErrorKind::NotAllowed(_) => {
+                builder.line_terminator(None).build(&expression)
+            }
+            _ => Err(error),
+        })
         .map_err(|e| e.to_string())?;
 
     let max_results = options.max.max(1);
@@ -2339,7 +2400,56 @@ mod tests {
         assert_eq!(items.items[0].path, "long.txt");
         assert!(items.items[0].spans.is_empty());
         assert!(items.items[0].text.len() <= MAX_LINE_BYTES + '…'.len_utf8());
-        assert!(items.items[0].text.ends_with('…'));
+        assert!(items.items[0].text.starts_with('…'));
+        assert!(items.items[0].text.ends_with("needle"));
+        assert_eq!(items.items[0].col, 601);
+        assert_eq!(items.items[0].col_end, 607);
+        assert_eq!(items.items[0].skipped, Some(long.len() - MAX_LINE_BYTES));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipped_grep_rows_keep_the_match_on_utf8_boundaries() {
+        let line = format!("{}命中{}", "🙂".repeat(200), "好".repeat(200));
+        for (start, end) in [(0, 4), (800, 806), (line.len() - 3, line.len())] {
+            let (text, skipped) = grep_line(&line, start, end);
+            let at = start - skipped.unwrap_or(0) + skipped.map_or(0, |_| '…'.len_utf8());
+            assert_eq!(&text[at..at + end - start], &line[start..end]);
+            assert!(text.len() <= MAX_LINE_BYTES + 2 * '…'.len_utf8());
+        }
+    }
+
+    #[test]
+    fn anchored_grep_reports_original_columns_for_lf_crlf_and_unterminated_lines() {
+        let root = temp_project();
+        fs::write(root.join("source.txt"), "中hit\nhit\r\nno\n🙂hit\r\nxhit").unwrap();
+        let run = |pattern, cached| {
+            let mut options = grep_options(10);
+            options.is_regex = true;
+            handle_grep_sync(
+                root.to_str().unwrap(),
+                pattern,
+                options,
+                cached,
+                None,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        };
+        let result = run("hit$", None);
+        assert_eq!(result.total, 4);
+        for (item, (row, col)) in result.items.iter().zip([(1, 4), (2, 1), (4, 5), (5, 2)]) {
+            assert_eq!((item.lnum, item.col, item.col_end), (row, col, col + 3));
+            assert_eq!(item.spans, [[col, col + 3]]);
+            assert_eq!(&item.text[col - 1..col + 2], "hit");
+            assert!(item.skipped.is_none());
+        }
+        let exact = run("^hit$", Some(Arc::new(vec!["source.txt".to_owned()])));
+        assert_eq!(exact.items, result.items[1..2]);
+        assert_eq!(run("hit\\nno", None).total, 0);
+        assert_eq!(run("hit\\z", None).total, 4);
+        assert_eq!(run("hit\\r", None).total, 0);
+        assert_eq!(run("hit\\s$", None).total, 0);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -25,9 +25,9 @@ else
 endif
 runtime plugin/simplefinder.vim
 
-function! s:Search() abort
+function! s:Search(...) abort
   let g:received = []
-  SimpleFinderIGrep hit
+  execute 'SimpleFinderIGrep ' .. get(a:, 1, 'hit')
   for i in range(300)
     if getline(1) =~# 'results\?\>' && getline(1) !~# 'searching'
       return
@@ -222,6 +222,25 @@ try
     call assert_equal([[1, 8, 3], [1, 12, 3], [3, 1, 3]], s:Positions())
     SimpleMultiClear
   endif
+
+  " Clip only the panel. Each hit is past column 38, the second beyond
+  " byte 512. A tab must not displace a real ellipsis in the third hit.
+  let s:prefixes = [repeat('中', 32), repeat('🙂', 180), repeat('x', 64) .. "\t"]
+  let s:hits = ['hit', 'hit', 'quoted_IDENTIFIER…']
+  call writefile(map(copy(s:prefixes), {i, text -> text .. s:hits[i] .. "\r"}), 'b.txt')
+  let g:simplefinder_regex = 1
+  call s:Search('(hit|quoted_IDENTIFIER…)$')
+  for s:n in [4, 5, 6]
+    let s:props = filter(prop_list(s:n), {_, p -> p.type ==# 'sf_match'})
+    call assert_equal(1, len(s:props), getline(s:n))
+    call assert_equal(s:hits[s:n - 4], strpart(getline(s:n), s:props[0].col - 1, s:props[0].length))
+  endfor
+  call feedkeys("\<C-q>", 'xt')
+  cclose
+  let s:results = getqflist()
+  call assert_equal([97, 721, 66], map(copy(s:results), {_, item -> item.col}))
+  call assert_equal([[96, 99]], s:results[0].user_data.matches)
+  call assert_false(has_key(s:results[1], 'user_data'))
 catch
   call assert_report(v:throwpoint .. ' ' .. v:exception)
 finally

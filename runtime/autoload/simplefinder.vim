@@ -1109,6 +1109,7 @@ def OnGrepResult(ev: dict<any>)
       lnum: CoerceNumber(get(item, 'lnum', 0), 0),
       col: CoerceNumber(get(item, 'col', 0), 0),
       col_end: CoerceNumber(get(item, 'col_end', 0), 0),
+      skipped: CoerceNumber(get(item, 'skipped', 0), 0),
       spans: get(item, 'spans', []),
       text: get(item, 'text', ''),
     })
@@ -1752,11 +1753,12 @@ def TruncDisplay(str: string, maxwidth: number): string
   if maxwidth <= 1
     return "…"
   endif
-  var budget = maxwidth - 1   # leave room for the ellipsis
+  var budget = maxwidth - strwidth('…')
   var out = ''
+  var cells = 0
   for ch in split(str, '\zs')
-    var w = strdisplaywidth(ch)
-    if strdisplaywidth(out) + w > budget
+    cells += strdisplaywidth(ch, cells)
+    if cells > budget
       break
     endif
     out ..= ch
@@ -2069,6 +2071,48 @@ def FitFileRow(marker: string, path: string, tail: string, width: number, clip: 
   return marker .. '…' .. strcharpart(path, clip.hidden, visible, true) .. tail
 enddef
 
+# The daemon may have windowed a very long line before sending it. Fit
+# its first match into the panel too, while keeping all source positions
+# intact for the preview, quickfix and batch edits.
+def GrepRow(marker: string, item: dict<any>, width: number, clip: dict<number>): string
+  var path = get(item, 'path', '')
+  var tail = ':' .. string(get(item, 'lnum', 0)) .. ': '
+  var prefix = marker .. path .. tail
+  var text = get(item, 'text', '')
+  var skipped = get(item, 'skipped', 0)
+  var offset = skipped > 0 ? strlen('…') - skipped : 0
+  var start = get(item, 'col', 0) - 1 + offset
+  var stop = get(item, 'col_end', 0) - 1 + offset
+  if start >= 0 && start < strlen(text) && stop > start
+      && strdisplaywidth(prefix .. strpart(text, 0, stop)) > width - 1
+    if strdisplaywidth(path) > width / 3
+      prefix = marker .. TruncDisplay(path, width / 3) .. tail
+    endif
+    var room = width - strdisplaywidth(prefix .. '……')
+    var hit = strpart(text, start, stop - start)
+    var keep = max([0, min([room / 3, room - strdisplaywidth(hit)])])
+    var index = charidx(text, start)
+    if index > keep || strdisplaywidth(strpart(text, 0, start)) > keep
+      var before = strcharpart(text, max([0, index - keep]), min([index, keep]), true)
+      var lead = strdisplaywidth(prefix .. '…')
+      while !empty(before) && strdisplaywidth(before, lead) > keep
+        before = strcharpart(before, 1, strlen(before), true)
+      endwhile
+      text = '…' .. before .. strpart(text, start)
+      offset += strlen('…' .. before) - start
+    endif
+  endif
+  clip.offset = strlen(prefix) + offset
+  var raw = prefix .. text
+  var line = TruncDisplay(raw, width)
+  # A real ellipsis in the source may itself be part of the match.
+  clip.limit = strlen(line)
+  if line !=# raw || (get(item, 'col_end', 0) - 1 + clip.offset > strlen(line) && line =~# '…$')
+    clip.limit -= strlen('…')
+  endif
+  return line
+enddef
+
 def FormatItemLine(idx: number, width: number, clip: dict<number> = {}): string
   var item = s_items[idx]
   var marker = ItemMarker(idx)
@@ -2077,10 +2121,7 @@ def FormatItemLine(idx: number, width: number, clip: dict<number> = {}): string
   if FileSource()
     return FileRow(marker, idx, width, clip)
   elseif s_mode ==# 'grep' || s_mode ==# 'igrep' || s_mode ==# 'symbols'
-    var path = get(item, 'path', '')
-    var lnum = get(item, 'lnum', 0)
-    var text = get(item, 'text', '')
-    line = marker .. path .. ':' .. string(lnum) .. ': ' .. text
+    return GrepRow(marker, item, width, clip)
   elseif s_mode ==# 'lines'
     line = marker .. string(get(item, 'lnum', 0)) .. ': ' .. get(item, 'text', '')
   elseif s_mode ==# 'help'
@@ -2122,11 +2163,9 @@ def AddItemProps(idx: number)
       if col <= 0 || col_end <= col
         return
       endif
-      var prefix = ItemMarker(idx) .. get(item, 'path', '') .. ':'
-        .. string(get(item, 'lnum', 0)) .. ': '
-      var maxb = strlen(line) - (line =~# '…$' ? strlen('…') : 0)
+      var maxb = clip.limit
       for span in DisplaySpans(item)
-        var start = strlen(prefix) + span[0] - 1
+        var start = clip.offset + span[0] - 1
         if start >= maxb
           break
         endif
