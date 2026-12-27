@@ -36,14 +36,18 @@ def FitPath(path: string, width: number): string
   if strwidth(path) <= width
     return path
   endif
+  # Bound the work for deep paths. Leave at least one more character
+  # than can fit in the suffix so Clip emits its ellipsis.
   var head = ''
-  for ch in split(path, '\zs')
+  for ch in split(strcharpart(path, 0, width / 3, true), '\zs')
     if strwidth(head .. ch) > width / 3
       break
     endif
     head ..= ch
   endfor
-  return head .. Card.Clip(path, width - strwidth(head), true)
+  var room = width - strwidth(head)
+  var start = max([0, strchars(path, true) - room - 1])
+  return head .. Card.Clip(strcharpart(path, start, room + 1, true), room, true)
 enddef
 
 # Repeated matches on one line share a block. Locate each term once per
@@ -430,7 +434,7 @@ const MARK_FILTERS = {'Shift-F2': 'repeated', 'Shift-F3': 'single', 'Shift-F6': 
 def Activate(menu: dict<any>, id: number, action: string)
   var at = line('.', id)
   var row = get(menu.rows, at - 1, {})
-  if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K', 'F6'], action) >= 0
+  if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K', 'F6', 'F8'], action) >= 0
     Notice(menu, id, menu.blocked)
     return
   elseif action ==# 'F7' || has_key(MARK_FILTERS, action)
@@ -542,6 +546,12 @@ def Activate(menu: dict<any>, id: number, action: string)
         Update(id, menu, at, row)
       endif
     endif
+  elseif action ==# 'F8'
+    if menu.args && Active(menu, id, row)
+      menu.guide = {name: '导出概览', saved: at, maxwidth: 68, toggle: "\<F8>", Clip: FitPath,
+        hints: ['↑↓ 查看  F8/Esc 返回', 'Esc 返回', 'Esc'], rows: Args.ExportSummary(menu)}
+      View.ShowGuide(menu, id, 1)
+    endif
   elseif action ==# 'F6'
     if menu.args && !empty(menu.tree) && (menu.marked > 0 || !empty(row)) && Active(menu, id, row)
       Notice(menu, id, Args.FilterTree(menu))
@@ -586,7 +596,7 @@ enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
   "\<S-F2>": 'Shift-F2', "\<F14>": 'Shift-F2', "\<S-F3>": 'Shift-F3', "\<F15>": 'Shift-F3',
-  "\<S-F6>": 'Shift-F6', "\<F18>": 'Shift-F6', "\<F7>": 'F7',
+  "\<S-F6>": 'Shift-F6', "\<F18>": 'Shift-F6', "\<F7>": 'F7', "\<F8>": 'F8',
   "\<S-F9>": 'Shift-F9', "\<S-F10>": 'Shift-F10', "\<F21>": 'Shift-F9', "\<F22>": 'Shift-F10',
   "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3', "\<F4>": 'F4', "\<F5>": 'F5',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y', "\<F6>": 'F6',
@@ -641,7 +651,8 @@ def Show(menu: dict<any>, at: number)
       menu.help = ['F6     在文件树中筛选参数文件', '有标记时取全部标记，否则取筛选结果'] + menu.help
       add(menu.controls, ['F6', ' 文件树'])
     endif
-    extend(menu.controls, [['Ctrl-Q', ' 导出'], ['Ctrl-K', ' 位置列表'], ['Ctrl-D', ' 标记'], ['Ctrl-Y', ' 复制']])
+    extend(menu.controls, [['Ctrl-Q', ' 导出'], ['Ctrl-K', ' 位置列表'], ['Ctrl-D', ' 标记'],
+      ['Ctrl-Y', ' 复制'], ['F8', ' 概览']])
     if menu.review
       menu.review_controls = menu.controls + [['Ctrl-S', ' 选块'], ['Ctrl-O', ' 上下文']]
       menu.matches = indexof(menu.all, (_, row) => has_key(row.pos, 'match_length')) >= 0

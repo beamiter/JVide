@@ -517,11 +517,12 @@ export def ShowGuide(menu: dict<any>, id: number, current: number): bool
     return false
   endif
   var guide = menu.guide
-  guide.width = max([1, min([32, &columns - 5])])
+  guide.width = max([1, min([get(guide, 'maxwidth', 32), &columns - 5])])
   guide.step = 0
   MenuColors(id, [['Title', '\s*\zs\S\+']])
-  MenuList(guide, id, mapnew(guide.rows, (_, row) => Card.Clip(row, guide.width)), current,
-    max([1, min([len(guide.rows), &lines - 5])]))
+  var rows = has_key(guide, 'Clip') ? mapnew(guide.rows, (_, row) => guide.Clip(row, guide.width))
+    : mapnew(guide.rows, (_, row) => Card.Clip(row, guide.width))
+  MenuList(guide, id, rows, current, max([1, min([len(rows), &lines - 5])]))
   return true
 enddef
 
@@ -639,7 +640,8 @@ export def GuideKey(menu: dict<any>, id: number, key: string, rows: list<string>
   endif
   if key ==# "\<C-C>"
     popup_close(id)
-  elseif toggle || key ==# "\<Esc>" || index(["\<CR>", "\<kEnter>"], MenuKey(menu.guide, id, key)) >= 0
+  elseif toggle || key ==# "\<Esc>" || (has_key(menu.guide, 'toggle') && key ==# menu.guide.toggle)
+      || index(["\<CR>", "\<kEnter>"], MenuKey(menu.guide, id, key)) >= 0
     var Restore = getwinvar(id, 'VimrcMenuResize')
     Restore(remove(menu, 'guide').saved)
   endif

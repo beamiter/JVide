@@ -6,7 +6,8 @@ import './review_range.vim' as Hunk
 import './preview_search.vim' as Search
 import '../../runtime/autoload/simpleslice.vim' as Slice
 
-export const HINTS = ['Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  Enter 打开  F1',
+export const HINTS = ['Ctrl-L 预览 Ctrl-D 标记 F8 概览 Ctrl-Q 导出 Enter F1',
+  'Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  Enter 打开  F1',
   'Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  F1', 'Ctrl-L 预览  Ctrl-D 标记  F1',
   'Ctrl-L 预览  Enter 打开  F1', 'Ctrl-L 预览  F1', 'F1']
 export const MARKED = ['Ctrl-L 预览 Ctrl-D 标记 Ctrl-Q 导出 Ctrl-K 位置列表 F1',
@@ -39,7 +40,7 @@ const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-
   '默认每个文件，例 2 或 !file -1', '也可用 line、position、all',
   '以上筛选只处理可见标记',
   'Shift-F9 撤销标记或选段', 'Shift-F10 重做标记或选段']
-const ACTIONS = ['Ctrl-Q 导出到 quickfix',
+const ACTIONS = ['F8     预览导出数量和文件分布', 'Ctrl-Q 导出到 quickfix',
   'Ctrl-K 导出到位置列表', '有标记时导出所有标记项', '未标记时导出筛选结果',
   '[ ]    在预览中切换参数', 'Enter  打开第 N 项', '双击   打开第 N 项',
   'Ctrl-V 左右分屏', 'Ctrl-X 上下分屏', 'Ctrl-T 新标签页', 'Esc    返回',
@@ -884,6 +885,67 @@ def Marked(menu: dict<any>): list<dict<any>>
   return filter(copy(menu.all), (_, row) => row.marked)
 enddef
 
+# Quickfix, location lists and tree filtering all prefer explicit marks,
+# including any hidden behind a path, code or current-file filter.
+def ExportRows(menu: dict<any>): list<dict<any>>
+  return menu.marked > 0 ? Marked(menu) : menu.rows
+enddef
+
+# A read-only preview of export addresses, not a file-content check.
+# F8 never opens a file or publishes a list. Export still verifies all
+# captured ranges at the time the user actually requests the list.
+export def ExportSummary(menu: dict<any>): list<string>
+  var rows = ExportRows(menu)
+  var files: dict<number> = {}
+  var paths: list<string> = []
+  var starts: dict<number> = {}
+  var positions: dict<bool> = {}
+  var repeated = 0
+  var exact = 0
+  var ranges = 0
+  for row in rows
+    if !has_key(files, row.name)
+      add(paths, row.name)
+      files[row.name] = 0
+    endif
+    files[row.name] += 1
+    var key = MarkKey(row, 'line')
+    starts[key] = get(starts, key, 0) + 1
+    if starts[key] == 2
+      repeated += 1
+    endif
+    positions[MarkKey(row, 'position')] = true
+    if row.anchor > 0
+      ranges += 1
+    elseif !empty(row.exact)
+      exact += 1
+    endif
+  endfor
+  var source = printf('筛选结果  %d 项', len(rows))
+  var hidden = 0
+  if menu.marked > 0
+    hidden = len(rows)
+    for row in menu.rows
+      if row.marked
+        hidden -= 1
+      endif
+    endfor
+    source = printf('已标记    %d 项', len(rows))
+  endif
+  # Keep a count on each line so it remains visible on narrow terminals.
+  var lines = [source]
+  if hidden > 0
+    add(lines, printf('其中隐藏  %d 项', hidden))
+  endif
+  extend(lines, [printf('文件      %d 个', len(paths)), printf('起始位置  %d 处', len(positions)),
+    printf('起始行    %d 行', len(starts)), printf('重复行    %d 行', repeated),
+    printf('精确匹配  %d 项', exact), printf('整行选段  %d 项', ranges)])
+  for path in paths
+    add(lines, printf('%d 项    %s', files[path], Card.Display(fnamemodify(path, ':~:.'))))
+  endfor
+  return lines
+enddef
+
 # The tree may be showing a different project by the time the menu action
 # runs. Never apply this list to a new sidebar or a changed root.
 export def TreeTarget(): list<any>
@@ -904,7 +966,7 @@ export def FilterTree(menu: dict<any>): string
   endif
   # As for quickfix, explicit marks take precedence over the current
   # filter. Send paths only, without replacing a register or result list.
-  var rows = menu.marked > 0 ? Marked(menu) : menu.rows
+  var rows = ExportRows(menu)
   var paths: list<string> = []
   var seen: dict<bool> = {}
   for row in rows
@@ -913,8 +975,9 @@ export def FilterTree(menu: dict<any>): string
       seen[row.name] = true
     endif
   endfor
-  if empty(paths) || !call('simpletree#FilterPaths', [paths])
-    return '未应用筛选，请检查路径、树根和数量'
+  var handler = exists('*simpletree#FilterAllPaths') ? 'simpletree#FilterAllPaths' : 'simpletree#FilterPaths'
+  if empty(paths) || !call(handler, [paths])
+    return '未应用筛选，请检查路径、树根、隐藏项和数量'
   endif
   return printf('已按 %d 个文件筛选文件树', len(paths))
 enddef
@@ -1006,7 +1069,7 @@ export def CopyMarked(menu: dict<any>): string
 enddef
 
 export def Export(menu: dict<any>, id: number, selected: dict<any>, local: bool): string
-  var rows = menu.marked > 0 ? Marked(menu) : menu.rows
+  var rows = ExportRows(menu)
   var error = CheckPositions(rows)
   if !empty(error)
     return error
