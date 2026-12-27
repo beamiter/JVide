@@ -18,6 +18,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --changed-lines --staged
     jvide --grep 'def ' --changed-lines --change-context 5
     jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
+    jvide --grep TODO --limit-per-file 1
+    jvide --rg-json matches.jsonl --skip-per-file 5 --limit-per-file 5
     jvide --grep FIXME --changed-lines --print-paths
     jvide --git-changes --print-paths -0 | jvide --grep TODO --paths-from - -0
     git ls-files -z -- src | jvide --grep TODO --paths-from - -0
@@ -30,6 +32,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --rg-json matches.jsonl --changed-files --exclude-glob 'test_*'
     jvide --git-changes
     jvide --git-changes --staged --path src
+    jvide --git-changes --staged --limit-per-file 2
     jvide --git-changes --glob '*.rs' --exclude-glob 'generated/**'
     jvide --git-changes --include-untracked --path src
     jvide --git-changes --unstaged --path src --exclude-path src/generated
@@ -82,6 +85,11 @@ Names are relative to the current directory. -0 applies to both input
 and output path lists. Exit 1 for no results, 2 for invalid input.
 The same path list limits apply to output. Instead of Vim's 5000-location
 limit, allow up to 50000 Git hunks or distinct match ranges to verify.
+Use --skip-per-file N and --limit-per-file M to skip the first N
+eligible locations in each file, then keep up to M. Count individual
+matches (even on one line) or Git hunks, in result order. Apply after
+path and change filters, before --print-paths or Vim's location limit.
+Track up to 50000 distinct paths. Input limits still apply.
 Use --changed-files with --grep or --rg-json to search entire changed
 files, including unchanged lines and renamed files. --staged chooses
 file names from the index, but the text always comes from the worktree.
@@ -404,6 +412,15 @@ PATH_LIST_COUNT = 50000
 PATH_BYTES = 4096
 
 
+def result_name(path):
+    # A literal link/../name may reach a different file from name. Never
+    # charge that match against a different file's counter or export it.
+    relative = os.path.relpath(path)
+    if ".." in path.parts and not path.samefile(relative):
+        raise ValueError("Cannot normalize a path that crosses a symlink")
+    return relative
+
+
 class PathOutput:
     """Collect a reusable path list without emitting partially verified results."""
 
@@ -417,10 +434,7 @@ class PathOutput:
         if path == self.previous:
             return
         self.previous = path
-        relative = os.path.relpath(path)
-        if ".." in path.parts and not path.samefile(relative):
-            raise ValueError("Cannot normalize a path that crosses a symlink")
-        name = os.fsencode(relative)
+        name = os.fsencode(result_name(path))
         if name in self.names:
             return
         if len(name) > PATH_BYTES:
@@ -496,6 +510,30 @@ def changed_windows(spans, context):
     return windows
 
 
+class PerFileWindow:
+    """Count eligible locations, including interleaved saved search results."""
+
+    def __init__(self, skip, limit):
+        self.skip = skip
+        self.stop = None if limit is None else skip + limit
+        self.counts = {}
+        self.previous = None
+
+    def take(self, path):
+        if path != self.previous:
+            self.previous = path
+            # Match the lexical path filters. ./a and /cwd/a share one
+            # counter, but two symlink aliases retain separate counters.
+            self.key = result_name(path)
+            if self.key not in self.counts and len(self.counts) >= 50000:
+                raise ValueError("Per-file selection exceeds 50000 files, narrow the paths")
+        index = self.counts.get(self.key, 0)
+        if self.stop is not None and index >= self.stop:
+            return False
+        self.counts[self.key] = index + 1
+        return index >= self.skip
+
+
 def read_rg(records, scope, source, changes=None, output=None):
     files, ranges, lengths = [], [], []
     previous = path = windows = None
@@ -542,6 +580,9 @@ def read_rg(records, scope, source, changes=None, output=None):
                         i = bisect_right(windows, start, key=lambda w: w[0]) - 1
                         if i < 0 or end > windows[i][1]:
                             continue
+                if scope.window is not None and not scope.window.take(path):
+                    continue
+                if changes is not None:
                     required = checks.setdefault(path, {})
                     if windows is not None and (path, i) not in used_windows:
                         # Several hits may share thousands of nearby runs.
@@ -723,6 +764,9 @@ class FileScope:
 
     def __init__(self, args):
         self.change_mode = args.change_mode
+        self.window = None
+        if args.skip_per_file or args.limit_per_file is not None:
+            self.window = PerFileWindow(args.skip_per_file or 0, args.limit_per_file)
         self.globs = [file_glob(p) for p in args.glob]
         self.omit = [file_glob(p) for p in args.exclude_glob]
         self.included = path_prefixes(args.include_path)
@@ -1197,9 +1241,9 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
                     continue
                 if len(hunks) >= 50000:
                     raise ValueError("--changed-lines exceeds 50000 Git hunks; narrow the paths")
-            elif args.print_paths:
+            elif args.print_paths or scope.window is not None:
                 if len(hunks) >= 50000:
-                    raise ValueError("--print-paths exceeds 50000 Git hunks, narrow the paths")
+                    raise ValueError("--git-changes exceeds 50000 Git hunks, narrow the paths")
             elif len(hunks) >= 5000:
                 raise ValueError("--git-changes found more than 5000 locations")
             hunks.append(hunk)
@@ -1248,6 +1292,12 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
         for path, spans in changes.items():
             changes[path] = changed_windows(spans, args.change_context or 0)
         return changes
+    # Map and verify staged edits before narrowing a review. For searches
+    # the same window applies to actual matches, never to the input hunks.
+    if scope.window is not None:
+        hunks = [h for h in hunks if scope.window.take(h[0])]
+        if not args.print_paths and len(hunks) > 5000:
+            raise ValueError("--git-changes found more than 5000 locations")
     if not hunks and not args.print_paths:
         kind = "text" if args.include_untracked else "tracked text"
         raise ValueError(f"--git-changes found no {kind} changes to open")
@@ -1479,12 +1529,23 @@ def main():
                         help="separate entries in file and path lists with NUL instead of newlines")
     parser.add_argument("--print-paths", action="store_true",
                         help="print unique paths from --grep, --rg-json or --git-changes and exit")
+    parser.add_argument("--skip-per-file", type=int, metavar="N",
+                        help="skip the first N eligible matches or Git hunks in each file")
+    parser.add_argument("--limit-per-file", type=int, metavar="M",
+                        help="keep at most M eligible matches or Git hunks per file after skipping")
     utilities = parser.add_mutually_exclusive_group()
     utilities.add_argument("--doctor", action="store_true", help="show launch mode, host and runtime paths")
     utilities.add_argument("--setup-debug", action="store_true", help="install debugpy in JVide's target directory")
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
     search = args.rg_json is not None or args.grep is not None
+    if args.skip_per_file is not None or args.limit_per_file is not None:
+        if not (search or args.git_changes):
+            parser.error("--skip-per-file and --limit-per-file require --grep, --rg-json or --git-changes")
+        if args.skip_per_file is not None and not 0 <= args.skip_per_file <= 2147483647:
+            parser.error("--skip-per-file expects 0 to 2147483647 locations")
+        if args.limit_per_file is not None and not 1 <= args.limit_per_file <= 2147483647:
+            parser.error("--limit-per-file expects 1 to 2147483647 locations")
     if args.print_paths:
         if not (search or args.git_changes):
             parser.error("--print-paths requires --grep, --rg-json or --git-changes")

@@ -285,6 +285,83 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(result.stderr, b"")
         return result.stdout
 
+    def test_per_file_options_validate_sources_and_bounds(self):
+        for flag in ("--skip-per-file", "--limit-per-file"):
+            for source in [(), ("--doctor",), ("--files-from", "-"), (self.source.name,)]:
+                self.assertIn("require --grep", self.invoke(*source, flag, "1", ok=False))
+            for value in ("-1", "2147483648", "bad"):
+                self.assertIn(flag, self.invoke("--grep", "one", flag, value, ok=False))
+        self.assertIn("expects 1", self.invoke("--git-changes", "--limit-per-file", "0", ok=False))
+
+    def test_per_file_interleaved_json_counts_ranges_and_still_checks_later_events(self):
+        other = self.cwd / "hit:1"
+        other.touch()
+        saved = self.home / "saved"
+
+        def row(name, line, text, starts):
+            return json.dumps({"type": "match", "data": {
+                "path": {"text": str(name)}, "line_number": line, "lines": {"text": text},
+                "submatches": [{"match": {"text": "x"}, "start": i, "end": i + 1} for i in starts]}})
+
+        # Inverted records count as one. The first file reappears using
+        # relative and absolute names. Output stays in original event order.
+        records = [row(self.source.name, 1, "x", [0]), row(other, 2, "absent", []),
+                   row("./hit:1", 3, "中xx", [3, 4]), row(self.source, 4, "x\nxx", [0, 2, 3]),
+                   row(self.source.name, 6, "x", [0])]
+        saved.write_text("\n".join(records))
+        flags = ("--rg-json", saved, "--skip-per-file", "1", "--limit-per-file", "2")
+        argv, _, env = self.invoke(*flags)
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[3,4],[3,5],[4,1],[5,1]], 0)", "--",
+                                     str(other), str(other), str(self.source), str(self.source)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中xx") * 2 + match_record("x") + match_record("xx"))
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000001" * 4)
+        self.assertEqual(self.printed(*flags, "-0"), b"hit:1\0" + os.fsencode(self.source.name) + b"\0")
+        self.assertEqual(self.printed("--rg-json", saved, "--skip-per-file", "3"),
+                         os.fsencode(self.source.name) + b"\n")
+        self.assertEqual(self.printed("--rg-json", saved, "--skip-per-file", "2147483647", status=1), b"")
+        saved.write_text("\n".join([*records, row(other, 8, "x", [9])]))
+        self.assertIn(b"line 6", self.printed(*flags, status=2))
+        self.assertIn("line 6", self.invoke(*flags, ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_per_file_counts_only_eligible_matches_after_change_and_context_filters(self):
+        self.init_changed_search("hit early\nhit before\nold\nhit after\nspacer\nold2\n")
+        self.source.write_text("hit early\nhit before\n中 hit hit\nhit after\nspacer\nhit new\n")
+        self.git("add", "--", self.source)
+        self.source.write_text("unrelated\n" + self.source.read_text())
+        saved = self.home / "saved"
+        saved.write_bytes(subprocess.check_output(["rg", "--no-config", "--json", "hit", self.source.name],
+                                                  cwd=self.cwd, env=self.env))
+        for source in [("--grep", "hit"), ("--rg-json", saved)]:
+            flags = (*source, "--staged", "--skip-per-file", "1", "--limit-per-file", "2")
+            for scope, points in [(("--changed-lines",), "[[4,9],[7,1]]"),
+                                  (("--changed-lines", "--change-context", "1"), "[[4,5],[4,9]]"),
+                                  (("--changed-files",), "[[3,1],[4,5]]")]:
+                with self.subTest(source=source, scope=scope):
+                    argv, _, env = self.invoke(*flags, *scope)
+                    self.assertEqual(argv[4:], [f"+call JVideOpenMatches({points}, 0)", "--",
+                                                 str(self.source), str(self.source)])
+                    self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000003" * 2)
+            self.assertEqual(self.printed(*source, "--changed-lines", "--skip-per-file", "3",
+                                          "--staged", status=1), b"")
+        self.source.write_text(self.source.read_text().replace("hit new", "hit changed"))
+        self.assertIn(b"stale", self.printed("--rg-json", saved, "--changed-lines", "--skip-per-file", "2",
+                                            "--limit-per-file", "1", status=2))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_per_file_selects_small_pages_beyond_vim_location_limit(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        names = ["first.txt", "second.txt"]
+        for name in names:
+            (self.cwd / name).write_text("中 hit hit\n" * 3000)
+        flags = ("--grep", "hit", "--glob", "*.txt")
+        argv, _, env = self.invoke(*flags, "--skip-per-file", "5999", "--limit-per-file", "1")
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[3000,9],[3000,9]], 0)")
+        self.assertCountEqual(argv[6:], [str(self.cwd / name) for name in names])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中 hit hit") * 2)
+        self.assertIn("5000", self.invoke(*flags, "--limit-per-file", "2501", ok=False))
+        self.assertIn("no matches", self.invoke(*flags, "--skip-per-file", "6000", ok=False))
+
     def test_print_paths_round_trips_in_first_hit_order_without_starting_vim(self):
         names = ["-一:3", self.source.name, " [a] ", "-", "omit"]
         for name in names:
@@ -314,6 +391,15 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             "path": {"text": "sub/../" + self.source.name}, "lines": {"text": "one\n"},
             "line_number": 1, "submatches": []}})
         self.assertIn(b"symlink", self.printed("--rg-json", "-", payload=event.encode(), status=2))
+        # The second hit resolves to a different file, even though a
+        # lexical relpath() would charge both hits to the same counter.
+        data = (event.replace("sub/../", "") + "\n" + event).encode()
+        for flag in ("--skip-per-file", "--limit-per-file"):
+            error = self.printed("--rg-json", "-", flag, "1", payload=data, status=2)
+            self.assertIn(b"symlink", error)
+        saved = self.home / "saved"
+        saved.write_bytes(data)
+        self.assertIn("symlink", self.invoke("--rg-json", saved, "--limit-per-file", "1", ok=False))
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_print_paths_verifies_all_matches_past_the_vim_limit(self):
@@ -345,6 +431,12 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         name = os.fsencode("../" + self.source.name)
         args = ("--git-changes", "--include-untracked")
         self.assertEqual(self.printed(*args), name + b"\nnew file\n")
+        self.assertEqual(self.printed(*args, "--skip-per-file", "1"), name + b"\n")
+        first, _, meta = self.invoke(*args, "--limit-per-file", "1")
+        self.assertEqual(first[4:], ["+call JVideOpenMatches([[1,1],[1,1]], 0, [1,1])",
+                                     "--", str(self.source), str(self.cwd / "new file")])
+        self.assertEqual(meta["JVIDE_HUNK_DIGESTS"], "".join(
+            hashlib.sha256(text).hexdigest()[:16] for text in (b"changed\n", b"new\n")))
         self.assertEqual(self.printed(*args, "-0", "--paths-from", "-", payload=name + b"\0"), name + b"\0")
         self.assertEqual(self.printed(*args, "--exclude-glob", "*.py"), b"new file\n")
 
@@ -1264,10 +1356,15 @@ os.execv({shutil.which('rg')!r}, sys.argv)
         self.assertEqual(env["JVIDE_HUNK_DIGESTS"], "".join(
             hashlib.sha256(x).hexdigest()[:16] for x in (b"stage A\nstage B\n", b"stage C\n", b"", b"stage D\n")))
         self.assertEqual(self.invoke(*flags, "--base", "HEAD", "--merge-base")[0], argv)
+        page, _, meta = self.invoke(*flags, "--skip-per-file", "1", "--limit-per-file", "2")
+        self.assertEqual(page[4:], ["+call JVideOpenMatches([[13,1],[15,1]], 0, [1,0])",
+                                     "--", str(self.source), str(self.source)])
+        self.assertEqual(meta["JVIDE_HUNK_DIGESTS"], env["JVIDE_HUNK_DIGESTS"][16:48])
         self.assertEqual(index.read_bytes(), before)
         lines.insert(15, "line 15\n")  # Restore the staged deletion only on disk.
         self.source.write_text("".join(lines))
         self.assertIn("cannot map", self.invoke(*flags, ok=False))
+        self.assertIn("cannot map", self.invoke(*flags, "--limit-per-file", "1", ok=False))
         self.assertEqual(index.read_bytes(), before)
 
     def test_git_staged_before_first_commit_rejects_overlaps_and_respects_path_filters(self):
@@ -1481,6 +1578,9 @@ os.execv({shutil.which('rg')!r}, sys.argv)
         self.git("add", "--", many.name)
         self.assertIn("5000", self.invoke("--git-changes", "--staged", ok=False))
         self.assertEqual(self.printed("--git-changes", "--staged"), b"a\n")
+        argv, _, _ = self.invoke("--git-changes", "--skip-per-file", "5000", "--limit-per-file", "1")
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[10002,1]], 0, [1])", "--", str(many)])
+        self.assertEqual(self.printed("--git-changes", "--skip-per-file", "5001", status=1), b"")
         many.write_text(many.read_text().removesuffix(" changed\n") + "\n")
         (self.cwd / "new").write_text("one more\n")
         self.assertIn("5000", self.invoke("--git-changes", "--include-untracked", ok=False))
