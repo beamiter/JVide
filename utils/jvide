@@ -16,6 +16,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep TODO --type py --type rust --max-depth 3
     jvide --grep TODO --glob 'src/**/*.py' --exclude-glob 'test_*'
     jvide --grep TODO --changed-lines --staged
+    jvide --grep 'def ' --changed-lines --change-context 5
     jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
     git ls-files -z -- src | jvide --grep TODO --paths-from - -0
     jvide --git-changes --paths-from review.txt --exclude-paths-from skip.txt
@@ -78,7 +79,10 @@ files, including unchanged lines and renamed files. --staged chooses
 file names from the index, but the text always comes from the worktree.
 Up to 50000 changed paths. Selected hits are verified on disk (64 MiB).
 Add --changed-lines to --grep or --rg-json to keep matches entirely
-inside added or edited Git lines. The comparison options below also
+inside added or edited Git lines. Use --change-context N to also search
+N worktree lines on either side of each such run. Touching windows
+merge. A pure deletion does not start a window. With --staged, context
+can include unstaged text beside the mapped lines. The options below also
 apply here. Direct search reads only changed files eligible for rg.
 Limit Git input to 50000 added runs. Direct search also limits
 untracked candidates to 50000. With --rg-json, only files in the
@@ -420,10 +424,28 @@ def saved_matches(source):
     return names, replay
 
 
+def changed_windows(spans, context):
+    # Start with Git's exact, verified worktree runs, especially for
+    # --staged. Requesting -U<N> in the diff itself would try to map
+    # surrounding index lines that may have been edited independently.
+    windows = []
+    for span in sorted(spans):
+        start, end, _ = span
+        left, right = max(1, start - context), end + context
+        if context and windows and left <= windows[-1][1]:
+            first, last, runs = windows[-1]
+            runs.append(span)
+            windows[-1] = (first, max(last, right), runs)
+        else:
+            windows.append((left, right, [span]))
+    return windows
+
+
 def read_rg(records, scope, source, changes=None):
     files, ranges, lengths = [], [], []
-    previous = path = hunks = None
+    previous = path = windows = None
     checks = {}
+    used_windows = set()
     for number, data in records:
         try:
             # Ripgrep groups hits by file. Cache just the last lexical decision,
@@ -448,7 +470,7 @@ def read_rg(records, scope, source, changes=None):
                         raise ValueError("Match must refer to the same file in the Git working tree")
                     else:
                         path = absolute
-                        hunks = changes[path]
+                        windows = changes[path]
                 elif path is not None and not path.is_file():
                     raise ValueError("Match requires an existing file relative to the working directory")
             # Filtering should not hide malformed events elsewhere in a saved search.
@@ -458,15 +480,19 @@ def read_rg(records, scope, source, changes=None):
                 if changes is not None:
                     start = point[0]
                     end = start + int(token[:6], 16)
-                    # None means the full worktree file. In line mode a
-                    # multiline hit must fit in a single added run.
-                    if hunks is not None:
-                        i = bisect_right(hunks, start, key=lambda h: h[0]) - 1
-                        if i < 0 or end > hunks[i][1]:
+                    # None means the full worktree file. In line mode
+                    # require the whole match to fit one search window.
+                    if windows is not None:
+                        i = bisect_right(windows, start, key=lambda w: w[0]) - 1
+                        if i < 0 or end > windows[i][1]:
                             continue
                     required = checks.setdefault(path, {})
-                    if hunks is not None:
-                        required.setdefault(hunks[i], True)
+                    if windows is not None and (path, i) not in used_windows:
+                        # Several hits may share thousands of nearby runs.
+                        # Check each original run once, not once per hit.
+                        used_windows.add((path, i))
+                        for run in windows[i][2]:
+                            required.setdefault(run, True)
                     required[start, end, token[6:]] = False
                 if len(files) >= 5000:
                     raise ValueError("More than 5000 locations, narrow the search or use --path")
@@ -1150,8 +1176,8 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
         changes = {}
         for path, row, count, digest in hunks:
             changes.setdefault(path, []).append((row, row + count, digest))
-        for spans in changes.values():
-            spans.sort()
+        for path, spans in changes.items():
+            changes[path] = changed_windows(spans, args.change_context or 0)
         return changes
     if not hunks:
         kind = "text" if args.include_untracked else "tracked text"
@@ -1343,6 +1369,8 @@ def main():
                          help="keep only --grep or --rg-json hits entirely within added or edited Git lines")
     changed.add_argument("--changed-files", dest="change_mode", action="store_const", const="--changed-files",
                          help="search the full worktree text of files changed in Git with --grep or --rg-json")
+    parser.add_argument("--change-context", type=int, metavar="N",
+                        help="extend --changed-lines by N worktree lines on each side (default 0)")
     for flag, description in (
         ("--fixed-strings", "treat --grep patterns as literal text"),
         ("--ignore-case", "ignore case in --grep"),
@@ -1388,6 +1416,11 @@ def main():
     search = args.rg_json is not None or args.grep is not None
     if args.change_mode and not search:
         parser.error(f"{args.change_mode} requires --grep or --rg-json")
+    if args.change_context is not None:
+        if args.change_mode != "--changed-lines":
+            parser.error("--change-context requires --changed-lines")
+        if not 0 <= args.change_context <= 2147483647:
+            parser.error("--change-context expects 0 to 2147483647 lines")
     if (args.unstaged or args.staged or args.include_untracked or args.base or args.merge_base) and not (
             args.git_changes or args.change_mode):
         parser.error("Git comparison options require --git-changes, --changed-files or --changed-lines")

@@ -976,6 +976,75 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             else:
                 self.assertIn("same file", self.invoke("--rg-json", saved, "--changed-lines", ok=False))
 
+    def test_change_context_requires_changed_lines_and_a_valid_distance(self):
+        for options in (("--grep", "x"), ("--git-changes",), ("--rg-json", "-", "--changed-files")):
+            self.assertIn("requires --changed-lines", self.invoke(*options, "--change-context", "0", ok=False))
+        for n in ("-1", "1.5", "2147483648"):
+            self.assertIn("--change-context", self.invoke("--grep", "x", "--changed-lines",
+                                                         "--change-context", n, ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_change_context_merges_nearby_runs_and_keeps_only_complete_matches(self):
+        self.init_changed_search("far\n中文 TODO TODO\nold\nbetween\nnear\nold2\ntail\naway\nremove\nend\n")
+        self.source.write_text("far\n中文 TODO TODO\nnew\nbetween\nnear\nnew2\ntail\naway\nend\n")
+        flags = ("--changed-lines", "--change-context", "1")
+        argv, _, env = self.invoke("--grep", "TODO|away|end", *flags)
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[2,8],[2,13]], 0)")
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中文 TODO TODO") * 2)
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000004" * 2)
+        # Adjacent 2..4 and 5..7 windows can contain one multiline hit.
+        pattern = r"new\nbetween\nnear\nnew2\ntail"
+        argv, _, env = self.invoke("--grep", pattern, "--multiline", *flags)
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[3,1]], 0)")
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("new", "between", "near", "new2", "tail"))
+        for over in (pattern + r"\naway", r"far\n中文", r"away\nend"):
+            self.assertIn("no matches", self.invoke("--grep", over, "--multiline", *flags, ok=False))
+        # Overlapping windows cannot duplicate hits. Zero is the original exact mode.
+        self.assertEqual(self.invoke("--grep", "near", "--changed-lines", "--change-context=2")[0][4],
+                         "+call JVideOpenMatches([[5,1]], 0)")
+        exact = ("--grep", "TODO|new", "--changed-lines")
+        self.assertEqual(self.invoke(*exact), self.invoke(*exact, "--change-context=0"))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for the fixture")
+    def test_change_context_follows_mapped_worktree_coordinates_and_checks_saved_text(self):
+        self.init_changed_search("hit far\nhead\nold\nhit below\nhit last\n")
+        staged = "hit far\nhead\nnew\nhit below\nhit last\n"
+        self.source.write_text(staged)
+        self.git("add", "--", self.source.name)
+        disk = "hit first\n" + staged.replace("head", "head\nhit inserted")
+        self.source.write_text(disk)
+        flags = ("--changed-lines", "--staged", "--change-context", "1", "--glob", "*.py")
+        expected = self.invoke("--grep", "hit", *flags)
+        self.assertEqual(expected[0][4], "+call JVideOpenMatches([[4,1],[6,1]], 0)")
+        saved = self.home / "saved.jsonl"
+        saved.write_bytes(subprocess.check_output(
+            ["rg", "--no-config", "--json", "hit", self.source.name], cwd=self.cwd))
+        self.assertEqual(self.invoke("--rg-json", saved, *flags), expected)
+        piped = self.tty("--rg-json", "-", *flags, payload=saved.read_bytes())
+        self.assertEqual(json.loads(piped), expected)
+        self.source.write_text(disk.replace("inserted", "modified"))
+        self.assertIn("stale matches", self.invoke("--rg-json", saved, *flags, ok=False))
+        self.assertEqual(self.git("show", ":" + self.source.name), staged.strip().encode())
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_change_context_rechecks_each_contributing_run_after_search(self):
+        self.init_changed_search("old\nhit\nold2\n")
+        self.source.write_text("new\nhit\nnew2\n")
+        # The hit and first anchor are still correct, but the second run
+        # was edited between obtaining the Git patch and reading the hit.
+        rg = self.bin / "rg"
+        rg.unlink()
+        rg.write_text(f"""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if '--json' in sys.argv:
+    Path({str(self.source)!r}).write_text('new\\nhit\\nlater\\n')
+os.execv({shutil.which('rg')!r}, sys.argv)
+""")
+        rg.chmod(0o700)
+        self.assertIn("stale matches", self.invoke("--grep", "hit", "--changed-lines", "--change-context", "1",
+                                                   ok=False))
+
     def test_changed_lines_require_a_search_and_a_git_comparison(self):
         for flags in (("--git-changes",), ("--files-from", "-"), ("--doctor",), (self.source.name,)):
             self.assertIn("requires --grep", self.invoke("--changed-lines", *flags, ok=False))

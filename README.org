@@ -55,6 +55,7 @@ jvide --grep TODO --type py --type rust --max-depth 3
 jvide --grep 'api_\w+' --word-regexp --glob 'src/**/*.py' --exclude-glob 'generated*'
 jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
 jvide --grep http --ignore-case --word-regexp --changed-lines --staged
+jvide --grep 'def ' --changed-lines --change-context 5
 jvide --grep TODO --changed-lines --unstaged --include-untracked --path src
 rg --json FIXME src | jvide --rg-json - --changed-lines --base origin/master --merge-base
 jvide --grep port --hidden --type-not log
@@ -167,6 +168,7 @@ jvide --rg-json matches.jsonl --paths-from review.txt --exclude-path src/vendor
 | 在改动过的文件里找所有调用点 | =jvide --grep 'send\(' --changed-files= |
 | 在暂存过的文件里检查当前所有待办项 | =jvide --grep TODO --changed-files --staged= |
 | 仅检查暂存的新增或修改行 | =jvide --grep TODO --changed-lines --staged= |
+| 在改动行及其上下各 3 行找调用点 | =jvide --grep 'send\(' --changed-lines --change-context 3= |
 
 =--changed-files= 仅向 Git 取文件名，支持纯重命名和只删过几行的文件。
 即使使用 =--staged=，也只按暂存区选择文件名，搜索和定位都以磁盘上的当前内容为准。
@@ -177,6 +179,12 @@ jvide --rg-json matches.jsonl --paths-from review.txt --exclude-path src/vendor
 跨行匹配必须完全落在同一个新增或修改块内，纯删除旁的行不会因此入选。
 可搭配下表中的 Git 比较选项。例如用 =--staged= 查已暂存的行，或用
 =--unstaged --include-untracked= 连同新文件一起查未暂存的行。
+
+若要查找改动附近的代码，在 =--changed-lines= 后加 =--change-context N=。例如，
+第 3、6 行各有一处改动，设置 =N= 为 1 后，第 2 到 7 行合并为一个搜索范围。
+跨行匹配必须完整落在范围内，范围重叠不会重复计入同一命中。默认值 0 保持原范围。
+纯删除不扩展搜索范围。使用 =--staged= 时，先把已暂存的改动定位到工作树，再向两侧
+扩展，因此附近的未暂存文字也可能命中。导入 =--rg-json= 时遵循同样的规则。
 
 两种模式下，=--grep= 都从当前目录向下搜索，先用 ripgrep 列出符合忽略规则、
 文件类型和深度要求的路径，再搜索其中符合路径条件的改动文件。列出文件另限 20 秒。
