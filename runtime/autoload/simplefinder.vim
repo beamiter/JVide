@@ -74,6 +74,7 @@ var s_grep_clear_hint = ''
 var s_mark_undo_key = false
 var s_mark_redo_key = false
 var s_mark_tree_hint = ''
+var s_from_tree_hint = ''
 var s_panel_globs: list<string> = []  # newest first, signed +include or !exclude
 var s_files_globs: list<any> = []     # snapshot while cycling through other lists
 
@@ -1227,12 +1228,26 @@ def RemoteSearchRoot(workspace: dict<any>): string
   return (root ==# '/' ? '/' : root .. '/') .. subdir
 enddef
 
+# :p appends a directory separator. Normalize it once when pinning the
+# search root, keeping / and C:/ absolute. A Unix backslash is literal.
+def CleanLocalRoot(path: string): string
+  if path ==# ''
+    return ''
+  endif
+  var root = has('win32') ? substitute(path, '\\', '/', 'g') : path
+  root = substitute(root, '/\+$', '', '')
+  return root ==# '' || (has('win32') && root =~# '^\a:$') ? root .. '/' : root
+enddef
+
+def SearchPrefix(root: string): string
+  return root[-1 :] ==# '/' ? root : root .. '/'
+enddef
+
 # The local directory a projected workspace's searches run in.
 def ProjectedSearchRoot(workspace: dict<any>): string
-  var local_root = substitute(fnamemodify(get(workspace, 'local_root', ''), ':p'),
-    '/$', '', '')
+  var local_root = CleanLocalRoot(fnamemodify(get(workspace, 'local_root', ''), ':p'))
   var subdir = RemoteSearchSubdir(workspace)
-  return subdir ==# '' ? local_root : local_root .. '/' .. subdir
+  return subdir ==# '' ? local_root : SearchPrefix(local_root) .. subdir
 enddef
 
 # Whether searches in `workspace` cross the SimpleRemote transport rather than
@@ -1332,7 +1347,7 @@ def FindProjectRoot(): string
   if configured !=# ''
     var root = fnamemodify(configured, ':p')
     if isdirectory(root)
-      return substitute(root, '/$', '', '')
+      return CleanLocalRoot(root)
     endif
   endif
   var markers = ConfigStringList('root_markers',
@@ -1345,13 +1360,13 @@ def FindProjectRoot(): string
   while dir !=# prev
     for m in markers
       if isdirectory(dir .. '/' .. m) || filereadable(dir .. '/' .. m)
-        return dir
+        return CleanLocalRoot(dir)
       endif
     endfor
     prev = dir
     dir = fnamemodify(dir, ':h')
   endwhile
-  return getcwd()
+  return CleanLocalRoot(getcwd())
 enddef
 
 def ReadPathGlobList(option: string): list<string>
@@ -2084,9 +2099,14 @@ def PanelRender()
       help = (terminal ? ' Shift-F9 撤销 ' : ' Shift-F9 undo ') .. help
     endif
   endif
-  if s_mark_tree_hint !=# '' && !empty(s_mark_order) && s_notice ==# '' && s_error ==# ''
-      && empty(s_remote_workspace) && exists('*simpletree#MarkPaths')
-    help = s_mark_tree_hint .. help
+  if s_notice ==# '' && s_error ==# '' && empty(s_remote_workspace)
+    if s_from_tree_hint !=# '' && exists('*simpletree#ValidateMarkedFiles')
+        && exists('*simpletree#MarkedCount') && call('simpletree#MarkedCount', []) > 0
+      help = s_from_tree_hint .. help
+    endif
+    if s_mark_tree_hint !=# '' && !empty(s_mark_order) && exists('*simpletree#MarkPaths')
+      help = s_mark_tree_hint .. help
+    endif
   endif
   add(lines, TruncDisplay(help, width))
 
@@ -3407,6 +3427,13 @@ def SetupGrepMarkKeys()
   if SetupMarkKey('<S-F5>', '<Cmd>SimpleFinderMarkTree!<CR>', grep, '<F17>')
     s_mark_tree_hint ..= terminal ? ' Shift-F5 树替换 ' : ' Shift-F5 replace '
   endif
+  s_from_tree_hint = ''
+  if SetupMarkKey('<F11>', '<Cmd>SimpleFinderMarkFromTree<CR>', grep)
+    s_from_tree_hint = terminal ? ' F11 按树加选 ' : ' F11 rows+ '
+  endif
+  if SetupMarkKey('<S-F11>', '<Cmd>SimpleFinderMarkFromTree!<CR>', grep, '<F23>')
+    s_from_tree_hint ..= terminal ? ' Shift-F11 按树减选 ' : ' Shift-F11 rows- '
+  endif
 enddef
 
 export def MarkTree(replace: bool = false): bool
@@ -3414,6 +3441,13 @@ export def MarkTree(replace: bool = false): bool
     return false
   endif
   return PanelHandleKey(0, replace ? "\<S-F5>" : "\<F5>")
+enddef
+
+export def MarkFromTree(unmark: bool = false): bool
+  if win_getid() != s_panel_winid || bufnr() != s_panel_bufnr || !GrepPanel()
+    return false
+  endif
+  return PanelHandleKey(0, unmark ? "\<S-F11>" : "\<F11>")
 enddef
 
 export def MarkHistory(redo: bool)
@@ -3860,6 +3894,11 @@ def PanelHandleKey(winid: number, key: string): bool
     endif
     return sent
   endif
+  if k ==# "\<F11>" || k ==# "\<S-F11>"
+    var changed = MarkRowsFromTree(k ==# "\<S-F11>")
+    PanelRender()
+    return changed
+  endif
   if k ==# "\<S-F9>" || k ==# "\<S-F10>"
     ReplayMarks(k ==# "\<S-F10>")
     return true
@@ -4035,7 +4074,7 @@ def FileSearchQuery(): string
     root = RemoteSearchRoot(s_remote_workspace)
     query = strpart(query, 9)
   endif
-  var prefix = root ==# '/' ? '/' : root .. '/'
+  var prefix = SearchPrefix(root)
   return root !=# '' && stridx(query, prefix) == 0 ? strpart(query, strlen(prefix)) : query
 enddef
 
@@ -5215,12 +5254,14 @@ def RestoreSearchView()
   s_review = {}
 enddef
 
-def UpdateReview(idx: number)
+def UpdateReview(idx: number, keep_preview: bool = false)
   # Stay in review even when it becomes empty. A following Ctrl-Q or
   # Ctrl-B must never fall back to the entire underlying search.
   s_total = len(s_items)
   s_cursor_idx = max([0, min([idx, s_total - 1])])
-  PreviewReset()
+  if !keep_preview
+    PreviewReset()
+  endif
 enddef
 
 def GrepBusy(): bool
@@ -5405,9 +5446,8 @@ def ToggleMark(idx: number)
   endif
 enddef
 
-# Mark immutable grep/list rows in their current order. On removal compact
-# the order just once, keeping hidden marks and their original positions.
-def ToggleRowMarks(rows: list<dict<any>>)
+# Append missing rows in result order. Review can be empty and still active.
+def AddRowMarks(rows: list<dict<any>>): bool
   var added: list<dict<any>> = []
   for item in rows
     var id = ItemIdentity(item)
@@ -5418,10 +5458,20 @@ def ToggleRowMarks(rows: list<dict<any>>)
       add(added, item)
     endif
   endfor
-  if !empty(added)
-    RecordMarks(added)
-    return
+  if empty(added)
+    return false
   endif
+  RecordMarks(added)
+  if !empty(s_review)
+    extend(s_items, added)
+    UpdateReview(s_cursor_idx, true)
+  endif
+  return true
+enddef
+
+# The entire group is marked. Compact just once, keeping hidden marks
+# and the original position of each removed row for undo.
+def RemoveRowMarks(rows: list<dict<any>>)
   for item in rows
     remove(s_marked, ItemIdentity(item))
   endfor
@@ -5439,9 +5489,29 @@ def ToggleRowMarks(rows: list<dict<any>>)
   endfor
   s_mark_order = kept
   RecordMarks(removed, positions)
+  if !empty(s_review)
+    # Rows before the focus can disappear. Keep the same focused row
+    # and its preview if possible, otherwise advance to its successor.
+    var next = 0
+    for i in range(s_cursor_idx)
+      if has_key(s_marked, ItemIdentity(s_items[i]))
+        next += 1
+      endif
+    endfor
+    var same = has_key(s_marked, ItemIdentity(s_items[s_cursor_idx]))
+    s_scroll_off = max([0, s_scroll_off - (s_cursor_idx - next)])
+    filter(s_items, (_, item) => has_key(s_marked, ItemIdentity(item)))
+    UpdateReview(next, same)
+  endif
 enddef
 
-def ValidGrepBuffers(rows: list<dict<any>>): bool
+def ToggleRowMarks(rows: list<dict<any>>)
+  if !AddRowMarks(rows)
+    RemoveRowMarks(rows)
+  endif
+enddef
+
+def ValidGrepBuffers(rows: list<dict<any>>, require_file: bool = false): bool
   if s_mode !=# 'list'
     return true
   endif
@@ -5458,39 +5528,36 @@ def ValidGrepBuffers(rows: list<dict<any>>): bool
         PanelRender()
         return false
       endif
+      # :file can rename a buffer without changing its text revision.
+      if require_file && (!LocalTextBuffer(row.bufnr) || get(row, '_simplefinder_live_path', '') ==# ''
+          || getbufinfo(row.bufnr)[0].name !=# row._simplefinder_live_path)
+        s_notice = 'Expected named, unchanged local files. Search again.'
+        PanelRender()
+        return false
+      endif
       checked[row.bufnr] = true
     endif
   endfor
   return true
 enddef
 
-# Resolve a complete set before touching the tree. Never derive a path
-# from the current working directory or a truncated display string.
+# Use the names captured by GrepBuffers or the daemon's pinned query root,
+# never the current directory, a truncated display string or an expanded ~.
+def GrepRowPath(row: dict<any>): string
+  var path = ''
+  if s_mode ==# 'list'
+    path = get(row, '_simplefinder_live_path', '')
+  elseif row.path !=# '' && row.path !~# '\m^/\|^\a[[:alnum:]+.-]*://' && s_project_root !=# ''
+    path = SearchPrefix(s_project_root) .. row.path
+  endif
+  return has('win32') ? substitute(path, '\\', '/', 'g') : path
+enddef
+
 def MarkedFiles(rows: list<dict<any>>): list<string>
   var paths: list<string> = []
   var seen: dict<bool> = {}
   for row in rows
-    var path = ''
-    if s_mode ==# 'list'
-      # :file may rename a buffer without changing its text revision.
-      path = get(row, '_simplefinder_live_path', '')
-      if path ==# ''
-        return []
-      endif
-      if !has_key(seen, path)
-        var info = getbufinfo(row.bufnr)
-        if empty(info) || info[0].name !=# path || !LocalTextBuffer(row.bufnr)
-          return []
-        endif
-      endif
-    else
-      # The daemon returns paths relative to the query's pinned root.
-      # In particular a leading ~ in such a filename is literal.
-      if row.path ==# '' || row.path =~# '\m^/\|^\a[[:alnum:]+.-]*://' || s_project_root ==# ''
-        return []
-      endif
-      path = s_project_root .. '/' .. row.path
-    endif
+    var path = GrepRowPath(row)
     if !has_key(seen, path)
       if LocalMutationPath(path) ==# '' || getftype(path) !=# 'file' || !filereadable(path)
         return []
@@ -5516,7 +5583,7 @@ def SendMarksToTree(replace: bool): bool
     s_notice = 'Open a current version of SimpleTree in this tab.'
   else
     var rows = SelectedRows()
-    if !ValidGrepBuffers(rows)
+    if !ValidGrepBuffers(rows, true)
       return false
     endif
     var paths = MarkedFiles(rows)
@@ -5531,6 +5598,75 @@ def SendMarksToTree(replace: bool): bool
   endif
   PanelRender()
   return false
+enddef
+
+# In review, the parked search still defines the target rows and limits.
+def MarkRowsFromTree(unmark: bool): bool
+  if s_error !=# ''
+    return false
+  elseif GrepBusy()
+    s_notice = 'Wait for the search before using tree marks.'
+    return false
+  elseif !empty(s_remote_workspace) || !LocalProject()
+    s_notice = 'Tree marks require a local workspace.'
+    return false
+  elseif !exists('*simpletree#ExternalMarkedPaths') || !exists('*simpletree#ValidateMarkedFiles')
+    s_notice = 'Open a current version of SimpleTree in this tab.'
+    return false
+  endif
+
+  var source = empty(s_review)
+    ? {items: s_items, total: s_total, capped: s_capped, exact: s_total_exact} : s_review
+  if source.capped || !source.exact || source.total != len(source.items)
+    s_notice = 'Incomplete results. Narrow the search or mark rows with Tab.'
+    return false
+  endif
+  var files: dict<bool> = {}
+  for path in call('simpletree#ExternalMarkedPaths', [])
+    files[path] = true
+  endfor
+  if empty(files)
+    s_notice = 'Mark files in SimpleTree first.'
+    return false
+  endif
+
+  # Exact membership only. Do not recurse through marked directories or
+  # probe unrelated paths. Validate all matched files before any edit.
+  var matched: dict<bool> = {}
+  var rows: list<dict<any>> = []
+  for row in source.items
+    var path = GrepRowPath(row)
+    if has_key(files, path)
+      matched[path] = true
+      add(rows, row)
+    endif
+  endfor
+  if empty(rows)
+    s_notice = 'No matching rows for marked tree files.'
+    return false
+  elseif !ValidGrepBuffers(rows, true)
+    return false
+  elseif (s_mode !=# 'list' && (!isdirectory(s_project_root) || resolve(s_project_root) !=# s_local_search_root))
+      || !call('simpletree#ValidateMarkedFiles', [keys(matched)])
+    s_notice = 'Check the open SimpleTree and its marked files.'
+    return false
+  endif
+
+  EnsureSearchIdentities()
+  filter(rows, (_, row) => !!has_key(s_marked, ItemIdentity(row)) == unmark)
+  if empty(rows)
+    s_notice = unmark ? 'No matching marks to remove.' : 'Matching rows already marked.'
+    return false
+  elseif len(rows) > MARK_ROWS
+    s_notice = 'Too many rows for one undo step. Narrow the search.'
+    return false
+  endif
+  if unmark
+    RemoveRowMarks(rows)
+  else
+    AddRowMarks(rows)
+  endif
+  return true
 enddef
 
 def ToggleGrepMarks(file_only: bool)
@@ -5556,17 +5692,6 @@ def ToggleGrepMarks(file_only: bool)
     endif
     EnsureSearchIdentities()
     ToggleRowMarks(rows)
-    if !empty(s_review)
-      # F9 may remove other rows before the cursor in first-mark order.
-      var next = 0
-      for i in range(s_cursor_idx)
-        if has_key(s_marked, ItemIdentity(s_items[i]))
-          next += 1
-        endif
-      endfor
-      filter(s_items, (_, item) => has_key(s_marked, ItemIdentity(item)))
-      UpdateReview(next)
-    endif
   endif
   PanelRender()
 enddef
@@ -5641,23 +5766,21 @@ def ResolvePath(item: dict<any>): string
       if path =~# '^/'
         return path
       endif
-      return ProjectedSearchRoot(s_remote_workspace) .. '/' .. path
+      return SearchPrefix(ProjectedSearchRoot(s_remote_workspace)) .. path
     endif
     var root = RemoteSearchRoot(s_remote_workspace)
     var absolute = path =~# '^/' ? path
       : (root ==# '/' ? '/' : root .. '/') .. substitute(path, '^/', '', '')
     return 'remote://' .. absolute
   endif
-  if s_mode ==# 'gitfiles' && s_git_root !=# ''
-    if path !=# '' && path[0] !=# '/' && path[0] !=# '~'
-      return s_git_root .. '/' .. path
-    endif
-    return path
-  endif
-  if (s_mode ==# 'files' || s_mode ==# 'grep' || s_mode ==# 'igrep'
-      || s_mode ==# 'symbols') && s_project_root !=# ''
-    if path !=# '' && path[0] !=# '/' && path[0] !=# '~'
-      return s_project_root .. '/' .. path
+  # Git and the daemon return literal relative names, including a leading
+  # tilde. A marked result must open or export the same file as the tree.
+  if path !=# '' && path[0] !=# '/'
+    if s_mode ==# 'gitfiles' && s_git_root !=# ''
+      return SearchPrefix(s_git_root) .. path
+    elseif (s_mode ==# 'files' || s_mode ==# 'grep' || s_mode ==# 'igrep'
+        || s_mode ==# 'symbols') && s_project_root !=# ''
+      return SearchPrefix(s_project_root) .. path
     endif
   endif
   return path
@@ -6321,7 +6444,7 @@ export def ProjectRoot(path: string = '')
     echohl None
     return
   endif
-  g:simplefinder_root = substitute(root, '/$', '', '')
+  g:simplefinder_root = CleanLocalRoot(root)
   echom '[SimpleFinder] root: ' .. g:simplefinder_root
 enddef
 

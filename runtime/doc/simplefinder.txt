@@ -221,6 +221,12 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                              already be open in this tab. See
                              |simplefinder-tree-marks|.
 
+                                                   *:SimpleFinderMarkFromTree*
+:SimpleFinderMarkFromTree[!]
+                             Mark current grep results in files marked in
+                             SimpleTree. With ! unmark just these rows.
+                             See |simplefinder-from-tree|.
+
                                                           *:SimpleFinderMarks*
 :SimpleFinderMarks           Fuzzy-find marks: this buffer's a-z first, then
                              the file marks A-Z and 0-9. Rows show the mark,
@@ -553,6 +559,8 @@ Multi-select and quickfix/location lists~
   <S-F5>          replace the tree marks with those files
   <F9>            mark matching lines in the focused file or buffer
   <F10>           mark matching lines across all current results
+  <F11>           mark results in files marked in SimpleTree
+  <S-F11>         unmark those results
   <S-F9>          undo one grep mark change
   <S-F10>         redo one grep mark change
   <C-q>           send marked results (or all, when none are marked) to the
@@ -636,11 +644,44 @@ simplefinder#MarkTree() adds files and simplefinder#MarkTree(1) replaces
 the tree marks. Both return true when |simpletree#MarkPaths()| accepts
 the batch, including when the tree already has those marks.
 
+                                                       *simplefinder-from-tree*
+Marking grep rows from SimpleTree~
+Mark files in SimpleTree, then press <F11> in a local Grep, IGrep or
+GrepBuffers panel in the same tab. Finder appends matching rows in result
+order. Shift-F11 removes only those rows. Repeating either key leaves
+the selection unchanged. The tree keeps its own marks and undo history.
+Terminal hints read "F11 按树加选" and "Shift-F11 按树减选".
+
+Finder matches exact absolute paths, including tree marks in collapsed
+or filtered directories. A directory mark never selects its contents.
+Only rows matching the current query and filters are affected. For
+example, mark all hits in a file, narrow the query in GrepBuffers and
+press Shift-F11 to remove just the filtered hits. Other marks, including
+hidden hits in the same file, keep their order and match ranges.
+
+In |simplefinder-review| both keys use the search you were reviewing,
+even when the review is empty. The review stays open. Removing the
+focused mark selects the next remaining row, or the last row at the end.
+Press <Esc> to return to the original search position.
+
+Wait for the search to finish. Capped results, remote workspaces and
+local projections are unsupported. A matched file must still be readable
+under the tree root. A changed or renamed GrepBuffers target cancels the
+whole batch. Unnamed buffers and paths without a matching result are
+ignored. Each change is one undo step. If more than 8,192 marks would
+change, narrow the search first.
+
+Existing mappings, including <F23>, take precedence. If your terminal
+reserves <F11>, use |:SimpleFinderMarkFromTree| or its ! form. In a
+focused grep panel, simplefinder#MarkFromTree() adds marks and
+simplefinder#MarkFromTree(1) removes them. Both return true only when
+the selection changes.
+
                                                    *simplefinder-mark-history*
 Undoing grep marks~
 Press Shift-F9 to undo a mark change in Grep, IGrep or GrepBuffers.
-Shift-F10 redoes it. Each <Tab>, <S-Tab>, <F9> or <F10> counts as one
-step. For example, if you had already marked two lines before pressing
+Shift-F10 redoes it. Each change with <Tab>, <S-Tab>, <F9>, <F10>,
+<F11> or <S-F11> counts as one step. If you marked two lines before
 <F10>, Shift-F9 leaves those two marks in place. In |simplefinder-review|
 you can undo even after removing the last mark.
 
@@ -657,8 +698,9 @@ Repeat |:SimpleFinderGrepBuffers| to collect fresh results.
 
 Undo and redo share a limit of 64 steps and 8,192 changed rows. Each
 step retains only the rows it changed. The oldest steps expire first.
-A single change to more than 8,192 rows takes effect in full and clears
-the history. The panel reports that it cannot undo this change.
+A change to more than 8,192 rows with <F9> or <F10> takes effect in
+full and clears the history. The panel reports that it cannot undo this
+change. Tree imports reject a change this large.
 
 Existing mappings take precedence, including <F21> and <F22> on terminals
 that use those codes for shifted function keys. If the keys are unavailable,
