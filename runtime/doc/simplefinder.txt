@@ -208,6 +208,13 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
 :SimpleFinderReview          Toggle |simplefinder-review| in the focused Grep,
                              IGrep or GrepBuffers panel. See also <F4> below.
 
+                                                         *:SimpleFinderMarkUp*
+:SimpleFinderMarkUp          Move the focused mark up one row in review.
+                             See |simplefinder-mark-order|.
+
+                                                       *:SimpleFinderMarkDown*
+:SimpleFinderMarkDown        Move the focused mark down one row in review.
+
                                                        *:SimpleFinderMarkUndo*
 :SimpleFinderMarkUndo        Undo one grep mark change in the focused panel.
                              See |simplefinder-mark-history|.
@@ -555,6 +562,8 @@ Multi-select and quickfix/location lists~
   <Tab>           toggle mark on the current result, then move down
   <S-Tab>         toggle mark, then move up
   <F4>            review marked grep rows or return to the search
+  <S-Up>          move the focused mark up one row in review
+  <S-Down>        move the focused mark down one row in review
   <F5>            add marked grep files to the open tree
   <S-F5>          replace the tree marks with those files
   <F9>            mark matching lines in the focused file or buffer
@@ -598,7 +607,7 @@ for all matching rows.
                                                           *simplefinder-review*
 Reviewing grep marks~
 After marking rows, press <F4> in Grep, IGrep or GrepBuffers to see them
-in first-mark order, including lines hidden by the current query. The
+in export order, including lines hidden by the current query. The
 prompt keeps your query. Each row keeps its own original match ranges,
 so one line can appear twice for different matches. Terminal panels show
 "F4 复核标记" and the review title "标记复核". If you already mapped <F4>,
@@ -619,6 +628,30 @@ Press <F4> or <Esc> to return to your original result and scroll position.
 Removed marks stay removed. Editing the query or changing search options
 returns to the normal search automatically. Changing a path glob clears
 the marks as usual. <C-c> closes the panel directly.
+
+                                                       *simplefinder-mark-order*
+Reordering grep marks~
+New marks start at the end of the list. In |simplefinder-review|, press
+Shift+Up or Shift+Down to swap the focused mark with its neighbor. The
+cursor follows that mark and the review scrolls when needed. Moving past
+the first or last row has no effect. The terminal hint is "Shift+↑↓ 移动".
+
+For example, to put the second mark first, press <F4>, <Down>, <S-Up>.
+Now <C-q> exports the new order to quickfix and <C-l> uses the same
+order for locations. You can return to the search or change the query
+before exporting. The original search order stays unchanged. Unmarking
+and marking a row again appends it to the end.
+
+Each swap takes one |simplefinder-mark-history| step. Undo and redo work
+both in review and back in the search, even if both rows are hidden.
+If either GrepBuffers result has changed or become unavailable, the
+panel refuses to swap those rows or replay the move.
+
+The shifted arrows are mapped only in review. Existing mappings take
+precedence. For custom mappings use |:SimpleFinderMarkUp| and
+|:SimpleFinderMarkDown|, or call simplefinder#MoveMark(-1) for up and
+simplefinder#MoveMark(1) for down. The function returns true only when
+the focused mark moves.
 
                                                       *simplefinder-tree-marks*
 Sending grep marks to SimpleTree~
@@ -681,9 +714,9 @@ the selection changes.
 Undoing grep marks~
 Press Shift-F9 to undo a mark change in Grep, IGrep or GrepBuffers.
 Shift-F10 redoes it. Each change with <Tab>, <S-Tab>, <F9>, <F10>,
-<F11> or <S-F11> counts as one step. If you marked two lines before
-<F10>, Shift-F9 leaves those two marks in place. In |simplefinder-review|
-you can undo even after removing the last mark.
+<F11>, <S-F11>, <S-Up> or <S-Down> counts as one step. If you marked
+two lines before <F10>, Shift-F9 leaves those two marks in place.
+In |simplefinder-review| you can undo even after removing the last mark.
 
 History keeps the original order and match ranges, including marks
 hidden by a later query. It leaves your query and buffer text alone.
@@ -736,9 +769,10 @@ locations. The import checks the current buffer text before selecting.
 Marks use stable result identities, not screen indices. Query refinement,
 option changes, and asynchronous result reordering therefore cannot move a
 mark onto an unrelated row. A marked row hidden by the current query keeps a
-complete snapshot and is exported in first-mark order. Unmarking discards that
-snapshot; closing the panel clears the selection, so |:SimpleFinderResume|
-never restores invisible old marks.
+complete snapshot and retains its position in the export order. Adjust that
+order with |simplefinder-mark-order|. Unmarking discards the snapshot.
+Closing the panel clears the selection, so |:SimpleFinderResume| never
+restores invisible old marks.
 
 Query editing~
   <BS> <C-h>      delete the character before the cursor

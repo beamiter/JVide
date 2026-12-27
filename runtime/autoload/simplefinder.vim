@@ -57,7 +57,7 @@ var s_hidden: bool = false
 var s_no_ignore: bool = false
 var s_marked: dict<bool> = {}       # stable item identity -> marked
 var s_marked_items: dict<dict<any>> = {} # complete snapshots, including hidden marks
-var s_mark_order: list<string> = [] # first-mark order, independent of result sorting
+var s_mark_order: list<string> = [] # export order, independent of result sorting
 var s_review: dict<any> = {}       # search view parked while inspecting grep marks
 var s_omitted: dict<bool> = {}      # quickfix/location picker only, keyed by original row
 var s_omit_history: list<dict<any>> = []
@@ -1538,7 +1538,7 @@ def CycleSource(delta: number)
 enddef
 
 def ClearSearchRows()
-  s_review = {}
+  EndReview()
   s_items = []
   s_cursor_idx = 0
   s_scroll_off = 0
@@ -1914,6 +1914,9 @@ def PanelRender()
   if !empty(s_review)
     title = ConfigFlag('terminal_ui', false) ? '标记复核' : 'Review marks'
     count_str = string(len(s_mark_order)) .. ' marked'
+    if len(s_items) > 1 && strdisplaywidth(title .. s_review.move_hint .. count_str) + 3 <= width
+      title ..= s_review.move_hint
+    endif
   elseif !empty(s_mark_order)
     count_str = string(len(s_mark_order)) .. ' marked · ' .. count_str
   endif
@@ -3377,8 +3380,16 @@ def SetupGlobKey()
   endif
 enddef
 
+# PanelHandleKey can rebind after :wincmd T. Only accept the surviving
+# panel view, never a second split of a live panel or a closed session.
+def FocusedPanel(): bool
+  return s_panel_winid > 0 && bufnr() == s_panel_bufnr
+    && (win_getid() == s_panel_winid
+      || (empty(getwininfo(s_panel_winid)) && len(win_findbuf(s_panel_bufnr)) == 1))
+enddef
+
 export def PathGlob()
-  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && PathGlobSource(s_mode)
+  if FocusedPanel() && PathGlobSource(s_mode)
       && (!RemoteTransportActive() || !empty(s_panel_globs))
     PanelHandleKey(0, "\<F6>")
   endif
@@ -3402,7 +3413,21 @@ def SetupMarkKey(lhs: string, rhs: string, enabled: bool, alias = ''): bool
   return false
 enddef
 
+# Bind shifted arrows only for review. Normal search and other users of
+# the scratch buffer keep their own mappings.
+def SetupReviewKeys()
+  var active = !empty(s_review)
+  var up = SetupMarkKey('<S-Up>', '<Cmd>SimpleFinderMarkUp<CR>', active)
+  var down = SetupMarkKey('<S-Down>', '<Cmd>SimpleFinderMarkDown<CR>', active)
+  if active
+    var arrows = (up ? '↑' : '') .. (down ? '↓' : '')
+    s_review.move_hint = arrows ==# '' ? '' : '  Shift+' .. arrows
+      .. (ConfigFlag('terminal_ui', false) ? ' 移动' : ' move')
+  endif
+enddef
+
 def SetupGrepMarkKeys()
+  SetupReviewKeys()
   s_grep_mark_hint = ''
   s_grep_clear_hint = ''
   var grep = GrepPanel()
@@ -3437,33 +3462,41 @@ def SetupGrepMarkKeys()
 enddef
 
 export def MarkTree(replace: bool = false): bool
-  if win_getid() != s_panel_winid || bufnr() != s_panel_bufnr || !GrepPanel()
+  if !FocusedPanel() || !GrepPanel()
     return false
   endif
   return PanelHandleKey(0, replace ? "\<S-F5>" : "\<F5>")
 enddef
 
 export def MarkFromTree(unmark: bool = false): bool
-  if win_getid() != s_panel_winid || bufnr() != s_panel_bufnr || !GrepPanel()
+  if !FocusedPanel() || !GrepPanel()
     return false
   endif
   return PanelHandleKey(0, unmark ? "\<S-F11>" : "\<F11>")
 enddef
 
 export def MarkHistory(redo: bool)
-  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && GrepPanel()
+  if FocusedPanel() && GrepPanel()
     PanelHandleKey(0, redo ? "\<S-F10>" : "\<S-F9>")
   endif
 enddef
 
+export def MoveMark(direction: number): bool
+  if !FocusedPanel() || empty(s_review)
+      || (direction != -1 && direction != 1)
+    return false
+  endif
+  return PanelHandleKey(0, direction < 0 ? "\<S-Up>" : "\<S-Down>")
+enddef
+
 export def Review()
-  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && GrepPanel()
+  if FocusedPanel() && GrepPanel()
     PanelHandleKey(0, "\<F4>")
   endif
 enddef
 
 export def MarkGrep(file_only: bool)
-  if win_getid() == s_panel_winid && bufnr() == s_panel_bufnr && GrepPanel()
+  if FocusedPanel() && GrepPanel()
     PanelHandleKey(0, file_only ? "\<F9>" : "\<F10>")
   endif
 enddef
@@ -3902,6 +3935,9 @@ def PanelHandleKey(winid: number, key: string): bool
   if k ==# "\<S-F9>" || k ==# "\<S-F10>"
     ReplayMarks(k ==# "\<S-F10>")
     return true
+  endif
+  if k ==# "\<S-Up>" || k ==# "\<S-Down>"
+    return MoveReviewMark(k ==# "\<S-Up>" ? -1 : 1)
   endif
   if k ==# "\<F9>" || k ==# "\<F10>"
     ToggleGrepMarks(k ==# "\<F9>")
@@ -5237,6 +5273,19 @@ enddef
 # Multi-select & quickfix/location lists
 # =============================================================
 
+def EndReview()
+  if empty(s_review)
+    return
+  endif
+  s_review = {}
+  # Tree refreshes and workspace changes can arrive in another split.
+  if bufnr() == s_panel_bufnr
+    SetupReviewKeys()
+  elseif s_panel_winid > 0 && winbufnr(s_panel_winid) == s_panel_bufnr
+    win_execute(s_panel_winid, 'call ' .. expand('<SID>') .. 'SetupReviewKeys()')
+  endif
+enddef
+
 # Only a settled search can be parked. Keep the original list by reference
 # and use a separate ordered list of mark snapshots, including hidden rows.
 def RestoreSearchView()
@@ -5251,7 +5300,7 @@ def RestoreSearchView()
   s_cursor_idx = s_review.cursor
   s_scroll_off = s_review.scroll
   s_preview_scroll = s_review.preview
-  s_review = {}
+  EndReview()
 enddef
 
 def UpdateReview(idx: number, keep_preview: bool = false)
@@ -5286,6 +5335,7 @@ def ToggleReview()
     s_review = {items: s_items, total: s_total, capped: s_capped, exact: s_total_exact,
       elapsed: s_elapsed_ms, cursor: s_cursor_idx, scroll: s_scroll_off,
       insertion: s_query_cursor, preview: s_preview_scroll}
+    SetupReviewKeys()
     s_items = SelectedRows()
     s_capped = false
     s_total_exact = true
@@ -5297,7 +5347,7 @@ def ToggleReview()
 enddef
 
 # Store only the immutable snapshots changed by one key. Additions append,
-# removals also retain their original slots in ascending first-mark order.
+# removals also retain their original slots in ascending export order.
 # The same bounded history serves undo and redo, separated by s_mark_step.
 const MARK_STEPS = 64
 const MARK_ROWS = 8192
@@ -5322,7 +5372,12 @@ def RecordMarks(rows: list<dict<any>>, positions: list<number> = [])
   if empty(rows) || !GrepPanel()
     return
   endif
-  if len(rows) > MARK_ROWS
+  RecordMarkChange({rows: rows, positions: positions, focus: empty(s_review) ? -1 : s_cursor_idx})
+enddef
+
+def RecordMarkChange(change: dict<any>)
+  var count = len(change.rows)
+  if count > MARK_ROWS
     # Retaining only part of this batch would also invalidate earlier edits.
     ResetMarkHistory()
     s_notice = 'Marks changed. Too many rows to undo.'
@@ -5331,12 +5386,43 @@ def RecordMarks(rows: list<dict<any>>, positions: list<number> = [])
   while len(s_mark_history) > s_mark_step
     s_mark_rows -= len(remove(s_mark_history, -1).rows)
   endwhile
-  s_mark_rows += len(rows)
+  s_mark_rows += count
   while len(s_mark_history) >= MARK_STEPS || s_mark_rows > MARK_ROWS
     s_mark_rows -= len(remove(s_mark_history, 0).rows)
   endwhile
-  add(s_mark_history, {rows: rows, positions: positions, focus: empty(s_review) ? -1 : s_cursor_idx})
+  add(s_mark_history, change)
   s_mark_step = len(s_mark_history)
+enddef
+
+# Replaying a swap from the search changes only export order. The parked
+# query keeps its own array, cursor and scroll position throughout.
+def SwapMarkSlots(start: number, target: number)
+  var key = s_mark_order[start]
+  s_mark_order[start] = s_mark_order[target]
+  s_mark_order[target] = key
+  if !empty(s_review)
+    s_items[start] = s_marked_items[s_mark_order[start]]
+    s_items[target] = s_marked_items[key]
+    UpdateReview(target, s_cursor_idx == start)
+  endif
+enddef
+
+def MoveReviewMark(direction: number): bool
+  if s_error !=# '' || GrepBusy() || empty(s_review)
+    return false
+  endif
+  var target = s_cursor_idx + direction
+  if target < 0 || target >= len(s_items)
+    return false
+  endif
+  var rows = [s_items[s_cursor_idx], s_items[target]]
+  if !ValidGrepBuffers(rows)
+    return false
+  endif
+  RecordMarkChange({rows: rows, start: s_cursor_idx, target: target, scroll: s_scroll_off})
+  SwapMarkSlots(s_cursor_idx, target)
+  PanelRender()
+  return true
 enddef
 
 def RestoreMarks(rows: list<dict<any>>, positions: list<number>)
@@ -5376,6 +5462,16 @@ def ReplayMarks(redo: bool)
     s_notice = 'Search was still running. Try mark history again.'
   elseif step < 0 || step >= len(s_mark_history)
     s_notice = redo ? 'No mark change to redo.' : 'No mark change to undo.'
+  elseif has_key(s_mark_history[step], 'target')
+    var swap = s_mark_history[step]
+    if !ValidGrepBuffers(swap.rows)
+      return
+    endif
+    if !empty(s_review)
+      s_scroll_off = swap.scroll
+    endif
+    SwapMarkSlots(redo ? swap.start : swap.target, redo ? swap.target : swap.start)
+    s_mark_step += redo ? 1 : -1
   else
     var change = s_mark_history[step]
     # An empty slot list denotes an append. Undo removes those rows.
