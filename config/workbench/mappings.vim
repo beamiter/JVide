@@ -837,6 +837,8 @@ if get(C, 'plugins_ready', false)
     ['xS', 'simple_multi_split', 'split-selections'],
     ['xi', 'simple_multi_slice', 'keep-selections-by-index'],
     ['xI', 'simple_multi_exclude', 'exclude-selections-by-index'],
+    ['x/', 'simple_multi_slice_rows', 'keep-rows-by-group-index'],
+    ['x?', 'simple_multi_exclude_rows', 'exclude-rows-by-group-index'],
     ['xy', 'simple_multi_copy', 'copy-selections'],
     ['xC', 'simple_multi_comment', 'comment-selections'],
     ['xn', 'simple_multi_next_focus', 'next-selection'],

@@ -144,6 +144,8 @@ assert_equal('<Cmd>VimrcAction simple_multi_repeated<CR>', maparg('<Space>x2', '
 assert_equal('<Cmd>VimrcAction simple_multi_single<CR>', maparg('<Space>x1', 'n'))
 assert_equal('<Cmd>VimrcAction simple_multi_repeated_column<CR>', maparg('<Space>xm', 'n'))
 assert_equal('<Cmd>VimrcAction simple_multi_single_column<CR>', maparg('<Space>xM', 'n'))
+assert_equal('<Cmd>VimrcAction simple_multi_slice_rows<CR>', maparg('<Space>x/', 'n'))
+assert_equal('<Cmd>VimrcAction simple_multi_exclude_rows<CR>', maparg('<Space>x?', 'n'))
 assert_equal('idle', simplepreview#Status().state)
 assert_equal('<Cmd>VimrcActions<CR>', maparg('<Space>vA', 'n'))
 assert_equal('<Cmd>VimrcAction simple_finder_lines<CR>', maparg('<Space>fl', 'n'))

@@ -45,6 +45,10 @@ def FilterRevision(): number
   return exists('*simpletree#FilterRevision') ? call('simpletree#FilterRevision', []) : -1
 enddef
 
+def MarkRevision(): number
+  return exists('*simpletree#MarkRevision') ? call('simpletree#MarkRevision', []) : -1
+enddef
+
 # Cache only candidate keys. A Normal-mode listing changes with global or
 # buffer-local remaps. Only index targets from the fixed action catalog.
 # Resolve each active binding again, in particular the expression flag which
@@ -377,8 +381,13 @@ def HandleKey(menu: dict<any>, id: number, event: string): bool
         g:VimrcWarn('选区已变化，请重新打开动作面板')
         return true
       endif
-      if stridx(action, 'simple_tree_filter_') == 0 && menu.filter_revision != FilterRevision()
+      var mark_filter = stridx(action, 'simple_tree_mark_filter_') == 0
+      if (mark_filter || stridx(action, 'simple_tree_filter_') == 0) && menu.filter_revision != FilterRevision()
         g:VimrcWarn('文件树筛选已变化，请重新打开动作面板')
+        return true
+      endif
+      if mark_filter && menu.mark_revision != MarkRevision()
+        g:VimrcWarn('文件树标记已变化，请重新打开动作面板')
         return true
       endif
       try
@@ -431,6 +440,7 @@ def g:VimrcOpenActions(query: string)
     all: [], source: Source(), rows: [],
     selection_revision: get(b:, 'simplemulti_revision', 0),
     filter_revision: FilterRevision(),
+    mark_revision: MarkRevision(),
     query: substitute(strcharpart(query, 0, 80), '[[:cntrl:]]', ' ', 'g'),
   }
   Order(menu)
