@@ -137,6 +137,10 @@ endfor
 map gT <Cmd>let g:global_action += 1<CR>
 SimpleFinderLines
 call assert_equal(1, maparg('<Space>', 'n', 0, 1).nowait)
+" <nowait> works only when the complete mapping is the first match.
+for s:key in ['<Space>', 'g', '<Char-124>']
+  call assert_equal(maparg(s:key, 'n'), mapcheck(s:key, 'n'), s:key)
+endfor
 for s:text in ['hit end', 'item x2', 'two  spaces', 'gg gT', 'g| |h \q', '"r ''s', '<Esc>', 'azq']
   call feedkeys("\<C-u>" .. s:text, 'xt')
   call assert_equal(s:text .. '▁', s:Prompt(), s:text)
@@ -149,13 +153,18 @@ nnoremap <buffer> zq <Cmd>let g:local_action = 1<CR>
 nnoremap <buffer> <S-F2> <Cmd>let g:local_shift = 1<CR>
 call feedkeys("\<Esc>", 'xt')
 nnoremap zx <Cmd>let g:global_action += 1<CR>
+nnoremap ggg <Cmd>let g:global_action += 1<CR>
+nnoremap <Space>x2y <Cmd>let g:global_action += 1<CR>
 SimpleFinderLines
 call assert_equal(0, maparg('z', 'n', 0, 1).nowait)
 call assert_equal(1, maparg('g', 'n', 0, 1).nowait)
-call feedkeys("zq\<S-F2>zx hit end", 'xt')
+for s:key in ['g', '<Space>']
+  call assert_equal(maparg(s:key, 'n'), mapcheck(s:key, 'n'), s:key)
+endfor
+call feedkeys("zq\<S-F2>zx hit end ggg x2y", 'xt')
 call assert_equal(1, get(g:, 'local_action', 0))
 call assert_equal(1, get(g:, 'local_shift', 0))
-call assert_equal('zx hit end▁', s:Prompt())
+call assert_equal('zx hit end ggg x2y▁', s:Prompt())
 call assert_equal(0, g:global_action)
 call feedkeys("\<Esc>zq", 'xt')
 call assert_equal(1, g:global_action, 'global mapping remains active outside the panel')

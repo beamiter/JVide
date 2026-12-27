@@ -3699,11 +3699,14 @@ def SetupPrintableKeys()
       wanted[raw] = true
     endif
   endfor
-  for raw in keys(wanted)
+  # Vim checks newer mappings first. Define each prefix after all its
+  # extensions so a single key can match <nowait> before a partial chord.
+  var refresh: dict<bool> = {}
+  for raw in reverse(sort(keys(wanted)))
     var fast = !has_key(prefixes, raw[0])
     if has_key(local, raw)
       var old = local[raw]
-      if owner !=# '<SNR>' .. old.sid .. '_' || !!old.nowait == fast
+      if owner !=# '<SNR>' .. old.sid .. '_' || (!!old.nowait == fast && !has_key(refresh, raw))
         continue
       endif
     endif
@@ -3711,8 +3714,15 @@ def SetupPrintableKeys()
     # never interpreted as Ex syntax or special key names.
     var codes = str2list(raw)
     var lhs = join(mapnew(codes, (_, code) => '<Char-' .. code .. '>'), '')
+    # Redefining in place keeps the old priority on a reused panel.
+    if has_key(local, raw)
+      execute 'nunmap <buffer> ' .. lhs
+    endif
     execute 'nnoremap <silent><buffer>' .. (fast ? '<nowait> ' : ' ') .. lhs
       .. ' <ScriptCmd>PanelHandleKey(0, list2str(' .. string(codes) .. '), true)<CR>'
+    for size in range(1, strlen(raw) - 1)
+      refresh[strpart(raw, 0, size)] = true
+    endfor
   endfor
 enddef
 
