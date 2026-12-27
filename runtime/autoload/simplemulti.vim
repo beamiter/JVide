@@ -1184,6 +1184,42 @@ export def Unique(foldcase: bool = false): bool
   return Refine(state, kept)
 enddef
 
+# Count once per key, then retain every occurrence in file order, including
+# the first. A key covers a single selection or one whole row of fields.
+def RefineByFrequency(state: dict<any>, ordered: list<dict<any>>, keys: list<string>,
+    invert: bool, cols: number = 1): bool
+  var counts: dict<number> = {}
+  for key in keys
+    counts[key] = get(counts, key, 0) + 1
+  endfor
+  var kept: list<dict<any>> = []
+  for i in range(len(keys))
+    if (counts[keys[i]] > 1) != invert
+      if cols == 1
+        add(kept, ordered[i])
+      else
+        var start = i * cols
+        extend(kept, ordered[start : start + cols - 1])
+      endif
+    endif
+  endfor
+  return Refine(state, kept, state.items[state.primary])
+enddef
+
+export def Repeated(invert: bool = false): bool
+  var state = LiveState(bufnr())
+  if empty(state) || !&l:modifiable || &l:readonly
+    return false
+  endif
+  var ordered = FileOrder(state.items)
+  var texts = SelectedText(ordered)
+  if empty(texts)
+    echo '[SimpleMulti] Comparing occurrences requires text selections'
+    return false
+  endif
+  return RefineByFrequency(state, ordered, texts, invert)
+enddef
+
 # Collect variable-width matches from live source lines. A count-only
 # :substitute would replace the user's repeat-substitute expression even
 # with :keeppatterns. Use the same bounded scan as literal selections.
@@ -2331,7 +2367,7 @@ enddef
 export def CompleteOrder(lead: string, cmdline: string, pos: number): list<string>
   var prefix = strpart(cmdline, 0, pos - strlen(lead))
   var choices: list<string> = []
-  if prefix =~# '\mSimpleMulti\%(Sort\|Unique\)Rows!\=\s\+$'
+  if prefix =~# '\mSimpleMulti\%(Sort\|Unique\|Repeated\)Rows!\=\s\+$'
     if prefix =~# '\mSimpleMultiSortRows!\=\s\+$'
       choices = ['natural']
     endif
@@ -2423,6 +2459,10 @@ export def CanUniqueRows(): bool
   return !empty(GridShape(EditableState()))
 enddef
 
+export def CanRepeatedRows(): bool
+  return !empty(GridShape(EditableState()))
+enddef
+
 # Charge each participating line once, including unselected text.
 def EditableGrid(column: number = 1): dict<any>
   var state = EditableState()
@@ -2502,14 +2542,33 @@ def RowKey(fields: list<string>, start: number, cols: number): string
   return join(parts, '')
 enddef
 
-export def UniqueRows(args: string = '', last: bool = false): bool
+def KeyedGrid(args: string): dict<any>
   var column = trim(args, " \t")
   var parsed = column ==# '' ? [1] : Decimal(column)
   if empty(parsed)
     echo '[SimpleMulti] Expected a selected column or no argument'
-    return false
+    return {}
   endif
   var grid = EditableGrid(parsed[0])
+  if empty(grid)
+    return {}
+  endif
+  var keys: list<string> = []
+  for row in range(grid.rows)
+    var start = row * grid.cols
+    add(keys, column ==# '' ? RowKey(grid.fields, start, grid.cols) : grid.fields[start + grid.key])
+  endfor
+  grid.keys = keys
+  return grid
+enddef
+
+export def RepeatedRows(args: string = '', invert: bool = false): bool
+  var grid = KeyedGrid(args)
+  return !empty(grid) && RefineByFrequency(grid.state, grid.ordered, grid.keys, invert, grid.cols)
+enddef
+
+export def UniqueRows(args: string = '', last: bool = false): bool
+  var grid = KeyedGrid(args)
   if empty(grid)
     return false
   endif
@@ -2518,11 +2577,11 @@ export def UniqueRows(args: string = '', last: bool = false): bool
   var seen: dict<bool> = {}
   var starts: list<number> = []
   for row in range(grid.rows)
-    var start = (last ? grid.rows - row - 1 : row) * grid.cols
-    var key = column ==# '' ? RowKey(grid.fields, start, grid.cols) : grid.fields[start + grid.key]
+    var index = last ? grid.rows - row - 1 : row
+    var key = grid.keys[index]
     if !has_key(seen, key)
       seen[key] = true
-      add(starts, start)
+      add(starts, index * grid.cols)
     endif
   endfor
   if last

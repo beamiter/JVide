@@ -6,6 +6,8 @@
 |:SimpleMultiExtract|          Select matches or fields inside the selections.
 |:SimpleMultiSlice|            Keep selections by position, globally or per line.
 |:SimpleMultiUniqueRows|       Keep whole records by one key or all fields.
+|:SimpleMultiRepeated|         Keep repeated text or text seen only once.
+|:SimpleMultiRepeatedRows|     Keep rows with repeated or single keys.
 *:SimpleMultiSkip*             Move the primary to the next unselected match.
 *:SimpleMultiFocusNext*        Cycle forward through selections, with count.
 *:SimpleMultiFocusPrev*        Cycle backward through selections, with count.
@@ -317,6 +319,52 @@ keys. Example for copying distinct matching lines to register a >
     the current selections and history untouched.
     Normal-mode targets <Plug>(simplemulti-unique-rows) and
     <Plug>(simplemulti-unique-rows-last) compare all selected fields.
+
+                                                   *:SimpleMultiRepeated*
+:SimpleMultiRepeated[!]
+    Keep every occurrence of selected text that appears at least
+    twice, including the first. Add ! to keep only text that appears
+    once. For example, with "red blue red Green green" >
+        :SimpleMultiSearch \S\+
+        :SimpleMultiRepeated
+<
+    Both copies of red remain selected. Run |:SimpleMultiUndo| followed
+    by :SimpleMultiRepeated! to select blue, Green and green. To keep
+    one copy of each distinct value instead, use |:SimpleMultiUnique|.
+
+                                               *:SimpleMultiRepeatedRows*
+:SimpleMultiRepeatedRows[!] [column]
+    Keep all selected fields on every row whose key occurs on at least
+    two rows. Add ! to keep rows whose key occurs only once. With no
+    column, the key is the sequence of selected fields on the row,
+    including field boundaries. To compare one field, count from 1 on
+    the left or -1 on the right. Tab completes column numbers. The
+    same rectangular selection and limits as |:SimpleMultiUniqueRows|
+    apply.
+
+    To review every record that shares a letter in the fruit example
+    above, start with the original three lines and run >
+        :SimpleMultiSearch [^=,;]\+
+        :SimpleMultiSlice line 2:
+        :SimpleMultiRepeatedRows 2
+<
+    The six fields on the apple and banana rows remain selected. Run
+    |:SimpleMultiUndo| followed by :SimpleMultiRepeatedRows! -2 to
+    select only the three fields on the middle row.
+
+    Both commands count only active selections and compare exact bytes
+    regardless of 'ignorecase'. They preserve the text and cursor. If
+    the primary selection is removed, the first remaining selection
+    becomes primary. |:SimpleMultiAll| stays within the result. Use
+    |:SimpleMultiUndo| and |:SimpleMultiRedo| to move between sets.
+    Invalid input, insertion cursors and an empty result leave the
+    current selections and history intact.
+
+    Normal-mode targets <Plug>(simplemulti-repeated) and
+    <Plug>(simplemulti-repeated-once) compare individual selections.
+    <Plug>(simplemulti-repeated-rows) and
+    <Plug>(simplemulti-repeated-rows-once) compare all selected fields
+    per row. The targets ending in -once correspond to !.
 
 :[range]SimpleMultiSearch [pattern]
     Collect non-overlapping matches in the current buffer, one line at a
@@ -681,12 +729,19 @@ selection when supported. Clipboard reads may be asynchronous. Replacing
 the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
+simplemulti#CanRepeatedRows()
 simplemulti#CanUniqueRows()
 simplemulti#CanSortRows()
 simplemulti#CanTranspose()
     Check the selection counts, shape and editable state without
     reading any text. The command checks the byte limit and field
     boundaries before applying any change.
+simplemulti#Repeated([{invert}])
+simplemulti#RepeatedRows([{args} [, {invert}]])
+    Apply |:SimpleMultiRepeated| or |:SimpleMultiRepeatedRows|. Pass a
+    column number as a string or omit it to compare complete rows of
+    selected fields. Set {invert} to true for keys seen just once.
+    Return true for a nonempty result, including an unchanged set.
 simplemulti#UniqueRows([{args} [, {last}]])
     Apply |:SimpleMultiUniqueRows|. Pass a column as a string or omit it
     to compare all selected fields. Pass true for the last occurrence.
