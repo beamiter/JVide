@@ -158,6 +158,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderMarkFromTree	simplefinder.txt	/*:SimpleFinderMarkFromTree*
 :SimpleFinderMarkRedo	simplefinder.txt	/*:SimpleFinderMarkRedo*
 :SimpleFinderMarkRepeated	simplefinder.txt	/*:SimpleFinderMarkRepeated*
+:SimpleFinderMarkSlice	simplefinder.txt	/*:SimpleFinderMarkSlice*
 :SimpleFinderMarkSort	simplefinder.txt	/*:SimpleFinderMarkSort*
 :SimpleFinderMarkTree	simplefinder.txt	/*:SimpleFinderMarkTree*
 :SimpleFinderMarkUndo	simplefinder.txt	/*:SimpleFinderMarkUndo*
@@ -304,6 +305,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiSearch	simplemulti.txt	/*:SimpleMultiSearch*
 :SimpleMultiSkip	simplemulti.txt	/*:SimpleMultiSkip*
 :SimpleMultiSlice	simplemulti.txt	/*:SimpleMultiSlice*
+:SimpleMultiSliceRows	simplemulti.txt	/*:SimpleMultiSliceRows*
 :SimpleMultiSort	simplemulti.txt	/*:SimpleMultiSort*
 :SimpleMultiSortRows	simplemulti.txt	/*:SimpleMultiSortRows*
 :SimpleMultiSubstitute	simplemulti.txt	/*:SimpleMultiSubstitute*
@@ -381,6 +383,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeMarkArgs	simpletree.txt	/*:SimpleTreeMarkArgs*
 :SimpleTreeMarkClear	simpletree.txt	/*:SimpleTreeMarkClear*
 :SimpleTreeMarkFile	simpletree.txt	/*:SimpleTreeMarkFile*
+:SimpleTreeMarkFilter	simpletree.txt	/*:SimpleTreeMarkFilter*
 :SimpleTreeMarkIntersectArgs	simpletree.txt	/*:SimpleTreeMarkIntersectArgs*
 :SimpleTreeMarkIntersectFile	simpletree.txt	/*:SimpleTreeMarkIntersectFile*
 :SimpleTreeMarkIntersectRegister	simpletree.txt	/*:SimpleTreeMarkIntersectRegister*
@@ -877,6 +880,7 @@ g:simplewhichkey_sort	simplewhichkey.txt	/*g:simplewhichkey_sort*
 g:simplewhichkey_width	simplewhichkey.txt	/*g:simplewhichkey_width*
 jvide	jvide.txt	/*jvide*
 jvide-argument-history	jvide.txt	/*jvide-argument-history*
+jvide-argument-slice	jvide.txt	/*jvide-argument-slice*
 jvide-color-mouse	jvide.txt	/*jvide-color-mouse*
 jvide-colors	jvide.txt	/*jvide-colors*
 jvide-daemon	jvide.txt	/*jvide-daemon*
@@ -891,6 +895,7 @@ jvide-review	jvide.txt	/*jvide-review*
 jvide-review-compare	jvide.txt	/*jvide-review-compare*
 jvide-review-merge	jvide.txt	/*jvide-review-merge*
 jvide-review-order	jvide.txt	/*jvide-review-order*
+jvide-review-slice	jvide.txt	/*jvide-review-slice*
 jvide-search	jvide.txt	/*jvide-search*
 jvide-terminal	jvide.txt	/*jvide-terminal*
 jvide-terminal-preview	jvide.txt	/*jvide-terminal-preview*
@@ -985,6 +990,7 @@ simplefinder-mappings	simplefinder.txt	/*simplefinder-mappings*
 simplefinder-mark-history	simplefinder.txt	/*simplefinder-mark-history*
 simplefinder-mark-order	simplefinder.txt	/*simplefinder-mark-order*
 simplefinder-mark-repeated	simplefinder.txt	/*simplefinder-mark-repeated*
+simplefinder-mark-slice	simplefinder.txt	/*simplefinder-mark-slice*
 simplefinder-mark-unique	simplefinder.txt	/*simplefinder-mark-unique*
 simplefinder-plugs	simplefinder.txt	/*simplefinder-plugs*
 simplefinder-preview	simplefinder.txt	/*simplefinder-preview*
@@ -1168,6 +1174,7 @@ simpleterminal-remote	simpleterminal.txt	/*simpleterminal-remote*
 simpleterminal-workbench	simpleterminal.txt	/*simpleterminal-workbench*
 simpleterminal.txt	simpleterminal.txt	/*simpleterminal.txt*
 simpletree	simpletree.txt	/*simpletree*
+simpletree#CanMarkFilter()	simpletree.txt	/*simpletree#CanMarkFilter()*
 simpletree#CanRedoMarks()	simpletree.txt	/*simpletree#CanRedoMarks()*
 simpletree#CanUndoMarks()	simpletree.txt	/*simpletree#CanUndoMarks()*
 simpletree#ExternalDropDirectory()	simpletree.txt	/*simpletree#ExternalDropDirectory()*
@@ -1181,9 +1188,11 @@ simpletree#FilterPaths()	simpletree.txt	/*simpletree#FilterPaths()*
 simpletree#FilterRegister()	simpletree.txt	/*simpletree#FilterRegister()*
 simpletree#FilterRevision()	simpletree.txt	/*simpletree#FilterRevision()*
 simpletree#MarkArgs()	simpletree.txt	/*simpletree#MarkArgs()*
+simpletree#MarkFilter()	simpletree.txt	/*simpletree#MarkFilter()*
 simpletree#MarkPaths()	simpletree.txt	/*simpletree#MarkPaths()*
 simpletree#MarkPattern()	simpletree.txt	/*simpletree#MarkPattern()*
 simpletree#MarkPatternView()	simpletree.txt	/*simpletree#MarkPatternView()*
+simpletree#MarkRevision()	simpletree.txt	/*simpletree#MarkRevision()*
 simpletree#MarkedCount()	simpletree.txt	/*simpletree#MarkedCount()*
 simpletree#ValidateMarkedFiles()	simpletree.txt	/*simpletree#ValidateMarkedFiles()*
 simpletree-backend	simpletree.txt	/*simpletree-backend*

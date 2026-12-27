@@ -163,13 +163,27 @@ jvide --review-from ../combined.json --items :100 --print-paths > ../files.txt
    行号分组，用 =file= 按文件分组。每组保留第一项，加 =--keep-last= 保留最后一项。
 4. 用 =--sort-review asc= 按相对路径的原始字节、行号、字节列升序排列，
    =desc= 降序排列。相同位置的条目保持相对顺序。省略时按保留项在输入中的原顺序输出。
-5. 最后应用 =--skip-per-file= 和 =--limit-per-file=。例如每行保留最后一处匹配，
+5. 用 =--slice= 按当前顺序取项，或用 =--exclude-slice= 排除指定位置。
+6. 最后应用 =--skip-per-file= 和 =--limit-per-file=。例如每行保留最后一处匹配，
    每个文件只看行号最靠前的 10 项。
 
 #+begin_src sh
 jvide --review-from ../combined.json --unique-by line --keep-last \
   --sort-review asc --limit-per-file 10
 #+end_src
+
+例如要在每个文件中各取最后两条结果，或在每行中跳过第一处、只查看后续匹配。
+
+#+begin_src sh
+jvide --review-from ../combined.json --sort-review asc --slice-by file --slice=-2:
+jvide --review-from ../combined.json --slice-by line --exclude-slice 1 --print-locations
+#+end_src
+
+=--slice= 按排序后的顺序从 1 开始计数，=--items= 始终使用最初的编号。
+省略 =--slice-by= 时在整个列表中计数，也可按 =file=、=line=、=position= 或 =item=
+分组。同一组的记录不必相邻，取出后仍保持相对顺序。=odd= 和 =even= 分别取奇数项和
+偶数项，=2:8:3= 取第 2、5、8 项，=-1= 取最后一项。区间包含两端，省略起点或终点
+表示取到相应边界。先把区间裁到组内，再按正步长取项。带负号的范围请写成 =--slice=-2:= 。
 
 =--compare-by=、=--repeated-by=、=--single-by= 和 =--unique-by= 都可以按
 =item=、=position=、=line= 或 =file= 分组。=--review-op= 默认比较整条记录。
@@ -743,6 +757,11 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 =xor= 只看差异。比较跳过已清除的视图，目录只匹配自身。运算不会改动标记。
 若结果为空、任一路径失效或两批路径与结果合计超过 4 MiB，保留当前视图和历史。
 
+确认当前筛选符合预期后，执行 =:SimpleTreeMarkFilter replace= 用这批路径替换所有标记。
+省略参数会追加标记。=intersect= 只保留这批路径中的标记，=subtract= 取消这批路径的标记，
+=xor= 则逐个反转。使用保存的完整路径集合，包括隐藏和折叠的项，自动显示的祖先目录不计入。
+按 =gU= 整批撤销，=gR= 重做。撤销或重做时若发现路径类型改变，会停止本次操作。
+
 要从当前树中挑选文件，按相对树根的路径匹配 Vim 正则。例如标记展开的 =src= 中所有
 可见的 Rust 文件，再取消生成目录中的标记。
 
@@ -1266,6 +1285,7 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 | 标记多项 | =Ctrl-D= 标记或取消当前项。=Ctrl-B= 全选当前筛选结果，已全选时取消这些标记 |
 | 查找重复行 | =Shift-F2= 保留每个文件中同一起始行有多条标记的所有项，=Shift-F3= 只保留单次标记的行。只处理可见标记 |
 | 标记去重 | =Shift-F6= 在当前可见的标记中，每个文件的每个起始行只保留第一项。隐藏标记不变 |
+| 按序号取标记 | =F7= 输入 =-2:= 每个文件保留末两项，=line 2= 每行保留第二项，=!all odd= 去掉奇数项。只计可见标记 |
 | 撤销和重做 | =Shift-F9= 撤销一次标记或选段操作，=Shift-F10= 重做。批量操作只占一步 |
 | 精选行列 | 在预览中用 =/= 查找或用 =:= 定位，再按 =Ctrl-L= 把该位置带回列表并标记 |
 | 选中一块 | 在本地直连终端的 Git 或搜索命中预览里按 =H= ，再按 =Ctrl-L= 带回整块 |
@@ -2709,6 +2729,22 @@ long=xxx;2
 保留只出现一次的选区。分别对应 =:SimpleMultiRepeated= 和 =:SimpleMultiRepeated!= 。
 比较区分大小写。没有符合条件的选区时，原选区与选区历史保持不变。
 
+*** 按出现顺序选择重复值和整行字段
+
+沿用上面的水果示例，完成搜索并去掉行首标签后，按 =Space xi= 输入 =value 2=，
+只选第二次出现的 =A=（在丙行）。按 =Space xU= 恢复，再按 =Space x/= 输入 =2 2=，
+以第二列的值分组，保留每组第二行的所有字段。此时选中 =banana=、=A= 和 =3= 。
+两种操作都只改变选区。也可以直接执行以下命令。
+
+#+begin_src vim
+:SimpleMultiSlice value 2
+:SimpleMultiUndo
+:SimpleMultiSliceRows 2 2
+#+end_src
+
+=Space x?= 或 =:SimpleMultiSliceRows!= 排除指定的行。第一个参数是组内序号或区间，
+第二个参数是分组列，省略列号时比较一行中所有选中字段。列号 =-1= 表示末列。
+
 *** 接着编辑上次的结果
 
 批量编辑后，在保存或继续修改文件前，按 =Space x.= 或运行 =:SimpleMultiReselect= 选中新文字。
@@ -3347,6 +3383,12 @@ quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被�
 多条标记会一起保留，包括各自的匹配范围。单条标记里的多处命中只算一条标记。
 按 =Shift-F3= 或执行 =:SimpleFinderMarkRepeated! line= 仅保留只标记一次的行，也可将 =line=
 换成 =file= 或 =position=。没有符合条件的组时原列表保持不变。
+
+在 =F4= 标记复核中，按冒号可直接输入 Vim 命令，按 =Esc= 取消。回到普通搜索后，
+冒号仍是查询文字。要保留每个文件最后两条标记，执行 =:SimpleFinderMarkSlice file -2:= 。
+复核顺序就是计数顺序，包括当前查询隐藏的标记。也可将 =file= 换成 =line=（文件和行）、
+=position=（文件、行和起始字节列）或 =all=（全部一起计数）。加 =!= 排除这些位置。
+按 =Shift-F9= 可整批撤销。
 
 在 =:SimpleFinderFiles= 中退格或重新输入刚才的查询时，后端可以直接恢复排名、
 高亮和命中数，中文和特殊匹配符也适用。至少有 2,000 个文件时，后端在同一份

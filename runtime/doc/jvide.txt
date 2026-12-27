@@ -330,9 +330,10 @@ to retain the last.
 
 Survivors stay in their original order. To sort them by relative path
 bytes, line and byte column, add --sort-review asc or --sort-review desc.
-Equal positions retain their relative order in both directions. Per-file
-skips and limits apply last. For example, take the last match on each
-line, then open the first ten matching lines in each file >
+Equal positions retain their relative order in both directions. Optional
+|jvide-review-slice| comes next, then per-file skips and limits.
+For example, take the last match on each line, then open the first ten
+matching lines in each file >
     jvide --review-from combined.json --unique-by line --keep-last \
       --sort-review asc --limit-per-file 10
 <
@@ -340,6 +341,23 @@ line, then open the first ten matching lines in each file >
 Use --print-review to save just the selected records and the checksums
 of files they refer to, --print-locations to export jumps or --print-paths
 to export distinct paths. Empty exports exit 1. Invalid input exits 2.
+
+                                                    *jvide-review-slice*
+Use --slice to keep positions after filtering, deduplication and sorting.
+Use --exclude-slice to omit those positions. Both operate before paging.
+The default is one list. With --slice-by file, line, position or item,
+number each group independently in the current order. Interleaved groups
+stay interleaved. For the original input numbers, use --items instead.
+
+Use odd, even, a nonzero index or start:end[:step] as in |:SimpleMultiSlice|.
+Count from 1 or use negative indices to count from the end. Ranges include
+both endpoints. An omitted bound means the start or end of the group.
+Clip to the available rows before applying a positive step. Attach a
+negative range to its option using =. For example, take the last two
+records per file, or skip the first occurrence on each line >
+    jvide --review-from combined.json --sort-review asc --slice-by file --slice=-2:
+    jvide --review-from combined.json --slice-by line --exclude-slice 1
+<
 
                                                        *jvide-search*
 Search the current directory or import an existing ripgrep result in
@@ -683,8 +701,18 @@ In the list, marks are grouped by file and starting line. Shift-F2 keeps
 all marks in groups of at least two. Shift-F3 keeps single occurrences.
 Shift-F6 keeps the first visible mark per group. These three keys only
 count and update visible marks. An empty result leaves all marks intact.
-Shift-F9 undoes one mark change,
-including a batch, a preview selection or deduplication. Shift-F10
+
+                                                   *jvide-argument-slice*
+Press F7 to select positions within the visible marks. Enter 2 for the
+second mark per file, line -1 for the last one on each line, or !all odd
+to remove every other mark starting with the first. The optional group
+is file (default), line, position or all. Use the same index syntax as
+|:SimpleFinderMarkSlice|. A leading ! excludes the selected positions.
+Hidden marks, exact ranges and list order survive. Esc cancels input.
+If no visible mark would remain, the selection stays intact.
+
+Shift-F9 undoes one mark change, including a batch, a preview selection
+or deduplication. Shift-F10
 redoes it. The filter stays in place. Restoring excerpts and positions
 seen in code search checks their contents before changing any marks.
 If a check fails, the entire step remains available for retry.
@@ -692,7 +720,7 @@ If a check fails, the entire step remains available for retry.
 Each menu keeps up to 32 steps, 8192 changed entries and 8 MiB of exact
 match line text across both directions. A single CTRL-B changing more
 than 8192 entries in a large manual argument list applies the change
-and clears history with a notice. Shift-F2, Shift-F3 and Shift-F6 refuse
+and clears history with a notice. F7, Shift-F2, Shift-F3 and Shift-F6 refuse
 to drop more than 8192 entries at once.
 
 In a direct local terminal on the five hosts, use V in a preview to
