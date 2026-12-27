@@ -149,20 +149,38 @@ jvide --review-from ../combined.json --items :100 --print-paths > ../files.txt
 合并时按输入顺序连续编号，从 1 开始。=--items 4= 只取第 4 项，=--items 10:20=
 包含两端，=--items 21:= 选第 21 项到末尾。可重复指定范围，排除项 =--exclude-items=
 优先。编号始终指向筛选前的条目，=--lines= 仍指文件行号。按编号、路径和行号筛选后，
-默认仍保留所有重复项。要缩小清单，可以按以下顺序处理。
+默认仍保留所有重复项。可按以下顺序比较、筛选和整理清单。
 
-1. 用 =--unique-by item= 或简写 =--unique-items= 合并完全相同的记录。
+1. 比较多份清单时，=--review-op intersect= 保留每份清单都有的组，
+   =subtract= 保留只在第一份清单出现的组，=xor= 保留出现在奇数份清单中的组。
+   例如要看两份清单各自独有的行，用 =--review-op xor --compare-by line= 。
+   每份清单对同一组只计一次，即使这一组里有多条记录。比较会保留符合条件的全部原始记录。
+2. 查找重复项时，=--repeated-by line= 保留同一文件同一起始行上出现两次及以上的所有记录，
+   包括第一条。=--single-by line= 只保留出现一次的行。这里按记录数统计，一份清单也能用。
+3. 用 =--unique-by item= 或简写 =--unique-items= 合并完全相同的记录。
    同一位置的不同匹配长度或改动块范围仍各自保留。若只关心跳转位置，用
    =--unique-by position= 比较文件、行号和起始字节列，或用 =line= 按文件和
    行号分组，用 =file= 按文件分组。每组保留第一项，加 =--keep-last= 保留最后一项。
-2. 用 =--sort-review asc= 按相对路径的原始字节、行号、字节列升序排列，
+4. 用 =--sort-review asc= 按相对路径的原始字节、行号、字节列升序排列，
    =desc= 降序排列。相同位置的条目保持相对顺序。省略时按保留项在输入中的原顺序输出。
-3. 最后应用 =--skip-per-file= 和 =--limit-per-file=。例如每行保留最后一处匹配，
+5. 最后应用 =--skip-per-file= 和 =--limit-per-file=。例如每行保留最后一处匹配，
    每个文件只看行号最靠前的 10 项。
 
 #+begin_src sh
 jvide --review-from ../combined.json --unique-by line --keep-last \
   --sort-review asc --limit-per-file 10
+#+end_src
+
+=--compare-by=、=--repeated-by=、=--single-by= 和 =--unique-by= 都可以按
+=item=、=position=、=line= 或 =file= 分组。=--review-op= 默认比较整条记录。
+例如要找出含 TODO 但没有 FIXME 的文件，再只看这些文件中同一行的多处 TODO，
+请在同一份未改动的工作区中运行以下命令。
+
+#+begin_src sh
+jvide --grep TODO --print-review > ../todos.json &&
+jvide --grep FIXME --print-review > ../fixmes.json &&
+jvide --review-from ../todos.json --review-from ../fixmes.json \
+  --review-op subtract --compare-by file --repeated-by line --print-locations
 #+end_src
 
 合并的所有输入共用上面的数量和大小限制。标准输入 =-= 仅能使用一次。若同一个文件的
@@ -713,6 +731,18 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 最多保留 32 个视图，路径合计 4 MiB。名称搜索可以后退，但不会记入历史。
 重设树根或关闭最后一个树窗口后清空历史。
 
+在文件树中可以对比最近两批已保存的路径。例如只看当前参数列表与 quickfix 共有的文件。
+
+#+begin_src vim
+:SimpleTreeFilterArgs
+:SimpleTreeFilterQuickfix
+:SimpleTreeFilterCombine intersect
+#+end_src
+
+按 =[F= 回到第二批，再试 =union= 合并两批、=subtract= 从第一批减去第二批或
+=xor= 只看差异。比较跳过已清除的视图，目录只匹配自身。运算不会改动标记。
+若结果为空、任一路径失效或两批路径与结果合计超过 4 MiB，保留当前视图和历史。
+
 要从当前树中挑选文件，按相对树根的路径匹配 Vim 正则。例如标记展开的 =src= 中所有
 可见的 Rust 文件，再取消生成目录中的标记。
 
@@ -1234,6 +1264,7 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 | 比较多个位置 | 按 =Ctrl-L= 预览，用 =[= / =]= 在筛选结果间切换。预览不会消耗首次定位 |
 | 打开 | 回车或双击在当前窗口打开。=Ctrl-V= 左右分屏，=Ctrl-X= 上下分屏，=Ctrl-T= 新标签页 |
 | 标记多项 | =Ctrl-D= 标记或取消当前项。=Ctrl-B= 全选当前筛选结果，已全选时取消这些标记 |
+| 查找重复行 | =Shift-F2= 保留每个文件中同一起始行有多条标记的所有项，=Shift-F3= 只保留单次标记的行。只处理可见标记 |
 | 标记去重 | =Shift-F6= 在当前可见的标记中，每个文件的每个起始行只保留第一项。隐藏标记不变 |
 | 撤销和重做 | =Shift-F9= 撤销一次标记或选段操作，=Shift-F10= 重做。批量操作只占一步 |
 | 精选行列 | 在预览中用 =/= 查找或用 =:= 定位，再按 =Ctrl-L= 把该位置带回列表并标记 |
@@ -2667,6 +2698,17 @@ long=xxx;2
 省略列号的 =:SimpleMultiUniqueRows= 按每行所有选中字段的组合去重，区分大小写。
 选区形状和大小限制与按列排序相同。按 =Space xU= 恢复去重前的选区。
 
+*** 找出所有重复值
+
+沿用上面的三行示例，完成前两步后，按 =Space xm= 输入 =2=，或执行
+=:SimpleMultiRepeatedRows 2=。甲和丙的第二个字段都是 =A=，这两行中的六个字段
+都会保留。按 =Space xU= 恢复原选区，再按 =Space xM= 输入 =2=，只留下乙的三个字段。
+省略列号时，=:SimpleMultiRepeatedRows= 和 =:SimpleMultiRepeatedRows!= 比较整组选中字段。
+
+若只比较各选区的文字，按 =Space x2= 保留出现至少两次的所有选区，按 =Space x1=
+保留只出现一次的选区。分别对应 =:SimpleMultiRepeated= 和 =:SimpleMultiRepeated!= 。
+比较区分大小写。没有符合条件的选区时，原选区与选区历史保持不变。
+
 *** 接着编辑上次的结果
 
 批量编辑后，在保存或继续修改文件前，按 =Space x.= 或运行 =:SimpleMultiReselect= 选中新文字。
@@ -3296,6 +3338,11 @@ quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被�
 第一项及其完整匹配，焦点跟随保留项。用 =:SimpleFinderMarkUnique! line= 保留末项，
 用 =:SimpleFinderMarkUnique position= 区分起始字节列，或用
 =:SimpleFinderMarkUnique file= 每个文件只留一项。=Shift-F9= 可整批撤销。
+
+要检查多轮搜索的重叠范围，在 =F4= 复核列表中按 =Shift-F2=，同一文件同一行的
+多条标记会一起保留，包括各自的匹配范围。单条标记里的多处命中只算一条标记。
+按 =Shift-F3= 或执行 =:SimpleFinderMarkRepeated! line= 仅保留只标记一次的行，也可将 =line=
+换成 =file= 或 =position=。没有符合条件的组时原列表保持不变。
 
 在 =:SimpleFinderFiles= 中退格或重新输入刚才的查询时，后端可以直接恢复排名、
 高亮和命中数，中文和特殊匹配符也适用。至少有 2,000 个文件时，后端在同一份

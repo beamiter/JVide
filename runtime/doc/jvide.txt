@@ -286,9 +286,41 @@ filtering. Repeat --items or --exclude-items with N, FIRST:LAST, :LAST
 or FIRST: for inclusive ranges. Exclusion wins. Use --lines for source
 line numbers. All duplicates are kept by default.
 
+                                                   *jvide-review-compare*
+To compare saved reviews, repeat --review-from and use --review-op.
+Each input counts at most once per group, even if several items match.
+Comparison happens after path, item number and source line filtering.
+An input with no surviving rows still counts as an input.
+
+  intersect   Keep groups present in every input.
+  subtract    Keep groups present in the first input and no other.
+  xor         Keep groups present in an odd number of inputs. With two
+              reviews this shows what appears in only one of them.
+
+Choose a key from |jvide-review-order| with --compare-by. The default is
+item. All occurrences in surviving groups stay in their original order.
+Omit --review-op to merge inputs without a membership check.
+
+Next, --repeated-by keeps every occurrence in groups of at least two
+rows. Use --single-by for groups of exactly one row. These two options
+count individual rows and also work with a single review. They accept the
+same keys as --compare-by, independently of the key used for comparison.
+For example, find files with TODO but no FIXME, then show lines with
+more than one TODO in those files >
+    jvide --grep TODO --print-review > ../todos.json &&
+    jvide --grep FIXME --print-review > ../fixmes.json &&
+    jvide --review-from ../todos.json --review-from ../fixmes.json \
+      --review-op subtract --compare-by file --repeated-by line \
+      --print-locations
+<
+To open each matching line just once, replace --print-locations with
+--unique-by line. All input records and files are checked before any
+filtering or comparison, including records that will be discarded.
+
                                                     *jvide-review-order*
-After filtering, use --unique-by with one of these keys to keep the
-first surviving item per group. Add --keep-last to retain the last.
+After filtering and optional comparison, use --unique-by with one of
+these keys to keep the first surviving item per group. Add --keep-last
+to retain the last.
 
   item       Entire record, including range and checksum. --unique-items
              is shorthand for --unique-by item.
@@ -414,6 +446,9 @@ Add ! to intersect with explicit file marks.
 In the tree, [F and ]F revisit previous and next path sets, even after
 gF. The original list, register or Git query is not read again. See
 |:SimpleTreeFilterBack| and |:SimpleTreeFilterForward|.
+To compare two saved views use |:SimpleTreeFilterCombine|. For example,
+apply |:SimpleTreeFilterArgs|, then |:SimpleTreeFilterQuickfix| and run
+:SimpleTreeFilterCombine subtract to see arguments outside quickfix.
 
 To mark visible files by root-relative path, use |:SimpleTreeMarkPattern|
 with a Vim pattern. Add ! to remove matching marks. For example >
@@ -466,6 +501,13 @@ even from an empty selection. See |:SimpleMultiUndo|, |:SimpleMultiRedo|,
 |:SimpleMultiExtract| and |:SimpleMultiSlice|. For whole words during live
 grep in Vim, press CTRL-] in |:SimpleFinderIGrep|.
 
+Use Space x2 to keep all occurrences of repeated text or Space x1 to
+keep only single occurrences. With multiple selected fields per row,
+use Space xm and enter a column to keep all rows with repeated values
+there. Space xM keeps rows where that value occurs once. Count from 1
+on the left or -1 on the right. See |:SimpleMultiRepeated| and
+|:SimpleMultiRepeatedRows| for comparisons across whole rows.
+
 Press F6 in local Files, Grep, IGrep or Symbols to narrow the search by
 path. Enter src/** first, then press F6 again and enter *.py. To remove
 temporary filters, enter - at the F6 prompt. In Grep and IGrep, CTRL-B
@@ -482,6 +524,9 @@ byte column, descending if already ascending. Shift-F6 keeps the first
 mark on each line of each file in the current review order. See
 |:SimpleFinderMarkSort|, |:SimpleFinderMarkUnique|, |simplefinder-mark-order|,
 |:SimpleFinderReview| and |simplefinder-keys|.
+Shift-F2 keeps all marks on lines marked more than once. Shift-F3 keeps
+lines marked once. A single mark covering several matches counts once.
+See |:SimpleFinderMarkRepeated| for comparisons by file or position.
 Shift-F9 undoes a mark change, including clearing the entire review.
 Shift-F10 redoes it. See |:SimpleFinderMarkUndo| and |:SimpleFinderMarkRedo|.
 With SimpleTree open in the same tab, F5 adds the marked local files to
@@ -634,8 +679,11 @@ choose a fresh preview position or unmark the entry before exporting.
 Esc in the list discards the marks.
 
                                                    *jvide-argument-history*
-In the list, Shift-F6 keeps the first visible mark per file and starting
-line. Hidden marks are untouched. Shift-F9 undoes one mark change,
+In the list, marks are grouped by file and starting line. Shift-F2 keeps
+all marks in groups of at least two. Shift-F3 keeps single occurrences.
+Shift-F6 keeps the first visible mark per group. These three keys only
+count and update visible marks. An empty result leaves all marks intact.
+Shift-F9 undoes one mark change,
 including a batch, a preview selection or deduplication. Shift-F10
 redoes it. The filter stays in place. Restoring excerpts and positions
 seen in code search checks their contents before changing any marks.
@@ -644,8 +692,8 @@ If a check fails, the entire step remains available for retry.
 Each menu keeps up to 32 steps, 8192 changed entries and 8 MiB of exact
 match line text across both directions. A single CTRL-B changing more
 than 8192 entries in a large manual argument list applies the change
-and clears history with a notice. Shift-F6 refuses to drop more than
-8192 entries at once.
+and clears history with a notice. Shift-F2, Shift-F3 and Shift-F6 refuse
+to drop more than 8192 entries at once.
 
 In a direct local terminal on the five hosts, use V in a preview to
 select whole lines. CTRL-L carries the range back to the list. Preview

@@ -157,6 +157,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderMarkDown	simplefinder.txt	/*:SimpleFinderMarkDown*
 :SimpleFinderMarkFromTree	simplefinder.txt	/*:SimpleFinderMarkFromTree*
 :SimpleFinderMarkRedo	simplefinder.txt	/*:SimpleFinderMarkRedo*
+:SimpleFinderMarkRepeated	simplefinder.txt	/*:SimpleFinderMarkRepeated*
 :SimpleFinderMarkSort	simplefinder.txt	/*:SimpleFinderMarkSort*
 :SimpleFinderMarkTree	simplefinder.txt	/*:SimpleFinderMarkTree*
 :SimpleFinderMarkUndo	simplefinder.txt	/*:SimpleFinderMarkUndo*
@@ -294,6 +295,8 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiPaste	simplemulti.txt	/*:SimpleMultiPaste*
 :SimpleMultiRedo	simplemulti.txt	/*:SimpleMultiRedo*
 :SimpleMultiRemove	simplemulti.txt	/*:SimpleMultiRemove*
+:SimpleMultiRepeated	simplemulti.txt	/*:SimpleMultiRepeated*
+:SimpleMultiRepeatedRows	simplemulti.txt	/*:SimpleMultiRepeatedRows*
 :SimpleMultiReplace	simplemulti.txt	/*:SimpleMultiReplace*
 :SimpleMultiReselect	simplemulti.txt	/*:SimpleMultiReselect*
 :SimpleMultiReverse	simplemulti.txt	/*:SimpleMultiReverse*
@@ -365,6 +368,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeFilterArgs	simpletree.txt	/*:SimpleTreeFilterArgs*
 :SimpleTreeFilterBack	simpletree.txt	/*:SimpleTreeFilterBack*
 :SimpleTreeFilterBookmarks	simpletree.txt	/*:SimpleTreeFilterBookmarks*
+:SimpleTreeFilterCombine	simpletree.txt	/*:SimpleTreeFilterCombine*
 :SimpleTreeFilterFile	simpletree.txt	/*:SimpleTreeFilterFile*
 :SimpleTreeFilterForward	simpletree.txt	/*:SimpleTreeFilterForward*
 :SimpleTreeFilterGit	simpletree.txt	/*:SimpleTreeFilterGit*
@@ -884,6 +888,7 @@ jvide-locations	jvide.txt	/*jvide-locations*
 jvide-per-file	jvide.txt	/*jvide-per-file*
 jvide-print-paths	jvide.txt	/*jvide-print-paths*
 jvide-review	jvide.txt	/*jvide-review*
+jvide-review-compare	jvide.txt	/*jvide-review-compare*
 jvide-review-merge	jvide.txt	/*jvide-review-merge*
 jvide-review-order	jvide.txt	/*jvide-review-order*
 jvide-search	jvide.txt	/*jvide-search*
@@ -979,6 +984,7 @@ simplefinder-keys	simplefinder.txt	/*simplefinder-keys*
 simplefinder-mappings	simplefinder.txt	/*simplefinder-mappings*
 simplefinder-mark-history	simplefinder.txt	/*simplefinder-mark-history*
 simplefinder-mark-order	simplefinder.txt	/*simplefinder-mark-order*
+simplefinder-mark-repeated	simplefinder.txt	/*simplefinder-mark-repeated*
 simplefinder-mark-unique	simplefinder.txt	/*simplefinder-mark-unique*
 simplefinder-plugs	simplefinder.txt	/*simplefinder-plugs*
 simplefinder-preview	simplefinder.txt	/*simplefinder-preview*
@@ -1172,6 +1178,7 @@ simpletree#FilterArgs()	simpletree.txt	/*simpletree#FilterArgs()*
 simpletree#FilterFile()	simpletree.txt	/*simpletree#FilterFile()*
 simpletree#FilterPaths()	simpletree.txt	/*simpletree#FilterPaths()*
 simpletree#FilterRegister()	simpletree.txt	/*simpletree#FilterRegister()*
+simpletree#FilterRevision()	simpletree.txt	/*simpletree#FilterRevision()*
 simpletree#MarkArgs()	simpletree.txt	/*simpletree#MarkArgs()*
 simpletree#MarkPaths()	simpletree.txt	/*simpletree#MarkPaths()*
 simpletree#MarkPattern()	simpletree.txt	/*simpletree#MarkPattern()*
