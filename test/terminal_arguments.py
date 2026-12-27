@@ -178,6 +178,79 @@ set t_u7= t_RV= t_RF= t_RB=
             self.assertTrue(fresh["args"][1].endswith("22:4"))
             self.assertNotIn("已选", fresh["title"])
 
+    def test_export_summary_title_button_does_not_publish_results(self):
+        with self.pty.editor("forge", self.setup, launch=self.launch) as start:
+            self.pty.resize(112)
+            self.pty.send(" ba")
+            menu = self.pty.wait(lambda s: len(s["args"]) == 4)
+            self.assertIn("F8 概览", menu["title"])
+            self.click_title(menu, "概览")
+            view = self.pty.wait(lambda s: "导出概览" in s.get("title", ""))
+            self.assertEqual(view["args"][:2], ["筛选结果  4 项", "文件      3 个"])
+            self.pty.send("\r")
+            back = self.pty.wait(lambda s: s["args"] == menu["args"])
+            self.assertEqual((back["pending"], back["local"], back["exported"]), (start["pending"], [], []))
+
+    def test_export_summary_long_paths_keep_counts_and_filenames_on_resize(self):
+        def launch(home):
+            base = "shared folder/" * 6
+            (home / base).mkdir(parents=True)
+            for name in ("项目A.py", "项目B.py"):
+                (home / base / name).write_text("one\ntwo\n")
+            (home / "list").write_text(f"{base}项目A.py:1\n{base}项目B.py:1\n{base}项目A.py:2\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--files-from", "list"]
+
+        with self.pty.editor("forge", self.setup, launch=launch):
+            self.pty.send(" ba\t")
+            menu = self.pty.wait(lambda s: s.get("selected") == 2 and len(s["args"]) == 3)
+            self.pty.send("\x1b[19~")
+            wide = self.pty.wait(lambda s: "导出概览" in s.get("title", ""))
+            self.pty.resize(36)
+            narrow = self.pty.wait(lambda s: s["panel"].get("core_width") == 31)
+            for view in (wide, narrow):
+                self.assertRegex(view["args"][-2], r"^2 项 .*项目A\.py$")
+                self.assertRegex(view["args"][-1], r"^1 项 .*项目B\.py$")
+            self.pty.resize(*menu["size"])
+            self.pty.wait(lambda s: s["args"] == wide["args"])
+            self.pty.send("\x1b[19~")
+            self.pty.wait(lambda s: s["args"] == menu["args"] and s.get("selected") == 2)
+
+    def test_export_summary_counts_hidden_marks_and_restores_query_and_focus(self):
+        summary = "\x1b[19~"
+        with self.pty.editor("forge", self.setup + self.excerpts, launch=self.launch) as start:
+            self.pty.send(" bafile\t")
+            menu = self.pty.wait(lambda s: s.get("selected") == 2 and len(s["args"]) == 2)
+            self.pty.send(summary)
+            view = self.pty.wait(lambda s: "导出概览" in s.get("title", ""))
+            self.assertEqual(view["args"][0], "筛选结果  2 项")
+            self.assertIn("中文 file[3].txt", view["args"][-1])
+            self.pty.send("\x1b[F")
+            self.pty.wait(lambda s: s.get("selected") == len(view["args"]))
+            self.pty.resize(31)
+            narrow = self.pty.wait(lambda s: s["panel"].get("core_width") == 26)
+            self.assertLessEqual(narrow["panel"]["width"], 31)
+            self.assertEqual(narrow["args"][:7], view["args"][:7])
+            self.pty.resize(*menu["size"])
+            self.pty.wait(lambda s: s["args"] == view["args"] and "导出概览" in s["title"])
+            self.pty.send(summary)
+            self.pty.wait(lambda s: s["args"] == menu["args"] and s.get("selected") == 2)
+            self.pty.send("\x02\x0cVkk\x0c")
+            picked = self.pty.wait(lambda s: len(s["args"]) == 2 and s["args"][1].endswith("20–22"))
+            self.pty.send("none" + summary)
+            hidden = self.pty.wait(lambda s: "导出概览" in s.get("title", ""))
+            self.assertEqual(hidden["args"][:2], ["已标记    2 项", "其中隐藏  2 项"])
+            self.assertIn("整行选段  1 项", hidden["args"])
+            self.assertEqual((hidden["pending"], hidden["exported"], hidden["local"], hidden["copied"]),
+                             (start["pending"], [], [], "original"))
+            self.pty.send("\x1b")
+            self.pty.wait(lambda s: "无匹配" in s["args"][0])
+            self.pty.send("\x15file")
+            self.pty.wait(lambda s: s["args"] == picked["args"])
+            self.pty.send("\x11")
+            result = self.pty.wait(lambda s: len(s["exported"]) == 2)
+            self.assertEqual([row[1:] for row in result["exported"]], [[2, 4], [20, 1]])
+            self.assertEqual(result["ends"], [0, 22])
+
     def test_argument_mark_history_keeps_hidden_occurrences_and_manual_ranges(self):
         undo, redo = "\x1b[20;2~", "\x1b[21;2~"
         with self.pty.editor("anvil", self.setup + self.excerpts, launch=self.launch) as start:
@@ -1836,6 +1909,35 @@ call writefile(['TODO'], 'outside.py')
             self.pty.wait(lambda s: s["text"] == "id_02_1_1")
             self.pty.send("u")
             self.pty.wait(lambda s: not s["modified"] and not s["multi_preview"])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_export_summary_to_group_template_preserves_original_fields(self):
+        def launch(home):
+            (home / "中文.txt").write_text("甲 A\nskip\n乙 A\n丙 B\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "[甲乙丙AB]", "--path", "中文.txt"]
+
+        with self.pty.editor("anvil", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS=""):
+            self.pty.send(" ba\x1bOR\x1b[19~")
+            view = self.pty.wait(lambda s: "导出概览" in s.get("title", ""))
+            self.assertIn("起始位置  6 处", view["args"])
+            self.assertIn("重复行    3 行", view["args"])
+            self.assertIn("精确匹配  6 项", view["args"])
+            self.pty.send("\r\x1bOS")
+            fields = ["甲", "A", "乙", "A", "丙", "B"]
+            self.pty.wait(lambda s: s["multi"] == fields)
+            template = "{row:2}-{field:1}-{text}-{occurrence}/{count}"
+            self.pty.send(" xt" + template)
+            preview = self.pty.wait(lambda s: "3 + 02-乙-乙-1/1 02-乙-A-2/2" in s["multi_preview"])
+            self.assertIn("1 + 01-甲-甲-1/1 01-甲-A-1/2", preview["multi_preview"])
+            self.assertFalse(preview["modified"])
+            self.pty.send("\x1b")
+            self.pty.wait(lambda s: not s["multi_preview"] and s["multi"] == fields)
+            self.pty.send(" xt" + template + "\r3G")
+            self.pty.wait(lambda s: s["text"] == "02-乙-乙-1/1 02-乙-A-2/2" and not s["multi"])
+            self.pty.send(" x.")
+            self.pty.wait(lambda s: s["multi"][-1:] == ["03-丙-B-1/1"])
+            self.pty.send(" xcu3G")
+            self.pty.wait(lambda s: s["text"] == "乙 A" and not s["modified"])
 
     @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
     def test_template_previews_selected_path_list_hits_and_undoes_in_one_step(self):
