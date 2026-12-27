@@ -2793,6 +2793,11 @@ enddef
 #
 # 同批标记共享祖先缓存失效，全部完成后只渲染一次。
 var s_marked: dict<bool> = {}
+var s_mark_revision = 0
+
+export def MarkRevision(): number
+  return s_mark_revision
+enddef
 
 # Each user action changes a path at most once. Toggling those paths again
 # undoes the action, even if a filter now hides some of them. Store only
@@ -2822,7 +2827,7 @@ def MarkCost(paths: list<string>): number
   return cost
 enddef
 
-def RecordMarks(paths: list<string>)
+def RecordMarks(paths: list<string>, kinds: blob = 0z)
   if empty(paths)
     return
   endif
@@ -2838,7 +2843,7 @@ def RecordMarks(paths: list<string>)
   while len(s_mark_history) >= MARK_HISTORY_STEPS || s_mark_cost + cost > MARK_HISTORY_BUDGET
     s_mark_cost -= remove(s_mark_history, 0).cost
   endwhile
-  add(s_mark_history, {paths: paths, cost: cost})
+  add(s_mark_history, {paths: paths, cost: cost, kinds: kinds})
   s_mark_cost += cost
   s_mark_position = len(s_mark_history)
 enddef
@@ -2865,6 +2870,9 @@ def ForgetMarks(gone: dict<bool>)
   s_mark_cost = 0
   for i in range(len(s_mark_history))
     var step = s_mark_history[i]
+    if !empty(step.kinds)
+      filter(step.kinds, (idx, _) => !has_key(gone, step.paths[idx]))
+    endif
     filter(step.paths, (_, path) => !has_key(gone, path))
     if !empty(step.paths)
       step.cost = MarkCost(step.paths)
@@ -2879,6 +2887,19 @@ def ForgetMarks(gone: dict<bool>)
   s_mark_position = position
 enddef
 
+# A saved filter distinguishes files and explicit directories. Replacement
+# or intersection can also remove manually marked links and special nodes.
+# Store one type byte per changed path within the existing entry allowance.
+const MARK_KINDS = ['file', 'dir', 'link', 'fifo', 'socket', 'bdev', 'cdev', 'other']
+
+def MarkKind(path: string, parents: dict<bool>): number
+  if !ParentInTree(path, parents)
+    return -1
+  endif
+  var kind = getftype(path)
+  return kind ==# 'file' && !filereadable(path) ? -1 : index(MARK_KINDS, kind)
+enddef
+
 def ReplayMarks(redo: bool): bool
   if s_root ==# '' || !WinValid()
     echo '[SimpleTree] open the tree in this tab first'
@@ -2887,13 +2908,27 @@ def ReplayMarks(redo: bool): bool
   var parents: dict<bool> = {}
   var gone: dict<bool> = {}
   var changed = false
+  var expired = false
   while !changed && (redo ? CanRedoMarks() : CanUndoMarks())
     var index = redo ? s_mark_position : s_mark_position - 1
-    var paths: list<string> = s_mark_history[index].paths
+    var step = s_mark_history[index]
+    var paths: list<string> = step.paths
+    var typed = !empty(step.kinds)
+    if typed
+      for i in range(len(paths))
+        if MarkKind(paths[i], parents) != step.kinds[i]
+          expired = true
+          break
+        endif
+      endfor
+      if expired
+        break
+      endif
+    endif
     for path in paths
       # As with deletion, a link itself is a valid row. Never traverse
       # a parent that has been replaced by a link out of this workspace.
-      if !ParentInTree(path, parents) || !PathExists(path)
+      if !typed && (!ParentInTree(path, parents) || !PathExists(path))
         gone[path] = true
         continue
       endif
@@ -2906,7 +2941,8 @@ def ReplayMarks(redo: bool): bool
   if changed || !empty(gone)
     Render(false)
   endif
-  echo changed ? printf('[SimpleTree] %d marked', len(s_marked))
+  echo expired ? '[SimpleTree] a marked path is unavailable or changed type'
+    : changed ? printf('[SimpleTree] %d marked', len(s_marked))
     : '[SimpleTree] no marks to ' .. (redo ? 'redo' : 'undo')
   return changed
 enddef
@@ -2998,6 +3034,9 @@ def ClearMarks(user_action: bool = false)
     endif
     InvalidateDecoration(path)
   endfor
+  if !empty(paths)
+    s_mark_revision += 1
+  endif
   s_marked = {}
   if user_action
     RecordMarks(paths)
@@ -3034,6 +3073,7 @@ def SetMark(path: string, marked: bool, changed: list<string> = null_list)
   if path ==# '' || path ==# s_root || IsMarked(path) == marked
     return
   endif
+  s_mark_revision += 1
   if marked
     s_marked[path] = true
   else
@@ -3509,9 +3549,14 @@ export def CompleteFilterCombine(lead: string, _cmdline: string, _cursorpos: num
   return filter(copy(FILTER_OPERATIONS), (_, mode) => stridx(mode, prefix) == 0)
 enddef
 
+export def CanMarkFilter(): bool
+  return s_open && s_bufnr > 0 && bufwinid(s_bufnr) > 0 && ReviewingPaths()
+    && !GitFilterPending() && s_filter_at >= 0 && s_filter_at < len(s_filter_history)
+    && !empty(s_filter_hits) && len(s_filter_hits) <= FilterMaxResults()
+enddef
+
 def PreviousPathFilter(): number
-  if !CanFilterBack() || !ReviewingPaths() || GitFilterPending()
-      || s_filter_at >= len(s_filter_history)
+  if !CanMarkFilter()
     return -1
   endif
   # Skip unfiltered views without moving the cursor or pruning history.
@@ -5413,6 +5458,7 @@ def DiscardRootScopedState()
   # 命中集合是按根算出来的：换根之后它们指向的是一批屏幕上看不见的路径。
   ResetFilter()
   # 换根后旧根下的标记不再可见，留着只会让下一次批量操作作用在看不见的路径上。
+  s_mark_revision += 1
   s_marked = {}
   ResetMarkHistory()
   s_git_status = {}
@@ -8815,27 +8861,32 @@ def ImportMarkRows(rows: list<string>, mode: string, absolute_only: bool = false
     AddImportedMarks(paths)
     return true
   endif
-
-  # Paths are unique. Match the full marked set, including hidden rows,
-  # by exact path. A directory never stands for its children.
-  var changed: list<string> = []
-  if mode ==# 'subtract'
-    changed = filter(paths, (_, path) => IsMarked(path))
-  else
-    var removed = copy(s_marked)
-    for path in paths
-      if has_key(removed, path)
-        remove(removed, path)
-      elseif mode ==# 'replace'
-        add(changed, path)
-      endif
-    endfor
-    extend(changed, keys(removed))
-  endif
-  return ApplyMarkChanges(changed)
+  return ApplyMarkChanges(MarkSetChanges(paths, mode))
 enddef
 
-def ApplyMarkChanges(changed: list<string>): bool
+def MarkSetChanges(paths: list<string>, mode: string): list<string>
+  # Paths are unique. Match the full marked set, including hidden rows,
+  # by exact path. A directory never stands for its children.
+  if mode ==# 'xor'
+    return paths
+  elseif mode ==# 'add' || mode ==# 'subtract'
+    var remove_mark = mode ==# 'subtract'
+    return filter(paths, (_, path) => IsMarked(path) == remove_mark)
+  endif
+  var changed: list<string> = []
+  var removed = copy(s_marked)
+  for path in paths
+    if has_key(removed, path)
+      remove(removed, path)
+    elseif mode ==# 'replace'
+      add(changed, path)
+    endif
+  endfor
+  extend(changed, keys(removed))
+  return changed
+enddef
+
+def ApplyMarkChanges(changed: list<string>, snapshot: dict<bool> = {}): bool
   # A small input can remove many marks. Check the combined undo step
   # before changing any mark or discarding the redo branch.
   if MarkCost(changed) > MARK_HISTORY_BUDGET
@@ -8843,14 +8894,53 @@ def ApplyMarkChanges(changed: list<string>): bool
     return false
   endif
   if !empty(changed)
+    var kinds = 0z
+    if !empty(snapshot)
+      var parents: dict<bool> = {}
+      for path in changed
+        # The whole snapshot was checked already. Outside marks removed
+        # by replace/intersect must also be safe to restore on undo.
+        var kind = has_key(snapshot, path)
+          ? index(MARK_KINDS, snapshot[path] ? 'file' : 'dir') : MarkKind(path, parents)
+        if kind < 0
+          echo '[SimpleTree] an existing mark is unavailable. Refresh the tree'
+          return false
+        endif
+        add(kinds, kind)
+      endfor
+    endif
     for path in changed
       SetMark(path, !IsMarked(path))
     endfor
-    RecordMarks(changed)
+    RecordMarks(changed, kinds)
     Render(false)
   endif
   echo printf('[SimpleTree] %d marks changed, %d total', len(changed), len(s_marked))
   return true
+enddef
+
+const MARK_FILTER_MODES = ['add', 'replace', 'intersect', 'subtract', 'xor']
+
+export def CompleteMarkFilter(lead: string, _cmdline: string, _cursorpos: number): list<string>
+  var prefix = tolower(lead)
+  return filter(copy(MARK_FILTER_MODES), (_, mode) => stridx(mode, prefix) == 0)
+enddef
+
+export def MarkFilter(mode: string = 'add'): bool
+  var op = mode ==# '' ? 'add' : tolower(trim(mode))
+  if index(MARK_FILTER_MODES, op) < 0
+    echo '[SimpleTree] choose add, replace, intersect, subtract or xor'
+    return false
+  elseif !CanMarkFilter()
+    echo '[SimpleTree] a completed, saved path filter is required in this tab'
+    return false
+  endif
+  var step = s_filter_history[s_filter_at]
+  if !ValidFilterStep(step)
+    echo '[SimpleTree] a filtered path is unavailable or changed type'
+    return false
+  endif
+  return ApplyMarkChanges(MarkSetChanges(keys(step.paths), op), step.paths)
 enddef
 
 # Callers such as SimpleFinder may have a different root. Require absolute

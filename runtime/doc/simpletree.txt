@@ -281,6 +281,59 @@ simpletree#MarkPaths({paths} [, {mode}])
         true for a valid batch, including one that changes no marks, and
         false for an invalid batch or a tab without a tree.
 
+                                              *:SimpleTreeMarkFilter*
+:SimpleTreeMarkFilter [mode]
+        Use the current saved path filter as a set of marks. The tree must
+        be open in this tab. Choose a mode with Tab completion.
+
+          add         mark every path in the snapshot (default)
+          replace     replace all marks with the snapshot
+          intersect   keep only marks also in the snapshot
+          subtract    remove the snapshot's paths from the marks
+          xor         toggle every path in the snapshot
+
+        For example, compare the argument list with quickfix, then mark
+        just the files present in both >
+          :SimpleTreeFilterArgs
+          :SimpleTreeFilterQuickfix
+          :SimpleTreeFilterCombine intersect
+          :SimpleTreeMarkFilter replace
+<
+        Check the comparison result before marking. A failed comparison
+        keeps the previous filter. |:SimpleTreeMarkFilter| always uses the
+        current snapshot, even after |:SimpleTreeFilterBack|. Changing
+        the source list does not change that snapshot.
+
+        All saved paths participate, even if an ignore rule or a change
+        to hidden-file settings now hides them. An explicit directory
+        matches only itself. Parent rows shown to reach a match do not
+        add marks. All existing marks participate, including hidden ones.
+        A valid operation can leave no marks. The filter, its history,
+        focus and registers stay unchanged.
+
+        An unfiltered tree, a temporary name search, a pending Git filter
+        or an unsaved snapshot cannot supply marks. For name searches,
+        use |:SimpleTreeMarkVisible|. The entire operation is rejected if
+        any saved path is missing, ineligible or has changed type, if the
+        snapshot exceeds |g:simpletree_filter_max_results|, or if all
+        changed paths cannot fit in one 4 MiB mark history step.
+
+        Use gU and gR to undo and redo the whole change, even in another
+        filter. Replay checks the original file and directory types first.
+        A failed check leaves that step available for retry. As usual,
+        refresh removes vanished paths from history. See |simpletree-marks|.
+
+                                              *simpletree#MarkFilter()*
+                                              *simpletree#CanMarkFilter()*
+                                              *simpletree#MarkRevision()*
+simpletree#MarkFilter([{mode}])
+        Return true for a valid operation, including a no-op. An invalid
+        operation returns false. simpletree#CanMarkFilter() checks for a
+        saved snapshot in this tab without probing paths on disk.
+        simpletree#MarkRevision() returns a counter for the marked set.
+        A batch can advance it more than once. Compare it together with
+        |simpletree#FilterRevision()| before applying a menu choice.
+
                                               *:SimpleTreeMarkVisible*
 :SimpleTreeMarkVisible[!]
         Mark every readable regular file in the current tab's tree view,
@@ -1413,9 +1466,9 @@ history. No mark history is saved to disk.
 
 The tree retains up to 64 changes within a 4 MiB budget, counting each
 changed path as its byte length plus 64 bytes. The oldest changes expire
-first. Path list imports and |:SimpleTreeMarkPattern| reject changes
-that exceed this budget. Other batches larger than the budget still
-change all requested marks and reset history.
+first. Path list imports, |:SimpleTreeMarkPattern| and |:SimpleTreeMarkFilter|
+reject changes that exceed this budget. Other batches larger than the
+budget still change all requested marks and reset history.
 
 ==============================================================================
 10. TAB PAGES                                       *simpletree-tabpages*
