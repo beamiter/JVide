@@ -325,6 +325,45 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000003000004000004")
         self.assertIn("--grep failed", self.invoke("--grep", "TODO", "--grep", "[", ok=False))
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_grep_limits_traversal_before_applying_result_filters(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        self.git("init", "-q")
+        (self.cwd / ".gitignore").write_text("ignored/\n*.skip.py\n")
+        paths = ["top.py", "b.rs", "c.log", "目录/a.rs", "目录/nested/d.py", ".tool/c.py",
+                 "ignored/e.py", "ignored/.other.py", "top.skip.py", ".hidden.rs",
+                 ".git/config.py", "目录/.git/internal.py", ".hg/data.py", ".svn/info.py"]
+        for name in paths:
+            file = self.cwd / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("中文 Needle\n")
+
+        def check(expected, *options):
+            argv, _, env = self.invoke("--grep", "Needle", *options)
+            self.assertCountEqual(argv[6:], [str(self.cwd / name) for name in expected])
+            self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000006" * len(expected))
+            self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中文 Needle") * len(expected))
+
+        check(paths[:3], "--max-depth", "1")
+        check(["top.py", "b.rs", "目录/a.rs"], "--type", "py", "--type", "rust", "--max-depth", "2")
+        check(["top.py", "目录/nested/d.py", ".tool/c.py"], "--type-not", "rust", "--hidden",
+              "--type-not", "log")
+        check(["b.rs", ".hidden.rs"], "--hidden", "--type", "rust", "--exclude-path", "目录")
+        check(["目录/a.rs"], "--hidden", "--type", "rust", "--path", "目录")
+        self.assertIn("no matches", self.invoke("--grep", "Needle", "--max-depth", "1",
+                                               "--path", "目录", ok=False))
+        self.assertIn("--grep failed", self.invoke("--grep", "Needle", "--type=--no-ignore", ok=False))
+
+    def test_scan_options_apply_only_to_direct_search(self):
+        for option in ("--hidden", "--type=py", "--type-not=rust", "--max-depth=1"):
+            for source in (("--rg-json", "-"), ("--git-changes",), (self.source.name,)):
+                with self.subTest(option=option, source=source):
+                    self.assertIn("require --grep", self.invoke(*source, option, ok=False))
+        for option in ("--type=", "--type-not="):
+            self.assertIn("non-empty", self.invoke("--grep", "x", option, ok=False))
+        for depth in ("0", "-1", "deep"):
+            self.assertIn("--max-depth", self.invoke("--grep", "x", "--max-depth", depth, ok=False))
+
     def test_grep_rejects_partial_searches_and_stops_invalid_producers(self):
         rg = self.bin / "rg"
         record = json.dumps({"type": "match", "data": {
@@ -402,6 +441,16 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "00000a" + "000000" * 6)
         self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("甲🌐ABC") * 4 + match_record("BB", "CD")
                          + match_record("CD") + match_record("文"))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_grep_preserves_complete_flags_and_spacing_marks_but_rejects_fragments(self):
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+        self.source.write_text("🇨🇳🇬🇧🇯🇵 நி நி\n")
+        argv, _, env = self.invoke("--grep", "🇨|🇳|🇬🇧|🇯🇵|ந|ி")
+        self.assertEqual(argv[4], "+call JVideOpenMatches([[1,1],[1,5],[1,9],[1,17],[1,26],[1,29],[1,33],[1,36]], 0)")
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000000" * 2 + "000008" * 2 + "000000" * 4)
+        _, _, whole = self.invoke("--grep", "நி", "--grep", "🇨🇳")
+        self.assertEqual(whole["JVIDE_MATCH_LENGTHS"], "000008000006000006")
 
     def test_rg_json_carries_ranges_for_5000_hits_on_one_unterminated_line(self):
         paths = self.home / "matches.jsonl"

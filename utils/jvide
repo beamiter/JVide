@@ -13,6 +13,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
     jvide --grep 'foo.bar(' --fixed-strings --ignore-case
     jvide --grep TODO --grep FIXME --word-regexp
+    jvide --grep TODO --type py --type rust --max-depth 3
+    jvide --grep port --hidden --type-not log
     jvide --grep 'begin\r?\nfinish' --multiline
     rg --json 'TODO|FIXME' src | jvide --rg-json -
     jvide --rg-json matches.jsonl --path src --exclude-path src/generated
@@ -45,7 +47,10 @@ apply to every pattern. With --multiline use \n for a line break or
 (?s) to let a dot match line breaks.
 This search follows ripgrep's default ignore rules, skips user config
 and runs for up to 20 seconds. Use --grep=-name for a leading dash.
-Path filters select results without changing which files are searched.
+Use --type and --type-not with names from rg --type-list. Repeated
+types are alternatives. --max-depth 1 searches only the current directory.
+--hidden includes dotfiles while skipping .git, .hg and .svn metadata.
+These options limit the scan. --path and --exclude-path filter results.
 Ripgrep JSON opens one argument per match, including repeats on a line.
 Run in the search directory. Use UTF-8 text, with line numbers enabled.
 Filter names with --path and --exclude-path. Relative and absolute paths
@@ -79,6 +84,8 @@ returns the range to :JVideArgs. There, CTRL-J searches code within the
 filtered results. F2 marks the first occurrence of the first search term
 in each result. CTRL-S selects hunks or matches and CTRL-O includes
 three lines of context on either side.
+F3 marks original single-line grep matches for export. With SimpleMulti,
+F4 selects matches in the focused file without replacing either list.
 CTRL-Y copies marked excerpts in argument order, combining overlapping
 batch selections.
 """
@@ -94,6 +101,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import unicodedata
 import venv
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -186,6 +194,15 @@ def rg_range(text, row):
     return f"{count:06x}" + hashlib.sha256(text).hexdigest()[:16]
 
 
+def before_mark(lines, offset):
+    # Vim groups many accents but treats some spacing marks (e.g. the
+    # vowel sign in Tamil நி) separately. Examine just the next codepoint.
+    if not 0 < offset < len(lines) or lines[offset] < 0xc0 or lines[offset - 1] == 10:
+        return False
+    char = lines[offset:offset + 4].decode("utf-8", "ignore")[0]
+    return unicodedata.category(char).startswith("M")
+
+
 def rg_positions(data):
     row, spans = data["line_number"], data["submatches"]
     if type(row) is not int or not 1 <= row <= 2147483647:
@@ -202,6 +219,11 @@ def rg_positions(data):
     # Scan each prefix only once even for thousands of hits on one line.
     previous = previous_end = line_start = 0
     cached_start = line_end = -1
+    # Regional indicators U+1F1E6..U+1F1FF form pairs from the left.
+    # An offset between complete, adjacent flags must remain selectable.
+    flag_middles = ()
+    if b"\xf0\x9f\x87" in lines:
+        flag_middles = {m.start() + 4 for m in re.finditer(rb"(?:\xf0\x9f\x87[\xa6-\xbf]){2}", lines)}
     for span in spans:
         start, end = span["start"], span["end"]
         if (type(start) is not int or type(end) is not int
@@ -228,6 +250,8 @@ def rg_positions(data):
         # the jump and whole-line review for these hits, with no selection.
         length = end - start
         if ((end < len(lines) and lines[end] & 0xc0 == 0x80)
+                or start in flag_middles or end in flag_middles
+                or before_mark(lines, start) or before_mark(lines, end)
                 or lines.find(b"\r", start, end) >= 0 or lines.find(b"\n", start, end) >= 0):
             length = 0
         yield (row, start - line_start + 1), token, length
@@ -313,6 +337,12 @@ def grep(patterns, options, paths, exclude_paths):
     if not rg:
         raise ValueError("--grep needs ripgrep (rg) on PATH")
     command = [rg, "--no-config", "--json", "--line-number", *options]
+    if "--hidden" in options:
+        command.extend(("--glob=!.git", "--glob=!.hg", "--glob=!.svn"))
+    elif any(option.startswith("--type=") for option in options):
+        # File types can whitelist a matching dotfile in a visible directory.
+        # Only --hidden should expand the search to those files.
+        command.append("--glob=!.*")
     command.extend("--regexp=" + pattern for pattern in patterns)
     # Explicitly search the directory even when stdin is a pipe. Do not
     # pass filtered names as operands, which would bypass ignore rules.
@@ -853,8 +883,15 @@ def main():
         ("--ignore-case", "ignore case in --grep"),
         ("--word-regexp", "match whole words with --grep"),
         ("--multiline", "allow --grep matches to span lines"),
+        ("--hidden", "include hidden files with --grep, respecting ignore rules"),
     ):
         parser.add_argument(flag, dest="grep_options", action="append_const", const=flag, help=description)
+    parser.add_argument("--type", dest="types", action="append", default=[], metavar="NAME",
+                        help="search this ripgrep file type with --grep (repeatable)")
+    parser.add_argument("--type-not", dest="skip_types", action="append", default=[], metavar="NAME",
+                        help="exclude this ripgrep file type from --grep (repeatable)")
+    parser.add_argument("--max-depth", type=int, metavar="N",
+                        help="limit --grep traversal depth (1 for the current directory)")
     index = parser.add_mutually_exclusive_group()
     index.add_argument("--unstaged", action="store_true", help="compare --git-changes against the index")
     index.add_argument("--staged", action="store_true", help="review only changes staged in the index")
@@ -880,7 +917,16 @@ def main():
     search = args.rg_json is not None or args.grep is not None
     if (args.include_path or args.exclude_path) and not (args.git_changes or search):
         parser.error("--path and --exclude-path require --git-changes, --rg-json or --grep")
-    if args.grep_options and args.grep is None:
+    options = args.grep_options or []
+    if "" in args.types or "" in args.skip_types:
+        parser.error("--type and --type-not require a non-empty file type")
+    options.extend("--type=" + name for name in args.types)
+    options.extend("--type-not=" + name for name in args.skip_types)
+    if args.max_depth is not None:
+        if args.max_depth < 1:
+            parser.error("--max-depth expects a positive integer")
+        options.append(f"--max-depth={args.max_depth}")
+    if options and args.grep is None:
         parser.error("Search options require --grep")
     if args.grep and "" in args.grep:
         parser.error("--grep expects a non-empty pattern")
@@ -916,8 +962,7 @@ def main():
                     revision, args.merge_base, args.include_path, args.exclude_path,
                     args.unstaged, args.staged, args.include_untracked)
             elif args.grep is not None:
-                files, metadata = grep(
-                    args.grep, args.grep_options or (), args.include_path, args.exclude_path)
+                files, metadata = grep(args.grep, options, args.include_path, args.exclude_path)
             else:
                 with nullcontext(sys.stdin.buffer) if input_source == "-" else open(input_source, "rb") as stream:
                     if args.rg_json is not None:
