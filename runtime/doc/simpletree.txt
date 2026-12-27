@@ -810,10 +810,14 @@ REPOSITORY DISCOVERY ~
 The tree root is not assumed to be a repository, nor to be inside exactly one.
 
 When the root is inside a repository, status is asked for that repository and
-restricted to the root's own subtree with a pathspec.  A tree rooted at
-`<monorepo>/services/api` therefore does not re-run status over ten thousand
-unrelated files on every save, and does not ship their statuses over the
-protocol either.
+restricted to the root's own subtree. Git treats the directory name literally,
+including leading colons and wildcard characters. A tree rooted at
+`<monorepo>/services/api` skips unrelated files on every save.
+
+The backend reads Git status incrementally and keeps up to 20,000 changed
+paths per repository, plus their parent directory marks. When there are more
+changes, marks can be incomplete and the git_status event includes
+`truncated: true`. The 15-second timeout applies to the entire Git command.
 
 When the root is not inside a repository, every repository below it is found
 instead, so a directory of checkouts (`~/projects`, `~/work`) shows marks in

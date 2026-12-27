@@ -32,11 +32,13 @@ impl PolicyWatcher {
             let Some((root, sources)) = scope.as_ref() else {
                 return;
             };
-            if event.paths.iter().any(|path| {
-                path.parent()
-                    .and_then(|dir| sources.get(dir))
-                    .is_some_and(|paths| paths.contains(path))
-            }) {
+            if event.need_rescan()
+                || event.paths.iter().any(|path| {
+                    path.parent()
+                        .and_then(|dir| sources.get(dir))
+                        .is_some_and(|paths| paths.contains(path))
+                })
+            {
                 notify_scope(root.clone());
             }
         })

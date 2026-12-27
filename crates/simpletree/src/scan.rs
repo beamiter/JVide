@@ -3,7 +3,7 @@ use crate::server::{EventTx, send_event_unless_cancelled};
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -67,18 +67,23 @@ impl ScanCache {
         inner.map.insert(key, result);
     }
 
-    pub fn evict_dir(&self, dir: &Path) {
+    fn invalidate(&self, stale: impl Fn(&Path) -> bool) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.epoch = inner.epoch.wrapping_add(1);
-            inner.map.retain(|key, _| key.0 != dir);
+            inner.map.retain(|key, _| !stale(&key.0));
         }
     }
 
+    pub fn evict_dir(&self, dir: &Path) {
+        self.invalidate(|path| path == dir);
+    }
+
+    pub fn evict_dirs(&self, dirs: &HashSet<PathBuf>) {
+        self.invalidate(|path| dirs.contains(path));
+    }
+
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.epoch = inner.epoch.wrapping_add(1);
-            inner.map.clear();
-        }
+        self.invalidate(|_| true);
     }
 }
 
@@ -347,6 +352,19 @@ mod tests {
 
         cache.evict_dir(Path::new("/a"));
         assert!(cache.get(&key_a).is_none());
+        assert!(cache.get(&key_b).is_some());
+
+        let epoch = cache.epoch();
+        let meta_a = (key_a.0.clone(), false, true, true);
+        let key_c = (PathBuf::from("/c"), false, true, false);
+        for key in [&key_a, &meta_a, &key_c] {
+            cache.store_if_epoch(key.clone(), Arc::new(ScanResult::default()), epoch);
+        }
+        cache.evict_dirs(&HashSet::from([key_a.0.clone(), key_c.0.clone()]));
+        assert_eq!(cache.epoch(), epoch + 1);
+        assert!(cache.get(&key_a).is_none());
+        assert!(cache.get(&meta_a).is_none());
+        assert!(cache.get(&key_c).is_none());
         assert!(cache.get(&key_b).is_some());
 
         cache.clear();

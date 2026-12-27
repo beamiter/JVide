@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 /// Upper bound on one `git status` run.  Without it a repository on a stalled
@@ -13,19 +14,21 @@ const CACHE_TTL: Duration = Duration::from_secs(5);
 /// which is strictly more work than the `normal` status simpleline runs.
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Repos with more dirty paths than this get truncated with a warning so a
-/// single pathological worktree cannot flood the protocol stream.  Note that
-/// this bounds the *StatusMap*, not the subprocess output it is parsed from;
-/// what bounds that is GIT_TIMEOUT plus `kill_on_drop`.
+/// single pathological worktree cannot flood the protocol stream.
 pub const MAX_STATUS_ENTRIES: usize = 20_000;
+/// Read one NUL-terminated field at a time. Allow room for long paths and
+/// porcelain headers while bounding even a malformed, unterminated record.
+const MAX_STATUS_FIELD_BYTES: usize = 64 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 8 * 1024;
 /// Git exports the repository it is working on into the environment of the
 /// editor it launches: `git commit`, `git rebase -i` and `git merge` all set
 /// GIT_DIR and GIT_INDEX_FILE, and GIT_DIR takes precedence over the discovery
 /// that `-C` drives.  A tree opened on repository B from inside the Vim that
 /// `git commit` started in repository A would otherwise be painted with A's
 /// marks — and, because status refreshes the index it is handed, the polling
-/// would write into the live index of a commit in progress.  simplegit and
-/// simpleline carry this identical list; it belongs anywhere git is spawned.
-const GIT_REPOSITORY_ENV_VARS: [&str; 8] = [
+/// would write into the live index of a commit in progress. As in simplegit
+/// and simpleline, drop the repository overrides before spawning git.
+const GIT_REPOSITORY_ENV_VARS: [&str; 12] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -34,6 +37,11 @@ const GIT_REPOSITORY_ENV_VARS: [&str; 8] = [
     "GIT_COMMON_DIR",
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    // These overrides can conflict with --literal-pathspecs.
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 /// How far below a non-repository root to look for repositories.  `~/projects`
 /// needs 1 and `~/work/<client>/<repo>` needs 2; past that the walk costs more
@@ -49,55 +57,77 @@ const MAX_REPOS: usize = 32;
 /// A file can carry two codes ("SM"); consumers render the first.
 pub type StatusMap = HashMap<String, String>;
 
+#[derive(Clone)]
 struct CachedStatus {
     statuses: Arc<StatusMap>,
     truncated: bool,
     taken_at: Instant,
-    dirty: bool,
 }
 
 /// A prefixed status is not the repository's full status, so the prefix has to
 /// be part of the key or a scoped run would answer an unscoped request.
 type CacheKey = (PathBuf, Option<String>);
 
+#[derive(Default)]
+struct CachedRepos {
+    epoch: u64,
+    map: HashMap<CacheKey, CachedStatus>,
+}
+
 #[derive(Clone, Default)]
 pub struct GitCache {
-    repos: Arc<Mutex<HashMap<CacheKey, CachedStatus>>>,
+    repos: Arc<Mutex<CachedRepos>>,
 }
 
 impl GitCache {
-    /// Called from the fs-event debouncer: any filesystem change invalidates
-    /// cached status for every repo. Coarse, but status runs are cheap and
-    /// debounced, and correctness beats precision here.
+    /// Also invalidate in-flight status runs. A slow result arriving after a
+    /// watch event must not populate the next refresh with pre-change data.
     pub fn mark_all_dirty(&self) {
         if let Ok(mut repos) = self.repos.lock() {
-            for cached in repos.values_mut() {
-                cached.dirty = true;
-            }
+            repos.epoch = repos.epoch.wrapping_add(1);
+            repos.map.clear();
         }
     }
 
-    fn fresh(&self, key: &CacheKey) -> Option<(Arc<StatusMap>, bool)> {
-        let repos = self.repos.lock().ok()?;
-        let cached = repos.get(key)?;
-        if cached.dirty || cached.taken_at.elapsed() > CACHE_TTL {
-            return None;
-        }
-        Some((cached.statuses.clone(), cached.truncated))
+    fn lookup(&self, key: &CacheKey, force: bool) -> (u64, Option<CachedStatus>) {
+        let Ok(repos) = self.repos.lock() else {
+            return (0, None);
+        };
+        let hit = repos
+            .map
+            .get(key)
+            .filter(|cached| !force && cached.taken_at.elapsed() <= CACHE_TTL)
+            .cloned();
+        (repos.epoch, hit)
     }
 
-    fn store(&self, key: CacheKey, statuses: Arc<StatusMap>, truncated: bool) {
-        if let Ok(mut repos) = self.repos.lock() {
-            repos.insert(
-                key,
-                CachedStatus {
-                    statuses,
-                    truncated,
-                    taken_at: Instant::now(),
-                    dirty: false,
-                },
-            );
+    fn store(&self, key: CacheKey, statuses: Arc<StatusMap>, truncated: bool, epoch: u64) {
+        let Ok(mut repos) = self.repos.lock() else {
+            return;
+        };
+        if repos.epoch != epoch {
+            return;
         }
+        // Changing roots can generate arbitrarily many prefix keys even
+        // without filesystem events. Keep at most one full discovery batch.
+        if repos.map.len() >= MAX_REPOS
+            && !repos.map.contains_key(&key)
+            && let Some(oldest) = repos
+                .map
+                .iter()
+                .min_by_key(|(_, cached)| cached.taken_at)
+                .map(|(key, _)| key.clone())
+        {
+            repos.map.remove(&oldest);
+        }
+        repos.map.insert(
+            key,
+            CachedStatus {
+                statuses,
+                truncated,
+                taken_at: Instant::now(),
+            },
+        );
     }
 }
 
@@ -228,6 +258,7 @@ fn status_command(scope: &RepoScope) -> tokio::process::Command {
     command
         .stdin(std::process::Stdio::null())
         .arg("--no-optional-locks")
+        .arg("--literal-pathspecs")
         .arg("-C")
         .arg(&scope.repo_root)
         // -uall lists files inside untracked directories so every visible
@@ -252,15 +283,16 @@ pub async fn repo_status(cache: &GitCache, scope: &RepoScope, force: bool) -> Re
     let repo_root = scope.repo_root.clone();
     let key: CacheKey = (repo_root.clone(), scope.prefix.clone());
 
-    if !force && let Some((statuses, truncated)) = cache.fresh(&key) {
+    let (epoch, hit) = cache.lookup(&key, force);
+    if let Some(hit) = hit {
         return Ok(RepoStatus {
             repo_root,
-            statuses,
-            truncated,
+            statuses: hit.statuses,
+            truncated: hit.truncated,
         });
     }
 
-    let output = tokio::time::timeout(GIT_TIMEOUT, status_command(scope).output())
+    let (mut statuses, truncated) = tokio::time::timeout(GIT_TIMEOUT, run_status(scope))
         .await
         .map_err(|_| {
             anyhow::anyhow!(
@@ -268,18 +300,10 @@ pub async fn repo_status(cache: &GitCache, scope: &RepoScope, force: bool) -> Re
                 GIT_TIMEOUT.as_secs(),
                 repo_root.display()
             )
-        })?
-        .context("failed to run git status")?;
-    if !output.status.success() {
-        bail!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-
-    let (statuses, truncated) = parse_porcelain_v2(&output.stdout, &repo_root);
+        })??;
+    aggregate_directories(&mut statuses, &repo_root);
     let statuses = Arc::new(statuses);
-    cache.store(key, statuses.clone(), truncated);
+    cache.store(key, statuses.clone(), truncated, epoch);
     Ok(RepoStatus {
         repo_root,
         statuses,
@@ -287,35 +311,84 @@ pub async fn repo_status(cache: &GitCache, scope: &RepoScope, force: bool) -> Re
     })
 }
 
-/// Parse NUL-separated porcelain v2 records into per-file codes, then
-/// aggregate every ancestor directory up to the repo root.
-fn parse_porcelain_v2(stdout: &[u8], repo_root: &Path) -> (StatusMap, bool) {
-    let mut statuses = StatusMap::new();
-    let mut truncated = false;
+async fn run_status(scope: &RepoScope) -> Result<(StatusMap, bool)> {
+    let mut child = status_command(scope)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to run git status")?;
+    let stdout = child.stdout.take().context("missing git stdout")?;
+    let stderr = child.stderr.take().context("missing git stderr")?;
+    // Drain both pipes concurrently, even once we have enough entries. Git
+    // must still be able to exit and report a late error.
+    let (result, diagnostic, exit) = tokio::try_join!(
+        parse_porcelain_v2(BufReader::new(stdout), &scope.repo_root),
+        read_diagnostic(stderr),
+        child.wait(),
+    )?;
+    if !exit.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&diagnostic).trim()
+        );
+    }
+    Ok(result)
+}
 
-    let mut records = stdout.split(|byte| *byte == 0).peekable();
-    while let Some(record) = records.next() {
-        if statuses.len() >= MAX_STATUS_ENTRIES {
-            truncated = true;
+async fn read_diagnostic(mut stderr: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut message = Vec::new();
+    (&mut stderr)
+        .take(MAX_GIT_STDERR_BYTES as u64)
+        .read_to_end(&mut message)
+        .await?;
+    io::copy(&mut stderr, &mut io::sink()).await?;
+    Ok(message)
+}
+
+/// Parse NUL-separated porcelain v2 without buffering the entire worktree.
+async fn parse_porcelain_v2(
+    mut stdout: impl AsyncBufRead + Unpin,
+    repo_root: &Path,
+) -> io::Result<(StatusMap, bool)> {
+    let mut statuses = StatusMap::new();
+    let mut field = Vec::new();
+    let mut skip_original = false;
+    loop {
+        field.clear();
+        let bytes = (&mut stdout)
+            .take(MAX_STATUS_FIELD_BYTES as u64 + 1)
+            .read_until(0, &mut field)
+            .await?;
+        if bytes == 0 && !skip_original {
             break;
         }
-        let record = String::from_utf8_lossy(record);
+        if field.pop() != Some(0) || (skip_original && field.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized or incomplete git status field",
+            ));
+        }
+        // A rename's second field may itself look like a status record.
+        if skip_original {
+            skip_original = false;
+            continue;
+        }
+        skip_original = field.starts_with(b"2 ");
+        let record = String::from_utf8_lossy(&field);
         let Some((code, rel_path)) = parse_record(&record) else {
             continue;
         };
-        // Rename records ("2") are followed by the original path in a
-        // separate NUL field; it belongs to this record, not the next one.
-        if record.starts_with("2 ") {
-            records.next();
-        }
         // Untracked directories arrive as "dir/"; keys must not carry the
         // trailing slash or the Vim side cannot match its node paths.
         let abs = repo_root.join(rel_path.trim_end_matches('/'));
-        statuses.insert(abs.to_string_lossy().into_owned(), code);
+        let path = abs.to_string_lossy();
+        if statuses.len() >= MAX_STATUS_ENTRIES && !statuses.contains_key(path.as_ref()) {
+            io::copy(&mut stdout, &mut io::sink()).await?;
+            return Ok((statuses, true));
+        }
+        statuses.insert(path.into_owned(), code);
     }
-
-    aggregate_directories(&mut statuses, repo_root);
-    (statuses, truncated)
+    Ok((statuses, false))
 }
 
 /// Returns (code, relative path) for one porcelain v2 record.
@@ -409,6 +482,126 @@ fn aggregate_directories(statuses: &mut StatusMap, repo_root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn streaming_status_handles_split_renames_and_multibyte_names() {
+        let bytes =
+            "2 R. N... 100644 100644 100644 abc abc R100 new 名.txt\0? old.txt\0? dir/a b\0";
+        let input = BufReader::with_capacity(1, bytes.as_bytes());
+        let (statuses, truncated) = parse_porcelain_v2(input, Path::new("/repo")).await.unwrap();
+        assert!(!truncated);
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses["/repo/new 名.txt"], "S");
+        assert_eq!(statuses["/repo/dir/a b"], "U");
+    }
+
+    #[tokio::test]
+    async fn status_truncation_needs_an_extra_record_and_drains_the_pipe() {
+        let mut data = Vec::new();
+        for index in 0..MAX_STATUS_ENTRIES {
+            data.extend_from_slice(format!("? {index}\0").as_bytes());
+        }
+        // Git can report the same path twice, e.g. after git rm --cached.
+        data.extend_from_slice(b"? 0\0");
+        for excess in [false, true] {
+            if excess {
+                data.extend_from_slice(b"? excess\0");
+                // The rest of the stream must be drained, not parsed or retained.
+                data.extend(std::iter::repeat_n(b'x', MAX_STATUS_FIELD_BYTES * 4));
+            }
+            let mut source = data.as_slice();
+            let (statuses, truncated) = parse_porcelain_v2(&mut source, Path::new("/repo"))
+                .await
+                .unwrap();
+            assert!(source.is_empty());
+            assert_eq!(statuses.len(), MAX_STATUS_ENTRIES);
+            assert_eq!(truncated, excess);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_fields_and_diagnostics_have_independent_bounds() {
+        let rename = b"2 R. N... 100644 100644 100644 abc abc R100 new.txt\0";
+        let error = parse_porcelain_v2(rename.as_slice(), Path::new("/repo"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let rename = b"2 R. N... 100644 100644 100644 abc abc R100 new\0\0";
+        assert!(
+            parse_porcelain_v2(&rename[..], Path::new("/repo"))
+                .await
+                .is_err()
+        );
+
+        let data = vec![b'x'; MAX_STATUS_FIELD_BYTES * 2];
+        let mut source = data.as_slice();
+        let error = parse_porcelain_v2(&mut source, Path::new("/repo"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(data.len() - source.len(), MAX_STATUS_FIELD_BYTES + 1);
+        let mut source = data.as_slice();
+        assert_eq!(
+            read_diagnostic(&mut source).await.unwrap().len(),
+            MAX_GIT_STDERR_BYTES
+        );
+        assert!(source.is_empty());
+    }
+
+    #[test]
+    fn watch_events_reject_stale_status_and_changing_roots_bounds_the_cache() {
+        let cache = GitCache::default();
+        let statuses = Arc::new(StatusMap::new());
+        let key = (PathBuf::from("/repo"), None);
+        let (epoch, _) = cache.lookup(&key, false);
+        cache.store(key.clone(), statuses.clone(), false, epoch);
+        assert!(cache.lookup(&key, false).1.is_some());
+        assert!(cache.lookup(&key, true).1.is_none());
+        cache.mark_all_dirty();
+        cache.store(key.clone(), statuses.clone(), false, epoch);
+        let (epoch, hit) = cache.lookup(&key, false);
+        assert!(hit.is_none());
+        for i in 0..MAX_REPOS + 2 {
+            let scope = (key.0.clone(), Some(i.to_string()));
+            cache.store(scope.clone(), statuses.clone(), false, epoch);
+            assert!(cache.lookup(&scope, false).1.is_some());
+        }
+        assert_eq!(cache.repos.lock().unwrap().map.len(), MAX_REPOS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_status_is_scoped_to_a_literal_directory_name() {
+        if !git_available().await {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let mut init = tokio::process::Command::new("git");
+        for variable in GIT_REPOSITORY_ENV_VARS {
+            init.env_remove(variable);
+        }
+        assert!(
+            init.current_dir(repo)
+                .args(["init", "-q"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        // Without --literal-pathspecs Git treats this as an exclusion and
+        // reports changes from the rest of the worktree too.
+        let root = repo.join(":!skip");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("wanted"), "x").unwrap();
+        std::fs::write(repo.join("outside"), "x").unwrap();
+        let scope = discover_repos(&root).remove(0);
+        let (statuses, truncated) = run_status(&scope).await.unwrap();
+        assert!(!truncated);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[root.join("wanted").to_str().unwrap()], "U");
+    }
 
     #[test]
     fn porcelain_records_map_to_codes() {
@@ -616,6 +809,7 @@ mod tests {
             args,
             vec![
                 "--no-optional-locks",
+                "--literal-pathspecs",
                 "-C",
                 "/repo",
                 "status",

@@ -20,10 +20,38 @@ const HARD_DEADLINE: Duration = Duration::from_millis(500);
 
 type WatchedDirs = Arc<Mutex<HashSet<PathBuf>>>;
 
-struct RawChange {
-    dir: PathBuf,
-    /// Root of the subtree whose effective ignore policy can change.
-    ignore_scope: Option<PathBuf>,
+#[derive(Default)]
+struct PendingChanges {
+    dirs: HashSet<PathBuf>,
+    ignore_scopes: HashSet<PathBuf>,
+}
+
+impl PendingChanges {
+    fn record(&mut self, event: &notify::Event, watched: &HashSet<PathBuf>) -> bool {
+        if event.need_rescan() {
+            // Queue overflow can lose both ordinary edits and ignore changes.
+            // The platform may provide no path at all in this case.
+            self.dirs.extend(watched.iter().cloned());
+            self.ignore_scopes.extend(watched.iter().cloned());
+            return !watched.is_empty();
+        }
+
+        let mut touched = false;
+        for path in &event.paths {
+            // Removing or renaming an expanded directory changes *both* its
+            // own listing and its entry in the parent. Never stop at the child.
+            for dir in std::iter::once(path.as_path()).chain(path.parent()) {
+                if watched.contains(dir) {
+                    touched = true;
+                    if !self.dirs.contains(dir) {
+                        self.dirs.insert(dir.to_owned());
+                    }
+                    self.ignore_scopes.extend(ignore_scope(path, dir));
+                }
+            }
+        }
+        touched
+    }
 }
 
 pub(crate) fn listing_can_change(kind: EventKind) -> bool {
@@ -73,9 +101,9 @@ fn sorted_paths(paths: HashSet<PathBuf>) -> Vec<String> {
     paths
 }
 
-/// Non-recursive per-directory watcher. Raw notify events cross from the
-/// notify callback thread into the runtime over an unbounded channel; the
-/// debounce task coalesces them into one fs_event per quiet window.
+/// Non-recursive per-directory watcher. Coalesce on the callback thread so a
+/// build touching thousands of files only needs one pending path per directory.
+/// The channel carries a single wakeup, never one allocated message per edit.
 pub struct WatchService {
     watcher: RecommendedWatcher,
     watched: WatchedDirs,
@@ -88,16 +116,19 @@ impl WatchService {
     /// then leave the "watch" capability unadvertised.
     pub fn start(out: EventTx, git_cache: GitCache, scan_cache: ScanCache) -> Option<WatchService> {
         let watched: WatchedDirs = Arc::new(Mutex::new(HashSet::new()));
-        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<RawChange>();
-
-        let policy_tx = raw_tx.clone();
+        let pending = Arc::new(Mutex::new(PendingChanges::default()));
+        let (wake, rx) = mpsc::channel(1);
+        let policy_wake = wake.clone();
+        let policy_pending = pending.clone();
         let policy = crate::watch_policy::PolicyWatcher::new(move |root| {
-            let _ = policy_tx.send(RawChange {
-                dir: root.clone(),
-                ignore_scope: Some(root),
-            });
+            if let Ok(mut changes) = policy_pending.lock() {
+                changes.dirs.insert(root.clone());
+                changes.ignore_scopes.insert(root);
+                let _ = policy_wake.try_send(());
+            }
         });
         let handler_watched = watched.clone();
+        let handler_pending = pending.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else {
                 return;
@@ -108,20 +139,19 @@ impl WatchService {
             let Ok(watched) = handler_watched.lock() else {
                 return;
             };
-            for path in &event.paths {
-                if let Some(dir) = owning_watched_dir(&watched, path) {
-                    // Send failures mean the daemon is shutting down.
-                    let _ = raw_tx.send(RawChange {
-                        ignore_scope: ignore_scope(path, &dir),
-                        dir,
-                    });
-                }
+            if let Ok(mut changes) = handler_pending.lock()
+                && changes.record(&event, &watched)
+            {
+                // A full channel means a wakeup is already pending. The
+                // debouncer takes the entire set under the same lock.
+                let _ = wake.try_send(());
             }
         })
         .ok()?;
 
         tokio::spawn(debounce_fs_events(
-            raw_rx,
+            rx,
+            pending,
             out,
             git_cache,
             scan_cache.clone(),
@@ -189,49 +219,41 @@ impl WatchService {
     }
 }
 
-/// Map an event path to the watched directory it belongs to: the path itself
-/// (directory-level events) or its parent (child create/remove/modify).
-fn owning_watched_dir(watched: &HashSet<PathBuf>, path: &Path) -> Option<PathBuf> {
-    if watched.contains(path) {
-        return Some(path.to_path_buf());
-    }
-    let parent = path.parent()?;
-    watched.contains(parent).then(|| parent.to_path_buf())
-}
-
 async fn debounce_fs_events(
-    mut rx: mpsc::UnboundedReceiver<RawChange>,
+    mut rx: mpsc::Receiver<()>,
+    pending: Arc<Mutex<PendingChanges>>,
     out: EventTx,
     git_cache: GitCache,
     scan_cache: ScanCache,
     watched: WatchedDirs,
 ) {
-    while let Some(first) = rx.recv().await {
-        let mut dirs: HashSet<PathBuf> = HashSet::new();
-        let mut ignore_scopes: HashSet<_> = first.ignore_scope.into_iter().collect();
-        dirs.insert(first.dir);
+    while rx.recv().await.is_some() {
         let deadline = Instant::now() + HARD_DEADLINE;
-
         loop {
             tokio::select! {
-                _ = sleep(QUIET_WINDOW) => break,
+                biased;
                 _ = sleep_until(deadline) => break,
-                more = rx.recv() => match more {
-                    Some(change) => {
-                        ignore_scopes.extend(change.ignore_scope);
-                        dirs.insert(change.dir);
-                    }
-                    None => break,
-                }
+                _ = sleep(QUIET_WINDOW) => break,
+                more = rx.recv() => if more.is_none() { break },
             }
         }
 
+        let PendingChanges {
+            mut dirs,
+            ignore_scopes,
+        } = {
+            let Ok(mut changes) = pending.lock() else {
+                return;
+            };
+            // A callback racing the timer may already have queued a wakeup
+            // for changes included in this batch.
+            let _ = rx.try_recv();
+            std::mem::take(&mut *changes)
+        };
         if !ignore_scopes.is_empty() {
             scan_cache.clear();
         } else {
-            for dir in &dirs {
-                scan_cache.evict_dir(dir);
-            }
+            scan_cache.evict_dirs(&dirs);
         }
         // Any filesystem change may move git state; refresh on next query.
         git_cache.mark_all_dirty();
@@ -310,22 +332,30 @@ mod tests {
     }
 
     #[test]
-    fn event_paths_resolve_to_the_watched_directory() {
-        let mut watched = HashSet::new();
-        watched.insert(PathBuf::from("/repo/src"));
+    fn repeated_changes_coalesce_and_removing_an_expanded_child_refreshes_its_parent() {
+        let watched = HashSet::from([PathBuf::from("/repo"), PathBuf::from("/repo/src")]);
+        let mut changes = PendingChanges::default();
+        let event = |path: &str| notify::Event::new(EventKind::Any).add_path(path.into());
 
-        assert_eq!(
-            owning_watched_dir(&watched, Path::new("/repo/src")),
-            Some(PathBuf::from("/repo/src"))
-        );
-        assert_eq!(
-            owning_watched_dir(&watched, Path::new("/repo/src/main.rs")),
-            Some(PathBuf::from("/repo/src"))
-        );
-        assert_eq!(
-            owning_watched_dir(&watched, Path::new("/repo/other/x")),
-            None
-        );
-        assert_eq!(owning_watched_dir(&watched, Path::new("/elsewhere")), None);
+        assert!(!changes.record(&event("/repo/other/x"), &watched));
+        assert!(!changes.record(&event("/elsewhere"), &watched));
+        for i in 0..1_000 {
+            assert!(changes.record(&event(&format!("/repo/src/{i}")), &watched));
+        }
+        assert_eq!(sorted_paths(changes.dirs.clone()), ["/repo/src"]);
+        assert!(changes.record(&event("/repo/src/.ignore"), &watched));
+        assert!(changes.record(&event("/repo/src"), &watched));
+        assert_eq!(sorted_paths(changes.dirs), ["/repo", "/repo/src"]);
+        assert_eq!(sorted_paths(changes.ignore_scopes), ["/repo/src"]);
+    }
+
+    #[test]
+    fn a_pathless_rescan_invalidates_all_watched_listings_and_rules() {
+        let watched = HashSet::from([PathBuf::from("/repo"), PathBuf::from("/repo/src")]);
+        let mut changes = PendingChanges::default();
+        let overflow = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(changes.record(&overflow, &watched));
+        assert_eq!(changes.dirs, watched);
+        assert_eq!(changes.ignore_scopes, watched);
     }
 }
