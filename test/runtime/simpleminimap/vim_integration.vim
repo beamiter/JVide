@@ -157,7 +157,7 @@ call assert_equal('error', session.sign_categories['5'])
 call assert_equal(2, len(session.sign_matches))
 
 " Search matches are projected onto minimap rows while hlsearch is active.
-if exists('*matchbufline')
+if exists('*searchpos')
   set hlsearch
   let @/ = 'answer'
   let v:hlsearch = 1

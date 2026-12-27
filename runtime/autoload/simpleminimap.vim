@@ -2368,7 +2368,7 @@ enddef
 
 
 def SearchEnabled(): bool
-  return exists('*matchbufline') && get(g:, 'simpleminimap_show_search', 1)
+  return exists('*searchpos') && get(g:, 'simpleminimap_show_search', 1)
     && OverlayEnabled('search')
 enddef
 
@@ -2470,10 +2470,10 @@ def UpdateSearch(key: string, force: bool = false)
       || !bufexists(session.source_bufnr)
     return
   endif
-  # Slice only short lowercase literals using Vim's native Smartcase path.
+  # Slice short lowercase literals regardless of the user's case settings.
   # General Vim regexes can depend on mutable cursor/marks/window state across
   # callbacks. Small buffers and other patterns keep their current behavior.
-  if &ignorecase && &smartcase && session.source_lines >= SEARCH_DEFER_MIN_LINES
+  if session.source_lines >= SEARCH_DEFER_MIN_LINES
       && strlen(@/) <= 128 && @/ =~# '\m^[a-z0-9_-]\+$'
     session.search_partial = true
     session.search_job = {
@@ -2484,55 +2484,13 @@ def UpdateSearch(key: string, force: bool = false)
     return
   endif
 
-  var projected = SearchRows(session, @/)
+  var projected = NativeSearch(session, SearchBands(session), [0, 0, SEARCH_MAX_SCAN_LINES])
   PublishSearch(key, projected[0], projected[1])
 enddef
 
 
-# Projecting search matches needs exactly one bit per minimap row: does any
-# line in this row's band match?  Asking matchbufline() for every match in the
-# buffer instead -- as this used to -- materialises one dictionary per
-# *occurrence*, so a common pattern on a large file allocates millions of them
-# on the main thread inside a CursorMoved autocommand, to produce at most
-# len(rows) distinct row numbers.  Walk the bands and leave each one at its
-# first hit, in sub-chunks so that a dense pattern cannot allocate a whole
-# band's worth of matches either.  Returns [rows, partial].
-def SearchRows(session: dict<any>, pattern: string): list<any>
-  if &ignorecase && &smartcase
-    return NativeSearch(session, SearchBands(session), [0, 0, SEARCH_MAX_SCAN_LINES])
-  endif
-  var rows = session.rows
-  var info = getbufinfo(session.source_bufnr)
-  var last_line = empty(info) ? 0 : get(info[0], 'linecount', 0)
-  var marked: list<number> = []
-  # The buffer can have shrunk since the render these rows describe.
-  var budget = SEARCH_MAX_SCAN_LINES
-  for index in range(len(rows))
-    var line = rows[index].start
-    var row_end = min([rows[index].end, last_line])
-    while line <= row_end
-      if budget <= 0
-        return [marked, true]
-      endif
-      var chunk_end = min([row_end, line + SEARCH_CHUNK_LINES - 1])
-      budget -= chunk_end - line + 1
-      var found: list<any> = []
-      try
-        found = matchbufline(session.source_bufnr, pattern, line, chunk_end)
-      catch
-        return [marked, true]
-      endtry
-      if !empty(found)
-        marked->add(index + 1)
-        break
-      endif
-      line = chunk_end + 1
-    endwhile
-  endfor
-  return [marked, false]
-enddef
-
-
+# One native hit decides a whole band. matchbufline() misses multiline
+# patterns and allocates an entry for every match in a dense chunk.
 def NativeSearch(session: dict<any>, bands: list<any>, resume: list<number>,
     chunks: number = 0): list<any>
   var winid = get(session, 'source_winid', 0)
@@ -2550,10 +2508,9 @@ def NativeSearch(session: dict<any>, bands: list<any>, resume: list<number>,
 enddef
 
 
-# matchbufline() honors ignorecase and explicit \c/\C, but not smartcase.
-# Use Vim's own last search in its source window rather than guessing case
-# from ASCII letters (regex escapes and Unicode matter). The optional cursor
-# and chunk count let a timer yield without revisiting any source lines.
+# Use Vim's last search in its source window, including its case rules.
+# The optional cursor and chunk count let a timer yield without revisiting
+# any source lines. Keep the original public probe name for compatibility.
 export def SearchSmartcaseProbe(bands: list<any>,
     resume: list<number> = [], chunks: number = 0): list<any>
   if empty(resume)
@@ -2587,12 +2544,20 @@ def AdvanceNativeSearch(bands: list<any>, resume: list<number>, chunks: number):
       if chunks > 0 && scanned >= chunks
         return [marked, true, [index, line, budget]]
       endif
-      var chunk_end = min([row_end, line + SEARCH_CHUNK_LINES - 1])
+      var chunk_end = min([row_end, line + SEARCH_CHUNK_LINES - 1, line + budget - 1])
       budget -= chunk_end - line + 1
       scanned += 1
       cursor(line, 1)
       var found = searchpos('', 'cnW', chunk_end)[0]
-      if found >= line && found <= chunk_end
+      if found >= line
+        # stopline bounds where Vim starts testing the expression. A
+        # multiline \zs can put the actual match in a later chunk or band.
+        while index < len(bands) && found > bands[index][1]
+          index += 1
+        endwhile
+        if index >= len(bands)
+          break
+        endif
         marked->add(index + 1)
         index += 1
         line = 0
@@ -4180,7 +4145,7 @@ enddef
 export def Health()
   var daemon = FindDaemon()
   ProbeDaemonVersion(daemon)
-  var search_supported = exists('*matchbufline')
+  var search_supported = exists('*searchpos')
   var checks = [
     printf('[%s] Vim version: %d', v:version >= 900 ? 'OK' : 'FAIL', v:version),
     printf('[%s] +job / +channel: %d / %d', has('job') && has('channel') ? 'OK' : 'FAIL', has('job'), has('channel')),
@@ -4210,7 +4175,7 @@ export def Health()
           ? printf('waiting, %dms deadline', BACKEND_HANDSHAKE_TIMEOUT_MS)
           : printf('idle; %d timeout(s) so far', backend_handshake_timeouts)),
     printf('[INFO] backend latency: %s', backend_latency_ms >= 0.0 ? printf('%.1fms', backend_latency_ms) : 'n/a'),
-    printf('[%s] search projection: %s', search_supported ? 'OK' : 'INFO', search_supported ? 'matchbufline() available' : 'disabled, needs Vim 9.1.0009+'),
+    printf('[%s] search projection: %s', search_supported ? 'OK' : 'INFO', search_supported ? 'native searchpos()' : 'disabled, needs searchpos()'),
     printf('[%s] density shading: %s', ShadingEnabled() ? 'OK' : 'INFO', ShadingEnabled() ? 'enabled' : (has('textprop') == 1 ? 'disabled by g:simpleminimap_shading' : 'needs +textprop')),
     printf('[%s] syntax colours: %s', ColorsEnabled() ? 'OK' : 'INFO',
       ColorsEnabled()

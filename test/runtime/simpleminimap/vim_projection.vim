@@ -43,7 +43,7 @@ call assert_true(len(s:session.rows) > 0, 'the large fixture renders')
 call assert_equal(50000, s:session.source_lines)
 let s:row_count = len(s:session.rows)
 
-if exists('*matchbufline')
+if exists('*searchpos')
   set hlsearch
   let @/ = '.'
   let v:hlsearch = 1
@@ -122,7 +122,24 @@ if exists('*matchbufline')
           \ 'search projection does not move the cursor or overwrite search state')
     call assert_equal(options, [&ignorecase, &smartcase, &magic])
   endfunction
+  " Native search recognizes multiline matches even when their first line
+  " ends a 400-line scan chunk or the last line of a minimap band.
+  let s:boundary = s:Session().rows[-3].end
+  call setline(400, ['ABC桥', '下一行'])
+  call setline(s:boundary, ['ABC桥', '下一行'])
+  set noignorecase nosmartcase
+  let @/ = 'ABC桥\n下一行'
+  let v:hlsearch = 1
+  call s:CheckSearch([400, s:boundary])
+  call assert_equal([[], v:true, []], simpleminimap#SearchSmartcaseProbe([[1, 500]], [0, 0, 399]),
+        \ 'the final chunk stops at the remaining scan budget')
+  let @/ = 'ABC桥\n\zs下一行'
+  call s:CheckSearch([401, s:boundary + 1])
+  set ignorecase
+  let @/ = 'abc桥\n下一行'
+  call s:CheckSearch([400, s:boundary])
   set ignorecase smartcase
+  call s:CheckSearch([400, s:boundary])
   for s:case in [
         \ ['Foo', [40000]], ['foo', [3, 40000]],
         \ ['Foo\c', [3, 40000]], ['foo\C', [3]],
@@ -161,7 +178,7 @@ if exists('*matchbufline')
   endwhile
   call assert_equal(250000, s:Session().source_lines, 'the padded fixture renders')
 
-  let @/ = 'zzz-no-such-text-zzz'
+  let @/ = 'zzz-no-such-text-zzz$'
   let v:hlsearch = 1
   call simpleminimap#OnCursorMoved(s:source_winid)
   let s:session = s:Session()
@@ -173,9 +190,16 @@ if exists('*matchbufline')
         \ 'the statusline marks an incomplete projection')
   unlet g:statusline_winid
 
+  " Plain literal searches yield to the editor even without smartcase.
+  let @/ = 'literal-absent'
+  call simpleminimap#OnCursorMoved(s:source_winid)
+  let s:literal_timer = get(get(s:Session(), 'search_job', {}), 'timer', -1)
+  call assert_true(s:literal_timer > 0)
+  call assert_true(s:Session().search_partial)
   set ignorecase smartcase
   let @/ = 'ZZZ-NO-SUCH-TEXT-ZZZ'
   call s:CheckSearch([])
+  call assert_equal([], timer_info(s:literal_timer), 'replaced literal scan was retired')
   call assert_true(s:Session().search_partial,
         \ 'native smartcase scanning retains the same line budget')
 
@@ -304,7 +328,7 @@ call assert_equal(s:expected, s:session.sign_rows,
 
 call sign_unplace('SimpleMinimapProjTests', {'buffer': s:source_bufnr})
 call sign_undefine('SimpleMinimapProjTest')
-if exists('*matchbufline') && !empty(s:initial_job)
+if exists('*searchpos') && !empty(s:initial_job)
   set ignorecase smartcase hlsearch
   let @/ = 'retainedprobe'
   let v:hlsearch = 1
