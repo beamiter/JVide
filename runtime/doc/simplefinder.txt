@@ -221,10 +221,11 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                              See |simplefinder-mark-order|.
 
                                                      *:SimpleFinderMarkUnique*
-:SimpleFinderMarkUnique[!] [file|line|position]
-                             In review, keep one mark per file, line
-                             (default) or starting position. Use ! to
-                             keep the last occurrence in export order.
+:SimpleFinderMarkUnique[!] [scope]
+                             In review, keep one mark per group. Choose
+                             file, line (default) or position. Position
+                             includes the starting byte column. Use !
+                             to keep the last occurrence in export order.
                              See |simplefinder-mark-unique|.
 
                                                        *:SimpleFinderMarkUndo*
