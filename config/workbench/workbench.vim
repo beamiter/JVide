@@ -459,11 +459,14 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
       cache.alignable = writable && Boolean(Cached('simplemulti#CanAlign'))
     endif
     return cache.alignable
-  elseif scope ==# 'selection-transpose'
-    if !has_key(cache, 'transposable')
-      cache.transposable = writable && Boolean(Cached('simplemulti#CanTranspose'))
+  elseif scope ==# 'selection-transpose' || scope ==# 'selection-sort-rows'
+    # Both commands require a rectangular group. Check the shape once
+    # per action catalog, even with thousands of selections.
+    if !has_key(cache, 'rectangular')
+      cache.rectangular = writable && Boolean(Cached(
+        scope ==# 'selection-transpose' ? 'simplemulti#CanTranspose' : 'simplemulti#CanSortRows'))
     endif
-    return cache.transposable
+    return cache.rectangular
   elseif scope ==# 'project-diagnostics'
     return g:VimrcLocalProjectSource()
   elseif scope ==# 'git-hunk-list'
@@ -850,7 +853,7 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
         var origin = PromptOrigin(tree_prompt)
         # A selection can change without changing text. SimpleMulti increments
         # the revision even if the user restores the same spans before Enter.
-        var selection_prompt = entry.scope ==# 'selection-edit-text'
+        var selection_prompt = entry.scope ==# 'selection-edit-text' || entry.scope ==# 'selection-sort-rows'
         var revision = get(b:, 'simplemulti_revision', 0)
         var tree_target = tree_prompt ? TreePromptTarget() : []
         var value = input(entry.prompt .. ' ')
