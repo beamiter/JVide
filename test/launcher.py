@@ -462,6 +462,64 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertIn(b"stale", self.exported("--print-review", *pair, "--review-op", "subtract",
                                               "--items", "1:3", status=2))
 
+    def test_review_slice_in_presentation_order_before_per_file_paging(self):
+        second = self.cwd / "a:01"
+        second.write_text("one\n")
+        a = self.match_event(self.source, 1, 0, 1)
+        b = self.match_event(self.source, 1, 0, 3)
+        c = self.match_event(self.source, 2, 0, 3)
+        d = self.match_event(self.source, 2, 3, 6)
+        x = self.match_event(second, 1, 0, 1)
+        y = self.match_event(second, 1, 1, 2)
+
+        def review(data):
+            return self.exported("--print-review", "--rg-json", "-", payload=data)
+
+        left = self.home / "left"
+        left.write_bytes(review(d + x + a + y))
+        right = review(a + c + x + b)
+        pair = ("--review-from", left, "--review-from", "-")
+        for flags, expected in (
+                (("--slice", "odd"), d + a + a + x),
+                (("--exclude-slice", "even", "--slice-by", "all"), d + a + a + x),
+                (("--slice", "+02:-1:3"), x + a + b),
+                (("--slice-by", "file", "--slice=-2:"), y + c + x + b),
+                (("--slice-by", "file", "--exclude-slice=-1"), d + x + a + y + a + c),
+                (("--slice-by", "line", "--slice", "2"), y + a + c),
+                (("--slice-by", "position", "--slice", "2:"), a + x + b),
+                (("--slice-by", "item", "--slice", "2"), a + x),
+                (("--slice-by", "file", "--slice=-9:-1:2"), d + x + a + x + b),
+                (("--review-op", "intersect", "--single-by", "line", "--slice", "1"), None),
+                (("--items", "2:", "--exclude-items", "3", "--unique-items", "--sort-review", "asc",
+                  "--slice-by", "file", "--slice", "odd", "--skip-per-file", "1"), c),
+                (("--review-op", "intersect", "--repeated-by", "file", "--sort-review", "desc",
+                  "--slice", "2:3"), a + x),
+                (("--slice=-9223372036854775808::9223372036854775807",), d),
+                (("--slice=-9",), None)):
+            with self.subTest(flags=flags):
+                data = self.exported("--print-review", *pair, *flags, payload=right, status=1 if expected is None else 0)
+                self.assertEqual(data, b"" if expected is None else review(expected))
+        choice = (*pair, "--slice-by", "line", "--slice=-1")
+        self.assertEqual(self.tty(*choice, payload=right), self.tty("--rg-json", "-", payload=c + x + b))
+        self.assertEqual(self.exported("--print-locations", *choice, "-0", payload=right),
+                         self.exported("--print-locations", "--rg-json", "-", "-0", payload=c + x + b))
+        for flag in ("--print-locations", "--print-paths", "--print-review"):
+            self.assertEqual(self.exported(flag, *pair, "--exclude-slice", ":", payload=right, status=1), b"")
+        second.write_text("changed\n")
+        self.assertIn(b"stale", self.exported("--print-paths", *pair, "--slice", "1", payload=right, status=2))
+
+    def test_review_slice_rejects_invalid_ranges_before_opening_inputs(self):
+        for spec in ("", "ODD", "0", "+0", "-0", "1:0", "2:1", "-1:-2", "1:2:", "1::0",
+                     "1::-2", "2:3:4:5", "1_0", "３", "1\n", "9223372036854775808",
+                     "-9223372036854775809", "1::" + "9" * 5000):
+            error = self.invoke("--review-from", "missing", "--slice=" + spec, ok=False)
+            self.assertIn("argument --slice:", error)
+        for flags in (("--slice-by", "file"), ("--slice-by", "path", "--slice", "2"),
+                      ("--slice", "2", "--exclude-slice", "3")):
+            self.assertNotIn("No such file", self.invoke("--review-from", "missing", *flags, ok=False))
+        for flags in (("--slice", "1"), ("--exclude-slice", "1"), ("--slice-by", "item")):
+            self.assertIn("require --review-from", self.invoke("--git-changes", *flags, ok=False))
+
     def test_review_comparison_requires_compatible_inputs(self):
         for flags in (("--compare-by", "line"), ("--review-op", "xor"), ("--review-op", "intersect"),
                       ("--repeated-by", "file", "--single-by", "file"), ("--repeated-by", "unknown")):
@@ -596,6 +654,10 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.assertEqual([row[:5] for row in json.loads(path.read_bytes())["items"]], [[0, 1, 1, count, 0]])
 
         args = ("--review-from", wide, "--review-from", short, "--review-from", wide, "--review-from", deleted)
+        self.assertEqual(self.exported("--print-review", *args, "--slice-by", "position", "--slice=-1"),
+                         deleted.read_bytes())
+        self.assertEqual(self.exported("--print-review", *args, "--slice-by", "item", "--slice", "2"),
+                         wide.read_bytes())
         self.assertEqual(self.exported("--print-review", *args, "--review-op", "intersect", status=1), b"")
         matched = (*args, "--review-op", "intersect", "--compare-by", "position", "--unique-by", "line",
                    "--keep-last")

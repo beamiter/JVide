@@ -31,6 +31,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --review-from a.json --review-from b.json --unique-by line --sort-review asc --print-review
     jvide --review-from a.json --review-from b.json --review-op subtract --compare-by line
     jvide --review-from review.json --repeated-by line --print-locations
+    jvide --review-from review.json --sort-review asc --slice-by file --slice=-2: --print-review
     jvide --review-from review.json --items 51:100 --print-paths
     jvide --git-changes --staged --print-review | jvide --review-from -
     jvide --git-changes --staged --print-locations -0 | jvide --locations-from - -0
@@ -99,6 +100,11 @@ or exactly one row respectively, before deduplication. Use --unique-items
 or file. Keep the first surviving record per group unless --keep-last
 is set. Then optionally sort by path bytes, line and byte column with
 --sort-review asc or desc. Equal positions stay in input order.
+Use --slice SPEC to keep positions in this new order or --exclude-slice
+to omit them. Count all results together unless --slice-by names a group.
+Use odd, even, a nonzero index or FIRST:LAST[:STEP] (1-based, inclusive).
+Negative indices count from the end. Use = for negative ranges, e.g.
+--slice-by file --slice=-2: for the last two results of each file.
 Per-file paging comes last. Export with --print-review, --print-locations or
 --print-paths. Combined inputs share the same size and item limits.
 Use --grep for a case-sensitive ripgrep regex in the current directory.
@@ -1414,6 +1420,53 @@ def decode_review(raw):
 REVIEW_KEYS = {"item": 6, "position": 3, "line": 2, "file": 1}
 
 
+def slice_spec(spec):
+    """Match the signed, inclusive index syntax of :SimpleMultiSlice."""
+    if spec in ("odd", "even"):
+        return (1 if spec == "odd" else 2), -1, 2
+    fields = spec.split(":")
+    if len(fields) == 1:
+        fields.append(spec)
+    if not spec or len(fields) > 3 or (len(fields) == 3 and not fields[2]):
+        raise argparse.ArgumentTypeError("use odd, even, N or FIRST:LAST[:STEP]")
+    bounds = [1, -1, 1]
+    for i, field in enumerate(fields):
+        if not field:
+            continue
+        if not re.fullmatch(r"[+-]?[0-9]+", field):
+            raise argparse.ArgumentTypeError("use signed decimal indices")
+        digits = field.lstrip("+-0")
+        if not digits or len(digits) > 19:
+            raise argparse.ArgumentTypeError("expected a nonzero signed 64-bit index")
+        value = int(digits) * (-1 if field[0] == "-" else 1)
+        if not -(2**63) <= value < 2**63:
+            raise argparse.ArgumentTypeError("expected a signed 64-bit index")
+        bounds[i] = value
+    first, last, step = bounds
+    if step < 1 or ((first < 0) == (last < 0) and first > last):
+        raise argparse.ArgumentTypeError("use increasing endpoints and a positive step")
+    return first, last, step
+
+
+def slice_review(items, group, bounds, exclude):
+    # Retain interleaved groups in presentation order. Work only on real
+    # items, even when an endpoint is far outside the list.
+    first, last, step = bounds
+    width = REVIEW_KEYS[group] if group and group != "all" else 0
+    keys = [tuple(item[:width]) for item in items]
+    sizes = Counter(keys) if first < 0 or last < 0 else None
+    seen = Counter()
+    selected = []
+    for key, item in zip(keys, items):
+        seen[key] += 1
+        pos = seen[key]
+        low = first if first > 0 else max(1, sizes[key] + first + 1)
+        high = last if last > 0 else sizes[key] + last + 1
+        if (low <= pos <= high and (pos - low) % step == 0) != exclude:
+            selected.append(item)
+    return selected
+
+
 def read_reviews(sources):
     remaining = PATH_LIST_BYTES
     files, items, indices = [], [], {}
@@ -1501,6 +1554,9 @@ def select_review(args, scope, files, rows, verified):
         names = [os.fsencode(name) for name, _ in files]
         selected.sort(key=lambda item: (names[item[0]], item[1], item[2]),
                       reverse=args.sort_review == "desc")
+    if args.slice or args.exclude_slice:
+        selected = slice_review(selected, args.slice_by, args.slice or args.exclude_slice,
+                                args.exclude_slice is not None)
     if scope.window is not None:
         selected = [item for item in selected if scope.window.take(verified[item[0]])]
     if not selected:
@@ -1972,6 +2028,13 @@ def main():
                         help="keep the last matching record per group when deduplicating")
     parser.add_argument("--sort-review", choices=("asc", "desc"),
                         help="sort saved results by path, line and byte before per-file limits")
+    slicing = parser.add_mutually_exclusive_group()
+    slicing.add_argument("--slice", type=slice_spec, metavar="SPEC",
+                         help="keep positions in the sorted review, e.g. odd, -1, 2:8:3")
+    slicing.add_argument("--exclude-slice", type=slice_spec, metavar="SPEC",
+                         help="omit these positions in the sorted review")
+    parser.add_argument("--slice-by", choices=("all", *REVIEW_KEYS),
+                        help="restart --slice or --exclude-slice in each group (default: all)")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
     sources.add_argument("--grep", metavar="PATTERN", action="append",
@@ -2045,8 +2108,11 @@ def main():
     search = args.rg_json is not None or args.grep is not None
     filterable = search or args.git_changes or args.review_from is not None
     if (args.items or args.exclude_items or args.unique_by or args.keep_last or args.sort_review
-            or args.repeated_by or args.single_by or args.review_op or args.compare_by) and not args.review_from:
+            or args.repeated_by or args.single_by or args.review_op or args.compare_by
+            or args.slice or args.exclude_slice or args.slice_by) and not args.review_from:
         parser.error("review filters, comparisons and sorting require --review-from")
+    if args.slice_by and not (args.slice or args.exclude_slice):
+        parser.error("--slice-by requires --slice or --exclude-slice")
     if args.compare_by and not args.review_op:
         parser.error("--compare-by requires --review-op")
     if args.review_op and len(args.review_from) < 2:
