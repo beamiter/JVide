@@ -60,6 +60,16 @@ function! Watch(timer) abort
     if exists('g:watch_arguments')
       let panel = get(filter(popup_list(), {_, id -> getwinvar(id, 'jvide_arguments', 0)}), 0, 0)
       let s.args = panel ? getbufline(winbufnr(panel), 1, '$') : []
+      if exists('g:watch_code')
+        let s.code_marks = []
+        for i in range(1, len(s.args))
+          for mark in prop_list(i, {'bufnr': winbufnr(panel)})
+            if mark.type ==# 'JVidePickerIncSearch'
+              call add(s.code_marks, strpart(s.args[i - 1], mark.col - 1, mark.length))
+            endif
+          endfor
+        endfor
+      endif
       let s.index = argidx()
       let s.argc = argc()
       let s.exported = map(getqflist(), {_, item -> [bufname(item.bufnr), item.lnum, item.col]})

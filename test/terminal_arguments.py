@@ -555,6 +555,65 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
             self.assertNotIn("二字", "".join(paths["args"]))
             self.assertEqual([r.startswith("*") for r in paths["args"]], [True, True, False])
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_code_highlight_follows_the_whole_term_and_restores_duplicate_hits(self):
+        word = "MAX_STATUS_FIELD_BYTES:"
+        prefix = "中文\t" + "x " * 80
+        name = "crates/long-subdirectory/MAX_STATUS_FIELD_BYTES.txt"
+
+        def launch(home):
+            file = home / name
+            file.parent.mkdir(parents=True)
+            file.write_text(prefix + word + " tail" * 40 + " marker marker\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "marker", "--path", "crates"]
+
+        with self.pty.editor("forge", self.setup + "\nlet g:watch_code = 1", launch=launch) as start:
+            self.pty.send(" ba\x0amax")
+            self.pty.wait(lambda s: s["code_marks"] == ["MAX"] * 2)
+            self.pty.resize(29)
+            short = self.pty.wait(lambda s: s["code_marks"] == ["MAX"] * 2)
+            self.pty.resize(80)
+            suffix = word[3:].lower() + " tail"
+            self.pty.send(suffix)
+            menu = self.pty.wait(lambda s: "tail" in s.get("title", ""))
+            self.assertEqual(menu["code_marks"], [word] * 2)
+            self.assertNotEqual(menu["args"][0].split()[-1], menu["args"][1].split()[-1])
+            self.pty.resize(29)
+            narrow = self.pty.wait(lambda s: len(s["code_marks"]) == 2 and s["code_marks"][0] != word)
+            self.assertTrue(all(mark and word.startswith(mark) for mark in narrow["code_marks"]))
+            self.pty.send("\x7f" * len(suffix))
+            restored = self.pty.wait(lambda s: s["code_marks"] == ["MAX"] * 2)
+            self.assertEqual(restored["args"], short["args"])
+            self.pty.send(suffix)
+            self.pty.wait(lambda s: s["args"] == narrow["args"])
+            self.pty.resize(80)
+            self.pty.wait(lambda s: s["code_marks"] == [word] * 2)
+            self.pty.send("\x1bOQ")
+            marked = self.pty.wait(lambda s: all("命中 " in r for r in s["args"]))
+            self.assertEqual(marked["code_marks"], [word] * 2)
+            self.assertTrue(all(r.endswith(f"1:{len(prefix.encode()) + 1}") for r in marked["args"]))
+            self.pty.send("\x0a")
+            restored = self.pty.wait(lambda s: "Ctrl-J 搜代码" in s.get("title", ""))
+            self.assertEqual(restored["code_marks"], [])
+            self.assertEqual(start["pending"], restored["pending"])
+
+    def test_code_highlight_uses_original_glyphs_after_case_folding(self):
+        def launch(home):
+            command = self.hunks(home)
+            (home / "a.txt").write_text("1\n  K\t中文 Ke\u0301\n3\n4\n五\n")
+            return command
+
+        with self.pty.editor("ember", self.setup + "\nlet g:watch_code = 1", launch=launch):
+            self.pty.send(" ba\x0ake")
+            self.pty.wait(lambda s: s["code_marks"] == ["Ke\u0301"])
+            self.pty.send("\x7f")
+            self.pty.wait(lambda s: s["code_marks"] == ["K"])
+            self.pty.send("\x7f中文")
+            self.pty.wait(lambda s: s["code_marks"] == ["中文"])
+            self.pty.send("\x7f\x7f")
+            cleared = self.pty.wait(lambda s: len(s["args"]) == 2)
+            self.assertEqual(cleared["code_marks"], [])
+
     def test_focus_word_marks_first_term_across_lines_and_preserves_byte_columns(self):
         def launch(home):
             command = self.hunks(home)

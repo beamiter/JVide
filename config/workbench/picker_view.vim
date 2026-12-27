@@ -157,6 +157,8 @@ export def SetupMenu(id: number, menu: dict<any>, Callback: func, preview: bool 
   endif
   if preview
     Styles(id, ['LineNr', 'Title', 'CursorLine', 'WarningMsg'])
+  elseif get(menu, 'review', false)
+    Styles(id, ['IncSearch'])
   endif
 enddef
 
@@ -502,7 +504,7 @@ export def MenuRows(id: number, rows: list<any>, current: number, height: number
   win_execute(id, printf("call winrestview({'lnum': %d, 'col': 0, 'topline': %d})", current, first))
 enddef
 
-export def MenuList(menu: dict<any>, id: number, rows: list<string>, current: number, height: number)
+export def MenuList(menu: dict<any>, id: number, rows: list<any>, current: number, height: number)
   var size = MenuFrame(id, menu.width, height, len(rows), !empty(menu.rows))
   MenuRows(id, rows, current, size)
   MenuPosition(menu, id, current)

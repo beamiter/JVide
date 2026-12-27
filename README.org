@@ -46,6 +46,8 @@ jvide --split src/app.py:10 src/app.py:120
 jvide --tabs README.org src/app.py
 jvide --files-from locations.txt
 git diff --name-only --diff-filter=ACMR -z | jvide --files-from - -0
+jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
+jvide --grep 'client.send(' --fixed-strings --ignore-case
 rg --json 'TODO|FIXME' src | jvide --rg-json -
 jvide --rg-json matches.jsonl
 jvide --rg-json matches.jsonl --path src --exclude-path src/generated
@@ -76,9 +78,16 @@ jvide --here README.org
 列表替代命令行路径，自动使用 =--tui= ，可以配合以下布局。请使用单行文件名，
 列表不能含目录，超出系统参数长度时需分批打开。
 
-=--rg-json= 直接导入 ripgrep 的搜索结果。每处匹配独占一项，同一行出现多次
-也能分别跳转。跨行匹配定位到起点，列号按 UTF-8 字节计算。用 =Space ba=
-可以反复查看原始命中位置，或只选几项导出。本地直连终端还能用 =Ctrl-S=
+=--grep= 用 ripgrep 从当前目录递归搜索，在终端 Vim 中打开第一处匹配。
+默认使用区分大小写的正则表达式。加 =--fixed-strings= 搜字面文本，或用
+=--ignore-case= 忽略大小写。搜索词以短横线开头时写成 ~--grep=-name~ 。
+搜索遵循 ripgrep 默认的隐藏文件和忽略规则，跳过个人配置，最长运行 20 秒。
+=--path= 和 =--exclude-path= 只筛选返回的结果，扫描范围和忽略规则保持不变。
+
+也可用 =--rg-json= 导入已有的 ripgrep 搜索结果。两种方式都为每处匹配保留
+一个位置，同一行出现多次也能分别跳转。跨行匹配定位到起点，列号按 UTF-8
+字节计算。用 =Space ba= 可以反复查看原始命中位置，或只选几项导出。
+本地直连终端还能用 =Ctrl-S=
 批量选中匹配覆盖的完整行，用 =Ctrl-O= 同时带上前后文。可配合分屏和标签页使用。
 
 请在搜索时的工作目录中打开结果。可以重复使用 =--path= 和 =--exclude-path=
@@ -146,7 +155,7 @@ Git 先识别重命名，再按新路径筛选。重叠范围不会重复列出�
 普通文本，跳过含 NUL 的文件和符号链接。文件名清单另限 64 MiB 和 20 秒，
 筛选后读取的新文件内容合计另限 64 MiB，两类改动共用 5,000 个位置的上限。
 
-使用 =--git-changes= 、=--rg-json= 或一次传入多个文件时，默认不弹出语言服务器安装提示，
+使用 =--git-changes= 、=--grep= 、=--rg-json= 或一次传入多个文件时，默认不弹出语言服务器安装提示，
 以免打断连续按键。需要时可执行 =:SimpleCCInstall= 。若希望保留提示，在
 =~/.vimrc.before= 中设置 ~let g:simplecc_prompt_install = 1~ 。已明确配置的
 =g:simplecc_auto_install= 仍然生效。
@@ -731,7 +740,7 @@ let g:vimrc_focus_cursorline = 0
 同一个文件有很多改动时，用 =]A= 直接去下一文件的第一处，=[A= 回到上一文件
 的第一处。支持次数，例如 =3]a= 前进三项。超出列表范围会停留在原处。
 
-这些键也适用于 =--rg-json= 和普通文件参数。Git 改动和搜索结果在每次跳转时
+这些键也适用于 =--grep= 、=--rg-json= 和普通文件参数。Git 改动和搜索结果在每次跳转时
 都会回到导入时的行列。若之后调整了代码行序，请重新运行原命令更新位置。
 也可执行 =:JVideArgNext= 和 =:JVideArgPrev= ，加 =!= 按文件分组跳转。
 同一文件连续出现时算一组，再次出现在其他文件后面时另算一组。
@@ -754,8 +763,9 @@ let g:vimrc_focus_cursorline = 0
 
 要按代码内容再筛一次，先在列表中输入 =src/= ，再按 =Ctrl-J= 并输入
 =retry timeout= 。结果只保留同一个改动块中同时出现这两个词的项。匹配忽略
-大小写和词序，可以跨行。用 =--rg-json= 打开时，在每处匹配覆盖的完整行内查找。
-列表会显示代码片段，原始行列和重复位置都保留。按 =Ctrl-J= 或 =Esc= 回到
+大小写和词序，可以跨行。用 =--grep= 或 =--rg-json= 打开时，在每处匹配覆盖的完整行内查找。
+列表会在片段里高亮第一个搜索词首次出现的位置。长行优先显示完整的词，
+原始行列和重复位置都保留。按 =Ctrl-J= 或 =Esc= 回到
 先前的路径筛选，按 =Ctrl-U= 清除全部筛选。
 
 按 =F2= 或点「标命中」，会逐块标记第一个搜索词首次出现的位置。例如输入
@@ -772,7 +782,7 @@ let g:vimrc_focus_cursorline = 0
 搜索也可以用这组键。例如在项目根目录执行以下命令。
 
 #+begin_src sh
-rg --json 'TODO|FIXME' src | jvide --rg-json -
+jvide --grep 'TODO|FIXME' --path src
 #+end_src
 
 按 =Space ba= 后用 =Ctrl-O= 批量选中每处匹配及其前后各三行，再用 =Ctrl-Y=

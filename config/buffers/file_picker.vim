@@ -51,6 +51,7 @@ enddef
 def FilterCode(menu: dict<any>, words: list<string>)
   var scope = menu.code
   if !has_key(scope, 'words') || scope.words !=# words
+    var term = get(words, 0, '')
     scope.words = words
     for block in scope.blocks
       block.visible = true
@@ -64,30 +65,37 @@ def FilterCode(menu: dict<any>, words: list<string>)
           first = hit
         endif
       endfor
-      if block.visible
-        # Refining the query often leaves the snippet centered on the same byte.
-        var column = first <= 0 ? 1 : Search.SourceByte(block.text, block.folded, first) + 1
-        if get(block, 'column', 0) != column
-          block.width = 0
-          block.column = column
+      if block.visible && (!has_key(block, 'term') || block.term !=# term)
+        block.term = term
+        var start = 0
+        var stop = 0
+        if first >= 0 && block.ascii
+          start = first
+          stop = start + strlen(term)
+        elseif first >= 0
+          [start, stop] = Search.Span(block.text, block.folded, first, first + strlen(term))
         endif
+        # Backspacing can make space for context that was clipped earlier.
+        if get(block, 'start', -1) != start || stop - start < strlen(block.hit)
+            || (block.size > 0 && stop - start > block.snippet.shown)
+          block.size = 0
+          block.start = start
+        endif
+        block.hit = strpart(block.text, start, stop - start)
       endif
     endfor
   endif
-  filter(menu.rows, (_, row) => scope.entries[string(row.index)].visible)
+  filter(menu.rows, (_, row) => scope.entries[string(row.index)].block.visible)
 enddef
 
-def Label(row: dict<any>, width: number, block: dict<any> = {}): string
+def Prefix(row: dict<any>): string
   var prefix = empty(row.note) ? '' : row.note .. ' '
-  if get(row, 'marked', false)
-    prefix = '*' .. prefix
-  endif
-  var target = row.at
-  if !empty(block) && !empty(row.digest)
-    target = (!row.batch ? '手选 ' : row.anchor == 0 ? '命中 ' : '') .. row.at
-  endif
-  var tail = strwidth(target) + 2
-  var room = width - tail - strwidth(prefix)
+  return get(row, 'marked', false) ? '*' .. prefix : prefix
+enddef
+
+def Label(row: dict<any>, width: number): string
+  var prefix = Prefix(row)
+  var room = width - strwidth(row.at) - 2 - strwidth(prefix)
   if has_key(row, 'index') && room < 8
     return Card.Clip(prefix, width) .. FitPath(row.path, max([0, width - strwidth(prefix)]))
   endif
@@ -95,17 +103,65 @@ def Label(row: dict<any>, width: number, block: dict<any> = {}): string
     var mark = row.missing && width >= 5 ? '! ' : ''
     return mark .. FitPath(row.path, width - strwidth(mark))
   endif
-  if !empty(block)
-    var path_width = room >= 22 ? min([strwidth(row.path), room / 3]) : 0
-    var path = path_width > 0 ? FitPath(row.path, path_width) .. '  ' : ''
-    var size = room - strwidth(path)
-    if block.width != size
-      block.width = size
-      block.snippet = empty(block.text) ? '〈空行〉' : Card.Focus(block.text, block.column, size).text
-    endif
-    return prefix .. path .. View.Pad(block.snippet, size) .. '  ' .. target
-  endif
   return prefix .. View.Pad(FitPath(row.path, room), room) .. '  ' .. row.at
+enddef
+
+# Reserve room for the entire word and clip the surrounding context first.
+# Only the small neighborhood being displayed needs tab/control expansion.
+def Snippet(block: dict<any>, size: number): dict<any>
+  if empty(block.text)
+    return {text: '〈空行〉', offset: 0, shown: 0}
+  endif
+  var index = block.start == 0 ? 0 : charidx(block.text, block.start)
+  var start = max([0, index - size - 1])
+  var before = Card.Display(strcharpart(block.text, start, index - start, true))
+  var after = Card.Display(strcharpart(block.text, index, size + 1, true))
+  var room = size - strwidth(block.hit)
+  if room >= 0 && room < strwidth('…')
+    return {text: block.hit, offset: 0, shown: strlen(block.hit)}
+  endif
+  var context = max([size / 3, size - strwidth(after)])
+  var left = Card.Clip(before, max([0, min([room - strwidth('…'), context])]), true)
+  var right = Card.Clip(after, size - strwidth(left))
+  var shown = strlen(right) - (right ==# after ? 0 : strlen('…'))
+  return {text: left .. right, offset: strlen(left), shown: shown}
+enddef
+
+def CodeLabel(row: dict<any>, width: number, entry: dict<any>): dict<any>
+  var block = entry.block
+  var prefix = Prefix(row)
+  var target = empty(row.digest) ? row.at : (!row.batch ? '手选 ' : row.anchor == 0 ? '命中 ' : '') .. row.at
+  # Refining the first word only changes the property's length until
+  # the hit moves or reaches the ellipsis.
+  var length = strlen(block.hit)
+  if entry.width == width && entry.start == block.start && entry.prefix ==# prefix
+      && entry.target ==# target && length >= entry.line.props[0].length && length <= entry.shown
+    entry.line.props[0].length = length
+    return entry.line
+  endif
+  var room = width - strwidth(target) - 2 - strwidth(prefix)
+  if room < 8
+    return View.Line(Label(row, width))
+  endif
+  var path_width = room >= 22 ? min([strwidth(row.path), room / 3]) : 0
+  var budget = room - strwidth(block.hit) - 2
+  var path_size = min([path_width, budget])
+  var path = path_size > 0 ? FitPath(row.path, path_size) .. '  ' : ''
+  var size = room - strwidth(path)
+  if block.size != size
+    block.snippet = Snippet(block, size)
+    block.size = size
+  endif
+  var snippet = block.snippet
+  var line = View.Line(prefix .. path .. View.Pad(snippet.text, size) .. '  ' .. target)
+  View.Mark(line, 'IncSearch', strlen(prefix .. path) + snippet.offset + 1, min([length, snippet.shown]))
+  entry.width = !empty(line.props) && budget >= path_width ? width : 0
+  entry.start = block.start
+  entry.prefix = prefix
+  entry.target = target
+  entry.line = line
+  entry.shown = snippet.shown
+  return line
 enddef
 
 def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {})
@@ -139,10 +195,10 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
     endfor
   endif
   # Filtering and moving between previews often reuse almost every label.
-  var lines: list<string> = []
+  var lines: list<any> = []
   for row in menu.rows
     if code
-      add(lines, Label(row, width, menu.code.entries[string(row.index)]))
+      add(lines, CodeLabel(row, width, menu.code.entries[string(row.index)]))
       continue
     endif
     if get(row, 'width', 0) != width

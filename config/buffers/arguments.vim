@@ -254,7 +254,7 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
             return {error: '代码超过 4 MiB，请先筛选路径'}
           endif
           text = trim(text)
-          add(blocks, {text: text, folded: tolower(text)})
+          add(blocks, {text: text, folded: tolower(text), ascii: strlen(text) == strchars(text)})
         elseif !empty(word)
           points[key] = FirstHit(source.lines, first, count, word)
           if empty(points[key])
@@ -265,7 +265,8 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, wor
       if action ==# 'verify'
         continue
       elseif action ==# 'search'
-        entries[string(row.index)] = blocks[checked[key]]
+        # Repeated hits share the source and snippet but keep distinct labels.
+        entries[string(row.index)] = {block: blocks[checked[key]], width: 0}
         continue
       elseif !empty(word)
         var point = points[key]

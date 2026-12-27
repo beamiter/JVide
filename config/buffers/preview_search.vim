@@ -51,7 +51,7 @@ export def SourceByte(text: string, folded: string, byte: number): number
   return text ==# folded ? byte : byteidxcomp(text, charidx(folded, byte, true))
 enddef
 
-def Span(text: string, folded: string, start: number, stop: number): list<number>
+export def Span(text: string, folded: string, start: number, stop: number): list<number>
   var first = byteidx(text, charidx(text, SourceByte(text, folded, start)))
   var last = byteidx(text, charidx(text, SourceByte(text, folded, stop - 1)) + 1)
   return [first, last]
