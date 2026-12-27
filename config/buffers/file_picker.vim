@@ -433,9 +433,28 @@ def Activate(menu: dict<any>, id: number, action: string)
   if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K', 'F6'], action) >= 0
     Notice(menu, id, menu.blocked)
     return
-  elseif has_key(MARK_FILTERS, action)
+  elseif action ==# 'F7' || has_key(MARK_FILTERS, action)
     if menu.args && Active(menu, id, row)
-      var result = Args.FilterMarks(menu, row, MARK_FILTERS[action])
+      var result: dict<any>
+      if action ==# 'F7'
+        if indexof(menu.rows, (_, item) => item.marked) < 0
+          Notice(menu, id, '请先标记可见参数')
+          return
+        endif
+        var args = ''
+        try
+          args = input('筛选标记（如 2、line odd、!file -1） ')
+        catch /^Vim:Interrupt$/
+          return
+        endtry
+        # Timers and command-line mappings can change the source while typing.
+        if empty(args) || !Active(menu, id, row)
+          return
+        endif
+        result = Args.SliceMarks(menu, row, args)
+      else
+        result = Args.FilterMarks(menu, row, MARK_FILTERS[action])
+      endif
       if empty(result.error)
         Update(id, menu, at, result.keep)
       else
@@ -567,7 +586,7 @@ enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
   "\<S-F2>": 'Shift-F2', "\<F14>": 'Shift-F2', "\<S-F3>": 'Shift-F3', "\<F15>": 'Shift-F3',
-  "\<S-F6>": 'Shift-F6', "\<F18>": 'Shift-F6',
+  "\<S-F6>": 'Shift-F6', "\<F18>": 'Shift-F6', "\<F7>": 'F7',
   "\<S-F9>": 'Shift-F9', "\<S-F10>": 'Shift-F10', "\<F21>": 'Shift-F9', "\<F22>": 'Shift-F10',
   "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2', "\<F3>": 'F3', "\<F4>": 'F4', "\<F5>": 'F5',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y', "\<F6>": 'F6',

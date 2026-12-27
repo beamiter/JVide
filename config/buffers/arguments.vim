@@ -4,6 +4,7 @@ import '../workbench/inspector_card.vim' as Card
 import '../core/terminal_location.vim' as Location
 import './review_range.vim' as Hunk
 import './preview_search.vim' as Search
+import '../../runtime/autoload/simpleslice.vim' as Slice
 
 export const HINTS = ['Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  Enter 打开  F1',
   'Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  F1', 'Ctrl-L 预览  Ctrl-D 标记  F1',
@@ -34,7 +35,9 @@ const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-
   'Ctrl-F 仅看此文件或返回', 'Ctrl-R 仅看标记项或返回', 'Ctrl-U 清除全部筛选',
   'Ctrl-B 全选或取消筛选结果', 'Ctrl-L 预览，再按带回并标记',
   'Shift-F2 只保留重复行上的标记', 'Shift-F3 只保留单次标记的行',
-  'Shift-F6 可见标记按起始行去重', '以上三项只处理可见标记',
+  'Shift-F6 可见标记按起始行去重', 'F7     按序号筛选可见标记',
+  '默认每个文件，例 2 或 !file -1', '也可用 line、position、all',
+  '以上筛选只处理可见标记',
   'Shift-F9 撤销标记或选段', 'Shift-F10 重做标记或选段']
 const ACTIONS = ['Ctrl-Q 导出到 quickfix',
   'Ctrl-K 导出到位置列表', '有标记时导出所有标记项', '未标记时导出筛选结果',
@@ -236,57 +239,40 @@ enddef
 
 # An exported range starts at its lower endpoint even when a preview
 # selection was made backwards. Different files never share a group.
-def MarkKey(row: dict<any>): string
-  return string(Bounds(row)[0]) .. ':' .. row.name
+def MarkKey(row: dict<any>, scope: string): string
+  if scope ==# 'all' || scope ==# 'file'
+    return scope ==# 'all' ? 'all' : row.name
+  endif
+  var column = scope ==# 'position' ? string(row.anchor > 0 ? 1 : row.column) .. ':' : ''
+  return column .. string(Bounds(row)[0]) .. ':' .. row.name
 enddef
 
-export def FilterMarks(menu: dict<any>, focus: dict<any>, mode: string): dict<any>
-  if index(['first', 'repeated', 'single'], mode) < 0
-    return {error: '未知标记筛选方式'}
-  endif
-  var first: dict<dict<any>> = {}
-  var repeated: dict<bool> = {}
-  for row in menu.rows
-    if !row.marked
-      continue
-    endif
-    var key = MarkKey(row)
-    if has_key(first, key)
-      repeated[key] = true
-    else
-      first[key] = row
-    endif
-  endfor
+# Work only on the visible, marked occurrences. If focus is discarded,
+# prefer a survivor from the same group, then the next row or the tail.
+def ApplyFilter(menu: dict<any>, focus: dict<any>, rows: list<dict<any>>,
+    keys: list<string>, mask: list<bool>): dict<any>
   # Clearing the final mark would make Ctrl-Q export all filtered rows.
-  # An empty result must therefore leave the original selection intact.
-  if mode ==# 'single' && len(first) == len(repeated)
-    return {error: '当前结果没有只出现一次的标记'}
-  elseif mode !=# 'single' && empty(repeated)
-    return {error: '当前结果没有重复标记'}
+  if index(mask, true) < 0
+    return {error: '没有符合位置的可见标记'}
   endif
-  var drop: list<dict<any>> = []
-  var keep = focus
+  var at = indexof(rows, (_, row) => row is focus)
+  var keep = at >= 0 && !mask[at] ? {} : focus
   var next: dict<any> = {}
   var last: dict<any> = {}
-  for row in menu.rows
-    if !row.marked
-      continue
-    endif
-    var key = MarkKey(row)
-    var retain = mode ==# 'first' ? first[key] is row : get(repeated, key, false) == (mode ==# 'repeated')
-    if retain
-      last = row
-      if empty(next) && row.index >= focus.index
-        next = row
+  var drop: list<dict<any>> = []
+  for i in range(len(rows))
+    if mask[i]
+      last = rows[i]
+      if empty(keep) && at >= 0 && keys[i] ==# keys[at]
+        keep = last
       endif
-      continue
-    endif
-    if len(drop) == HISTORY_ROWS
+      if empty(next) && i >= at
+        next = last
+      endif
+    elseif len(drop) == HISTORY_ROWS
       return {error: '需取消超过 8192 项标记，请先筛选'}
-    endif
-    add(drop, row)
-    if row is focus
-      keep = mode ==# 'first' ? first[key] : {}
+    else
+      add(drop, rows[i])
     endif
   endfor
   if empty(drop)
@@ -294,6 +280,46 @@ export def FilterMarks(menu: dict<any>, focus: dict<any>, mode: string): dict<an
   endif
   SetMarks(menu, drop, false)
   return {error: '', keep: !empty(keep) ? keep : empty(next) ? last : next}
+enddef
+
+export def SliceMarks(menu: dict<any>, focus: dict<any>, args: string): dict<any>
+  var text = trim(args, " \t")
+  var invert = stridx(text, '!') == 0
+  var fields = split(invert ? strpart(text, 1) : text, '\m[ \t]\+')
+  var scope = len(fields) == 2 ? fields[0] : 'file'
+  var bounds = len(fields) == 1 || len(fields) == 2 ? Slice.Parse(fields[-1]) : []
+  if empty(bounds) || index(['file', 'line', 'position', 'all'], scope) < 0
+    return {error: '请输入序号、odd、even 或 起点:终点:步长'}
+  endif
+  var rows = filter(copy(menu.rows), (_, row) => row.marked)
+  var keys = mapnew(rows, (_, row) => MarkKey(row, scope))
+  return ApplyFilter(menu, focus, rows, keys, Slice.Select(keys, bounds, invert))
+enddef
+
+export def FilterMarks(menu: dict<any>, focus: dict<any>, mode: string): dict<any>
+  if index(['first', 'repeated', 'single'], mode) < 0
+    return {error: '未知标记筛选方式'}
+  endif
+  var rows = filter(copy(menu.rows), (_, row) => row.marked)
+  var keys = mapnew(rows, (_, row) => MarkKey(row, 'line'))
+  var first: dict<number> = {}
+  var repeated: dict<bool> = {}
+  for i in range(len(keys))
+    var key = keys[i]
+    if has_key(first, key)
+      repeated[key] = true
+    else
+      first[key] = i
+    endif
+  endfor
+  if mode ==# 'single' && len(first) == len(repeated)
+    return {error: '当前结果没有只出现一次的标记'}
+  elseif mode !=# 'single' && empty(repeated)
+    return {error: '当前结果没有重复标记'}
+  endif
+  var mask = mapnew(keys, (i, key) => mode ==# 'first' ? first[key] == i
+    : get(repeated, key, false) == (mode ==# 'repeated'))
+  return ApplyFilter(menu, focus, rows, keys, mask)
 enddef
 
 export def UniqueMarks(menu: dict<any>, focus: dict<any>): dict<any>

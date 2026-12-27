@@ -64,6 +64,25 @@ def ArgumentMarkHistory()
   assert_equal('', Args.Replay(menu, true))
   assert_equal(3, menu.marked)
 
+  # Count visible marks in list order. Reversed whole-line ranges use
+  # their exported start. The fifth (hidden) mark survives every slice.
+  assert_equal('', Args.Replay(menu, false))
+  menu.rows = rows[: 3]
+  for spec in ['line 2', 'position -1', '!file 1', 'all even', '2']
+    result = Args.SliceMarks(menu, rows[2], spec)
+    assert_equal('', result.error, spec)
+    assert_true(result.keep is rows[spec ==# 'all even' ? 1 : 3], spec)
+    assert_equal([false, true, false, true, true], mapnew(rows, (_, row) => row.marked), spec)
+    assert_equal('', Args.Replay(menu, false))
+  endfor
+  for spec in ['', 'unknown 2', '!all :', 'file 3', '2|let g:injected=1']
+    assert_false(empty(Args.SliceMarks(menu, rows[0], spec).error), spec)
+    assert_equal(5, menu.marked)
+  endfor
+  assert_false(exists('g:injected'))
+  assert_equal('', Args.Replay(menu, true))
+  assert_equal(3, menu.marked)
+
   rows = Args.Rows(repeat([a], 8194))
   menu = {rows: rows[: 8191], marked: 0}
   for i in range(34)
@@ -90,6 +109,11 @@ def ArgumentMarkHistory()
   assert_false(empty(Args.Replay(menu, true)))
   assert_false(empty(Args.Replay(menu, false)))
   assert_false(empty(Args.UniqueMarks(menu, rows[0]).error))
+  assert_false(empty(Args.SliceMarks(menu, rows[0], 'file 1').error))
+  assert_equal(8194, menu.marked)
+  assert_equal('', Args.SliceMarks(menu, rows[1], 'file -2:').error)
+  assert_equal(2, menu.marked)
+  assert_equal('', Args.Replay(menu, false))
   assert_equal(8194, menu.marked)
   menu.rows = rows[: 8192]
   assert_equal('', Args.UniqueMarks(menu, rows[1]).error)
