@@ -172,6 +172,9 @@ even when its name contains a fuzzy operator such as !.
 :SimpleFinderLines           Fuzzy-find lines in the current buffer; <CR>
                              jumps to the line (works for unnamed buffers
                              too). The preview popup centers on the line.
+                             Blank lines are skipped before applying
+                             g:simplefinder_lines_max. Identical lines can
+                             be marked separately across query changes.
 
                                                            *:SimpleFinderHelp*
 :SimpleFinderHelp            Fuzzy-find help tags from all of 'runtimepath'
@@ -254,8 +257,10 @@ even when its name contains a fuzzy operator such as !.
         marked, it unmarks those rows. Marks outside the filter survive.
         CTRL-D hides the focused row and removes its mark. The row stays
         hidden across queries. CTRL-R restores the last hidden row and its
-        mark, if any. Repeat to undo more exclusions. Closing the panel or
-        resuming it clears these exclusions and marks.
+        mark, if any. With an unchanged filter the row returns to its old
+        position. A new query only shows it if it still matches. Repeat
+        to undo more exclusions. Closing the panel or resuming it clears
+        these exclusions and marks.
 
         CTRL-Q and CTRL-L export filtered or marked entries with their original
         severity, range, module, text and user_data. Exports append after the

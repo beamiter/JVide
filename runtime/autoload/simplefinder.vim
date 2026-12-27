@@ -58,6 +58,7 @@ var s_marked_items: dict<dict<any>> = {} # complete snapshots, including hidden 
 var s_mark_order: list<string> = [] # first-mark order, independent of result sorting
 var s_omitted: dict<bool> = {}      # quickfix/location picker only, keyed by original row
 var s_omit_history: list<dict<any>> = []
+var s_list_generation = 0           # changes whenever FilterList recomputes row order
 var s_preview_on: bool = false
 var s_preview_winid: number = 0
 var s_has_session: bool = false     # a search was opened before (for Resume)
@@ -1093,7 +1094,7 @@ def OnGrepResult(ev: dict<any>)
       && (s_cursor_idx != 0 || s_scroll_off != 0)
     # PanelRender only assigns identities while marks exist, so assign them
     # here, on demand, before reading the anchor.
-    AssignItemIdentities(s_items)
+    EnsureSearchIdentities()
     anchor = ItemIdentity(s_items[s_cursor_idx])
     # Following the identity restores the *selection*; the viewport is a second,
     # independent thing.  Zeroing the scroll offset and letting PanelRender pull
@@ -1133,7 +1134,7 @@ def OnGrepResult(ev: dict<any>)
   s_cursor_idx = 0
   s_scroll_off = 0
   if anchor !=# ''
-    AssignItemIdentities(s_items)
+    EnsureSearchIdentities()
     var found = indexof(s_items, (_, item) => ItemIdentity(item) ==# anchor)
     if found >= 0
       s_cursor_idx = found
@@ -1719,9 +1720,23 @@ def ItemIdentityBase(item: dict<any>): string
   ])
 enddef
 
-def AssignItemIdentities(items: list<dict<any>>)
+# A local source is a single snapshot per panel. Assign each row a compact
+# ID once, before any filtering. The ID survives fuzzy reordering and
+# removals even if another item has exactly the same display text.
+def IndexSnapshot(items: list<dict<any>>)
+  for i in range(len(items))
+    items[i]._simplefinder_mark_id = string(i)
+  endfor
+enddef
+
+def EnsureSearchIdentities()
+  # Only these sources accept fresh rows while retaining marks. For
+  # snapshots a scan on every Tab or scroll can cost more than a redraw.
+  if index(['files', 'grep', 'igrep', 'symbols'], s_mode) < 0
+    return
+  endif
   var needs_ids = false
-  for item in items
+  for item in s_items
     if type(get(item, '_simplefinder_mark_id', v:null)) != v:t_string
       needs_ids = true
       break
@@ -1731,7 +1746,7 @@ def AssignItemIdentities(items: list<dict<any>>)
     return
   endif
   var occurrences: dict<number> = {}
-  for item in items
+  for item in s_items
     var base = ItemIdentityBase(item)
     var occurrence = get(occurrences, base, 0) + 1
     occurrences[base] = occurrence
@@ -1779,11 +1794,8 @@ def PanelRender()
   if empty(panel_info) || s_panel_bufnr < 0
     return
   endif
-  # Item identities exist only to keep multi-select marks attached to their
-  # rows. Pick() already gave list rows IDs, including duplicates. Don't
-  # rescan thousands of them every time a mark or the cursor changes.
-  if s_mode !=# 'list' && !empty(s_mark_order)
-    AssignItemIdentities(s_items)
+  if !empty(s_mark_order)
+    EnsureSearchIdentities()
   endif
 
   s_eff_width = panel_info[0].width
@@ -4274,7 +4286,7 @@ def RestoreRemoteCursor(anchor: string, anchor_row: number)
   if anchor ==# ''
     return
   endif
-  AssignItemIdentities(s_items)
+  EnsureSearchIdentities()
   var found = indexof(s_items, (_, item) => ItemIdentity(item) ==# anchor)
   if found >= 0
     s_cursor_idx = found
@@ -4284,7 +4296,7 @@ enddef
 
 def SnapshotRemoteCursor(): list<any>
   if s_cursor_idx < len(s_items) && (s_cursor_idx != 0 || s_scroll_off != 0)
-    AssignItemIdentities(s_items)
+    EnsureSearchIdentities()
     return [ItemIdentity(s_items[s_cursor_idx]), s_cursor_idx - s_scroll_off]
   endif
   return ['', 0]
@@ -4590,7 +4602,7 @@ def FinishRemoteGitFiles()
       add(s_all_gitfiles, {path: path})
     endif
   endfor
-  AssignItemIdentities(s_all_gitfiles)
+  IndexSnapshot(s_all_gitfiles)
   s_loading = false
   s_error = ''
   s_current_id = 0
@@ -4906,9 +4918,7 @@ def ToggleMark(idx: number)
   if idx < 0 || idx >= len(s_items)
     return
   endif
-  if s_mode !=# 'list'
-    AssignItemIdentities(s_items)
-  endif
+  EnsureSearchIdentities()
   var item = s_items[idx]
   var key = ItemIdentity(item)
   if key ==# ''
@@ -4939,7 +4949,19 @@ def RefineResults(key: string)
         s_marked_items[saved.id] = saved.item
         insert(s_mark_order, saved.id, min([len(s_mark_order), saved.position]))
       endif
-      FilterList(saved.id)
+      # Hides are undone in reverse order. Within one ranking, each row
+      # therefore goes back at exactly its previous index, highlights and
+      # all. After a new query it may move or no longer match at all.
+      if saved.generation == s_list_generation
+        insert(s_items, saved.row, saved.index)
+        s_total = len(s_items)
+        ResetResultCursor()
+        s_preview_scroll = 0
+        s_cursor_idx = saved.index
+        PanelRender()
+      else
+        FilterList(saved.id)
+      endif
     endif
     return
   endif
@@ -4949,7 +4971,8 @@ def RefineResults(key: string)
   if key ==# "\<C-d>"
     var id = ItemIdentity(s_items[s_cursor_idx])
     var pos = index(s_mark_order, id)
-    add(s_omit_history, {id: id, position: pos, item: get(s_marked_items, id, {})})
+    add(s_omit_history, {id: id, position: pos, item: get(s_marked_items, id, {}),
+      generation: s_list_generation, row: s_items[s_cursor_idx], index: s_cursor_idx})
     if pos >= 0
       remove(s_mark_order, pos)
       remove(s_marked, id)
@@ -5724,7 +5747,7 @@ export def Buffers(query: string = '')
     })
   endfor
   sort(s_all_buffers, (a, b) => b.lastused - a.lastused)
-  AssignItemIdentities(s_all_buffers)
+  IndexSnapshot(s_all_buffers)
   PanelOpen('buffers', query)
   FilterBuffers()
 enddef
@@ -5745,20 +5768,24 @@ var s_all_lines: list<dict<any>> = []
 export def Lines()
   var src_buf = bufnr('%')
   var src_name = fnamemodify(bufname(src_buf), ':~:.')
-  var mx = ConfigNumber('lines_max', 50000)
+  var mx = max([1, ConfigNumber('lines_max', 50000)])
   s_all_lines = []
   var ln = 0
-  for text in getline(1, '$')
-    ln += 1
-    if trim(text) ==# ''
-      continue
-    endif
-    add(s_all_lines, {path: src_name, bufnr: src_buf, lnum: ln, text: text})
-    if len(s_all_lines) >= mx
-      break
-    endif
-  endfor
-  AssignItemIdentities(s_all_lines)
+  # Don't materialize the rest of a large buffer when only a prefix is
+  # searchable. Blank lines count toward the line number but not the cap.
+  var last = line('$')
+  while ln < last && len(s_all_lines) < mx
+    for text in getline(ln + 1, min([last, ln + 512]))
+      ln += 1
+      if trim(text) !=# ''
+        add(s_all_lines, {path: src_name, bufnr: src_buf, lnum: ln, text: text,
+          _simplefinder_mark_id: string(ln)})
+        if len(s_all_lines) == mx
+          break
+        endif
+      endif
+    endfor
+  endwhile
   PanelOpen('lines')
   s_items = copy(s_all_lines)
   s_total = len(s_items)
@@ -5798,7 +5825,7 @@ export def HelpTags()
     endfor
   endfor
   sort(s_all_help, (a, b) => a.path <# b.path ? -1 : a.path ==# b.path ? 0 : 1)
-  AssignItemIdentities(s_all_help)
+  IndexSnapshot(s_all_help)
   PanelOpen('help')
   s_items = copy(s_all_help)
   s_total = len(s_items)
@@ -5817,7 +5844,9 @@ enddef
 # (char indices) as `indices` for highlighting.
 def FuzzyFilterLocal(all: list<dict<any>>, query: string, key = 'path'): list<dict<any>>
   if query ==# ''
-    return FileSource() ? copy(all) : mapnew(all, (_, v) => extendnew(v, {indices: []}))
+    # Match positions live on the result copies below. Clearing the
+    # prompt only needs to restore the original, unhighlighted rows.
+    return copy(all)
   endif
   var res = matchfuzzypos(all, query, {key: key})
   var out: list<dict<any>> = []
@@ -6073,7 +6102,7 @@ export def GitFiles(query: string = '')
       add(s_all_gitfiles, {path: f})
     endif
   endfor
-  AssignItemIdentities(s_all_gitfiles)
+  IndexSnapshot(s_all_gitfiles)
   PanelOpen('gitfiles', query)
   FilterGitFiles()
 enddef
@@ -6122,7 +6151,7 @@ export def RecentFiles(query: string = '')
     combined = combined[: mx - 1]
   endif
   s_all_recent = mapnew(combined, (_, f) => ({path: fnamemodify(f, ':~:.'), full_path: f}))
-  AssignItemIdentities(s_all_recent)
+  IndexSnapshot(s_all_recent)
   PanelOpen('recent', query)
   FilterRecentFiles()
 enddef
@@ -6322,6 +6351,7 @@ export def Pick(spec: dict<any>)
 enddef
 
 def FilterList(restore: string = '')
+  s_list_generation += 1
   s_items = s_query ==# '' ? copy(s_list_all) : FuzzyFilterLocal(s_list_all, s_query, s_list_key)
   if !empty(s_omitted)
     filter(s_items, (_, item) => !has_key(s_omitted, ItemIdentity(item)))
@@ -6991,6 +7021,9 @@ export def QuickfixList(location: bool = false, query: string = '')
   # Nested metadata may change in place without advancing changedtick.
   var what = deepcopy(location ? getloclist(win, fields) : getqflist(fields))
   var items: list<dict<any>> = []
+  # Hundreds of matches may share one buffer. Resolve its absolute and
+  # display paths once, without retaining them across picker sessions.
+  var files: dict<dict<any>> = {}
   for entry in get(what, 'items', [])
     var buf = get(entry, 'bufnr', 0)
     var lnum = get(entry, 'lnum', 0)
@@ -7000,7 +7033,14 @@ export def QuickfixList(location: bool = false, query: string = '')
       entry.nr > 0 ? string(entry.nr) : '', entry.module]
     var tags = join(filter(labels, (_, field) => field !=# ''), ' ')
     var summary = strtrans((tags ==# '' ? '' : '[' .. tags .. '] ') .. text)
-    var name = buf > 0 && bufexists(buf) ? bufname(buf) : ''
+    var key = string(buf)
+    if !has_key(files, key)
+      var known = buf > 0 && bufexists(buf)
+      var name = known ? bufname(buf) : ''
+      files[key] = {known: known, label: strtrans(LocationLabel(buf, '')),
+        path: name ==# '' ? '' : fnamemodify(name, ':p')}
+    endif
+    var file = files[key]
     var item: dict<any> = {
       lnum: lnum,
       col: max([1, get(entry, 'col', 0)]),
@@ -7008,14 +7048,14 @@ export def QuickfixList(location: bool = false, query: string = '')
       _simplefinder_qf: entry,
       _simplefinder_current: len(items) + 1 == what.idx,
       display: lnum > 0
-        ? printf('%s:%d  %s', strtrans(LocationLabel(buf, '')), lnum, summary)
+        ? printf('%s:%d  %s', file.label, lnum, summary)
         : summary,
     }
-    if buf > 0 && bufexists(buf)
+    if file.known
       item.bufnr = buf
     endif
-    if name !=# ''
-      item.path = fnamemodify(name, ':p')
+    if file.path !=# ''
+      item.path = file.path
     endif
     add(items, item)
   endfor
