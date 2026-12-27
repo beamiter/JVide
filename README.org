@@ -50,6 +50,9 @@ jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
 jvide --grep 'client.send(' --fixed-strings --ignore-case
 jvide --grep TODO --grep FIXME --word-regexp
 jvide --grep TODO --type py --type rust --max-depth 3
+jvide --grep http --ignore-case --word-regexp --changed-lines --staged
+jvide --grep TODO --changed-lines --unstaged --include-untracked --path src
+rg --json FIXME src | jvide --rg-json - --changed-lines --base origin/master --merge-base
 jvide --grep port --hidden --type-not log
 jvide --grep 'begin\r?\nfinish' --multiline
 rg --json 'TODO|FIXME' src | jvide --rg-json -
@@ -96,7 +99,7 @@ jvide --here README.org
 在参数列表中可按 =Enter= 打开隐藏路径的匹配。隐藏路径和常见密钥文件仍受保护，
 无法预览、批量摘录或用 =F3=、=F4= 选择原匹配。
 以上选项直接控制 =--grep= 的扫描范围。
-=--path= 和 =--exclude-path= 只筛选返回的结果，扫描范围和忽略规则保持不变。
+普通搜索中，=--path= 和 =--exclude-path= 只筛选返回的结果，扫描范围和忽略规则保持不变。
 
 也可用 =--rg-json= 导入已有的 ripgrep 搜索结果。两种方式都为每处匹配保留
 一个位置，同一行出现多次也能分别跳转。跨行匹配定位到起点，列号按 UTF-8
@@ -107,11 +110,25 @@ jvide --here README.org
 请在搜索时的工作目录中打开结果。可以重复使用 =--path= 和 =--exclude-path=
 选择文件或目录，排除项优先。例如上面的命令只打开 =src= 下的匹配，跳过
 =src/generated= 。比较时会整理相对路径中的 =.= 和 =..= ，不展开符号链接或
-通配符。无需 Git 仓库。只有入选的文件必须存在，匹配项保留原顺序和重复位置。
+通配符。普通搜索无需 Git 仓库。只有入选的文件必须存在，匹配项保留原顺序和重复位置。
 
 使用按行分隔的 UTF-8 文本并保留行号，不支持 =rg --null-data= 。搜索后若修改过
 文件，请重新搜索。未入选的匹配也会校验行号和匹配范围。每条 JSON 记录最多
 1 MiB，全部输入最多 64 MiB。筛选后最多 5,000 个位置，仍受系统参数长度限制。
+
+在 Git 仓库中给 =--grep= 或 =--rg-json= 加上 =--changed-lines=，可以只查本次改动
+中的匹配。默认比较 =HEAD= 和磁盘上的工作树。只要一行有改动，整行都可命中。
+跨行匹配必须完全落在同一个新增或修改块内，纯删除旁的行不会因此入选。
+可搭配下表中的 Git 比较选项。例如用 =--staged= 查已暂存的行，或用
+=--unstaged --include-untracked= 连同新文件一起查未暂存的行。
+
+=--grep TODO --changed-lines= 从当前目录向下搜索，先用 ripgrep 列出符合忽略规则、
+文件类型和深度要求的路径，再搜索其中符合路径条件的改动文件。列出文件另限 20 秒。
+导入 =--rg-json= 时仍在原搜索目录运行，仅核对搜索结果涉及的暂存文件或未跟踪文件。
+两种方式都要求路径筛选范围在仓库内，
+最多处理 50,000 个新增或修改块。直接搜索最多收集 50,000 个未跟踪候选文件。
+启动前会从磁盘核对入选的匹配行和所在改动块，读取量合计另限 64 MiB。
+若结果已过期，请重新搜索。搜索和打开结果都不会修改暂存区。
 
 =jvide --git-changes= 在终端 Vim 中逐块审阅改动。从仓库的任何子目录启动，
 默认列出整个工作树与基线的差异，合并计算已暂存和未暂存的编辑。行号对应当前
@@ -795,6 +812,12 @@ let g:vimrc_focus_cursorline = 0
 JVide 打开该文件，把当前筛选结果中属于该文件的原匹配交给 SimpleMulti，
 保留原有 quickfix 和位置列表。运行 =:SimpleMultiReplace newName= 统一替换，
 按 =u= 撤销。仅多选不会改动文件。
+
+要保留每处匹配的大小写风格，可用 =jvide --grep http --ignore-case --word-regexp --changed-lines --staged=
+查找暂存行中的整词，按 =Space ba= 打开列表，再按 =F4= 多选当前文件的命中。
+执行 =:SimpleMultiReplace! proxy= 会把 =HTTP=、=http=、=Http= 分别改成
+=PROXY=、=proxy=、=Proxy=。混合大小写（如 =hTtP=）和无大小写的文本按输入原样替换。
+省略替换文本可边输入边预览，按 =Esc= 取消。按一次 =u= 可撤销整组替换。
 
 先按 =Ctrl-D= 标记几处再按 =F4=，可只选筛选结果中属于该文件的标记项。
 如果标记都在其他文件或被筛选隐藏，列表会提示你重新选择。
@@ -2696,6 +2719,7 @@ Leader 为 =Space=，LocalLeader 为 =,=。
 =:SimpleGitGrepChanged! TODO= 搜索字面文本。已暂存、未暂存、未跟踪的文件都
 在搜索范围内，已跟踪的文件即使只在编辑区里修改过，也优先读取未保存内容。
 跳过忽略项、删除项、二进制和符号链接。需要新版 SimpleGit 后端。
+此命令搜索改动文件的全部内容。只查磁盘上的改动行可用 =jvide --grep TODO --changed-lines=。
 要查整个项目的磁盘文件，可用下节的 =:VimrcGrep=。
 
 如果需要先缩小范围，可用 =:VimrcGo &关键词= 筛选 quickfix，或按 =Space fL=

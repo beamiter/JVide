@@ -563,6 +563,146 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                                 cwd=self.cwd, env=self.env, check=True, capture_output=True, timeout=10)
         return result.stdout.strip()
 
+    def init_changed_search(self, text):
+        self.git("init", "-q")
+        self.source.write_bytes(text.encode())
+        self.git("add", "--", self.source.name)
+        self.git("commit", "-qm", "initial")
+        (self.bin / "rg").symlink_to(shutil.which("rg"))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_changed_lines_keep_only_complete_matches_and_original_byte_columns(self):
+        self.init_changed_search("old\r\nTODO same\r\nold two\r\nend\r\nTODO neighbor\r\nremove\r\n")
+        self.source.write_bytes("\ufeff中文 TODO TODO\r\nTODO same\r\nbegin\r\nfinish\r\nend\r\nTODO neighbor\r\n".encode())
+        # The first changed run starts with a BOM. The second is two
+        # lines. Neither unchanged context nor the deletion anchor counts.
+        argv, _, env = self.invoke("--grep", "TODO", "--grep", r"begin\r?\nfinish",
+                                   "--changed-lines", "--multiline", "--type", "py")
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,8],[1,13],[3,1]], 0)",
+                                    "--", *([str(self.source)] * 3)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("中文 TODO TODO") * 2 + match_record("begin", "finish"))
+        self.assertEqual(env["JVIDE_MATCH_LENGTHS"], "000004000004000000")
+        self.assertNotIn("JVIDE_HUNK_DIGESTS", env)
+        for pattern in (r"finish\r?\nend", r"same\r?\nbegin", "neighbor"):
+            self.assertIn("no matches", self.invoke("--grep", pattern, "--multiline", "--changed-lines", ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_changed_lines_map_staged_hits_and_refuse_overlaps(self):
+        self.init_changed_search("first\nsecond\nthird\nold\nlast\n")
+        staged = "first\nsecond\nthird\nTODO staged\nlast\n"
+        self.source.write_text(staged)
+        self.git("add", "--", self.source.name)
+        self.source.write_text("TODO new\n" + staged)
+        flags = ("--grep", "TODO", "--changed-lines")
+        self.assertEqual(self.invoke(*flags, "--staged")[0][4], "+call JVideOpenMatches([[5,1]], 0)")
+        self.assertEqual(self.invoke(*flags, "--unstaged")[0][4], "+call JVideOpenMatches([[1,1]], 0)")
+        self.assertEqual(self.invoke(*flags)[0][4], "+call JVideOpenMatches([[1,1],[5,1]], 0)")
+        self.git("commit", "-qm", "staged edit")
+        self.assertEqual(self.invoke(*flags, "--base", "HEAD~1", "--merge-base")[0][4],
+                         "+call JVideOpenMatches([[1,1],[5,1]], 0)")
+        self.source.write_text(staged.replace("staged", "conflict"))
+        self.assertIn("cannot map", self.invoke(*flags, "--base", "HEAD~1", "--staged", ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_changed_lines_respect_rg_walk_subdirectories_and_untracked_scope(self):
+        self.init_changed_search("old\n")
+        root = self.cwd
+        inner = root / "inner"
+        inner.mkdir()
+        for name in ("ignored.py", ".dot.py", "keep.py", "sub/skip.py", "other.rs"):
+            file = inner / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_text("TODO\n")
+        self.git("add", "--", "inner/ignored.py", "inner/keep.py")
+        (inner / ".ignore").write_text("ignored.py\n")
+        self.source.write_text("TODO\n")
+        self.cwd = inner
+        flags = ("--changed-lines", "--grep", "TODO", "--word-regexp", "--type", "py")
+        self.assertEqual(self.invoke(*flags)[0][6:], [str(inner / "keep.py")])
+        argv, _, _ = self.invoke(*flags, "--include-untracked", "--hidden", "--max-depth", "1")
+        self.assertCountEqual(argv[6:], [str(inner / name) for name in (".dot.py", "keep.py")])
+        self.assertEqual(self.invoke(*flags, "--include-untracked", "--path", ".", "--exclude-path",
+                                     "keep.py")[0][6:], [str(inner / "sub/skip.py")])
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_changed_lines_filter_before_staged_verification_and_untracked_reads(self):
+        self.init_changed_search("old\n")
+        self.source.write_bytes(b"TODO\r")
+        skipped = ["ignored.py", ".hidden.py", "src/nested.py", "other.rs"]
+        for name in skipped:
+            path = self.cwd / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("stage\n")
+        self.git("add", "--", self.source.name, *skipped)
+        for name in skipped:
+            (self.cwd / name).write_text("conflict\n")
+        (self.cwd / ".ignore").write_text("ignored.py\n")
+        flags = ("--changed-lines", "--grep", "TODO", "--type", "py", "--max-depth", "1")
+        argv, _, env = self.invoke(*flags, "--staged")
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[1,1]], 0)", "--", str(self.source)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("TODO\r"))
+        self.assertIn("cannot map", self.invoke(*flags, "--staged", "--hidden", ok=False))
+        skipped_file = self.cwd / "other.rs"
+        skipped_file.unlink()
+        self.assertEqual(self.invoke(*flags, "--staged")[0], argv)
+        skipped_file.symlink_to(self.source)
+        self.assertEqual(self.invoke(*flags, "--staged")[0], argv)
+        self.assertIn("cannot map", self.invoke("--git-changes", "--staged", "--path", "other.rs", ok=False))
+        saved = self.home / "selected.jsonl"
+        saved.write_bytes(subprocess.check_output(
+            ["rg", "--no-config", "--json", "--", "TODO", self.source.name], cwd=self.cwd))
+        imported = ("--rg-json", saved, "--changed-lines", "--staged")
+        self.assertEqual(self.invoke(*imported)[0], argv)
+        piped = self.tty("--rg-json", "-", "--changed-lines", "--staged", payload=saved.read_bytes())
+        self.assertEqual(json.loads(piped)[0], argv)
+        (self.cwd / "other.txt").write_bytes(b"\xff\xfe")
+        self.assertEqual(self.invoke(*flags, "--include-untracked")[0], argv)
+        with (self.cwd / "large.txt").open("wb") as large:
+            large.truncate(64 * 1024 * 1024 + 1)
+        self.assertEqual(self.invoke("--rg-json", saved, "--changed-lines", "--include-untracked")[0], argv)
+        self.source.write_text("overlap\n")
+        self.assertIn("cannot map", self.invoke(*imported, ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_changed_lines_verify_saved_results_and_do_not_count_unchanged_hits(self):
+        self.init_changed_search("TODO\n" * 5001 + "old\n")
+        self.source.write_text("TODO\n" * 5001 + "TODO now\n")
+        saved = self.home / "results.jsonl"
+        saved.write_bytes(subprocess.check_output(
+            ["rg", "--no-config", "--json", "--", "TODO", self.source.name], cwd=self.cwd))
+        argv, _, env = self.invoke("--rg-json", saved, "--changed-lines")
+        self.assertEqual(argv[4:], ["+call JVideOpenMatches([[5002,1]], 0)", "--", str(self.source)])
+        self.assertEqual(env["JVIDE_MATCH_RANGES"], match_record("TODO now"))
+        self.assertEqual(self.invoke("--grep", "TODO", "--changed-lines")[0], argv)
+        self.source.write_text("TODO\n" * 5001 + "changed since search\n")
+        self.assertIn("stale matches", self.invoke("--rg-json", saved, "--changed-lines", ok=False))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required to generate the fixture")
+    def test_changed_lines_require_saved_paths_to_refer_to_the_git_file(self):
+        self.init_changed_search("old\n")
+        self.source.write_text("TODO\n")
+        saved = self.home / "results.jsonl"
+        events = subprocess.check_output(["rg", "--no-config", "--json", "--", "TODO", self.source.name],
+                                         cwd=self.cwd).splitlines()
+        hit = next(e for e in map(json.loads, events) if e["type"] == "match")
+        (self.cwd / "dir").mkdir()
+        (self.cwd / "alias").symlink_to(self.cwd / "dir")
+        (self.cwd / "dir" / "sub").mkdir()
+        (self.cwd / "redirect").symlink_to(self.cwd / "dir" / "sub")
+        (self.cwd / "dir" / self.source.name).write_text("TODO\n")
+        for prefix in ("missing", "redirect", "alias"):
+            hit["data"]["path"] = {"text": f"{prefix}/../{self.source.name}"}
+            saved.write_text(json.dumps(hit))
+            if prefix == "alias":
+                self.assertEqual(self.invoke("--rg-json", saved, "--changed-lines")[0][-1], str(self.source))
+            else:
+                self.assertIn("same file", self.invoke("--rg-json", saved, "--changed-lines", ok=False))
+
+    def test_changed_lines_require_a_search_and_a_git_comparison(self):
+        for flags in (("--git-changes",), ("--files-from", "-"), ("--doctor",), (self.source.name,)):
+            self.assertIn("requires --grep", self.invoke("--changed-lines", *flags, ok=False))
+        self.assertIn("working tree", self.invoke("--changed-lines", "--rg-json", "-", ok=False))
+
     def test_git_changes_from_subdirectory_preserves_renames_and_ignores_fake_headers(self):
         root = self.cwd
         self.git("init", "-q")

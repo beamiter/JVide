@@ -1015,6 +1015,40 @@ autocmd VimEnter * call timer_start(25, function('Change'), {'repeat':-1})
 
     multi = "\nlet g:watch_multi = 1\n"
 
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_changed_lines_promote_only_mapped_staged_matches_and_preserve_case(self):
+        name = "中文 [1].py"
+        text = "中文 HTTP http Http hTtP HTTP2"
+        staged = f"HTTP unchanged\ncontext\n{text}\nlast\n"
+        disk = "http unstaged\n" + staged
+
+        def launch(home):
+            self.git(home, "init", "-q")
+            (home / name).write_text("HTTP unchanged\ncontext\nold\nlast\n")
+            self.git(home, "add", "--", name)
+            self.git(home, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+                     "commit", "--no-gpg-sign", "-qm", "base")
+            (home / name).write_text(staged)
+            self.git(home, "add", "--", name)
+            (home / name).write_text(disk)
+            return [terminal_drag.ROOT / "utils/jvide", "--grep", "http", "--ignore-case", "--word-regexp",
+                    "--changed-lines", "--staged", "--type", "py"]
+
+        with self.pty.editor("forge", self.setup + self.multi, launch=launch, VIMRC_SKIP_PLUGINS="") as start:
+            self.assertEqual((start["argc"], start["line"], start["col"]), (4, 4, 8))
+            self.pty.send(" ba\x1bOS")
+            self.pty.wait(lambda s: s["multi"] == ["HTTP", "http", "Http", "hTtP"])
+            self.pty.send(":SimpleMultiReplace! proxy\r")
+            self.pty.wait(lambda s: s["modified"] and s["text"] == "中文 PROXY proxy Proxy proxy HTTP2")
+            self.pty.send("u")
+            undo = self.pty.wait(lambda s: s["text"] == text and not s["modified"])
+            self.assertEqual((undo["exported"], undo["local"]), ([], []))
+            self.assertEqual((self.pty.state.parent / name).read_text(), disk)
+            index = subprocess.check_output(["git", "show", ":" + name], cwd=self.pty.state.parent,
+                                            env={"PATH": os.environ["PATH"], "HOME": str(self.pty.state.parent)},
+                                            text=True, timeout=10)
+            self.assertEqual(index, staged)
+
     @staticmethod
     def direct_hits(home):
         (home / "start.py").write_text("TODO outside\n")
