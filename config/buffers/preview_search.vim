@@ -47,7 +47,7 @@ enddef
 
 # For a case fold that changes the UTF-8 byte width, translate via code
 # points. The cursor and highlight must also include any composing marks.
-def SourceByte(text: string, folded: string, byte: number): number
+export def SourceByte(text: string, folded: string, byte: number): number
   return text ==# folded ? byte : byteidxcomp(text, charidx(folded, byte, true))
 enddef
 

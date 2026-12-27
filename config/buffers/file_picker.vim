@@ -1,6 +1,7 @@
 vim9script
 
 import './arguments.vim' as Args
+import './preview_search.vim' as Search
 import '../workbench/picker_view.vim' as View
 import '../workbench/inspector_card.vim' as Card
 
@@ -63,9 +64,14 @@ def FilterCode(menu: dict<any>, words: list<string>)
           first = hit
         endif
       endfor
-      block.width = 0
-      # Case folding can change a character's byte length.
-      block.column = first <= 0 ? 1 : byteidxcomp(block.text, strchars(strpart(block.folded, 0, first))) + 1
+      if block.visible
+        # Refining the query often leaves the snippet centered on the same byte.
+        var column = first <= 0 ? 1 : Search.SourceByte(block.text, block.folded, first) + 1
+        if get(block, 'column', 0) != column
+          block.width = 0
+          block.column = column
+        endif
+      endif
     endfor
   endif
   filter(menu.rows, (_, row) => scope.entries[string(row.index)].visible)
@@ -76,8 +82,10 @@ def Label(row: dict<any>, width: number, block: dict<any> = {}): string
   if get(row, 'marked', false)
     prefix = '*' .. prefix
   endif
-  var manual = !empty(block) && !empty(row.digest) && !row.batch
-  var target = manual ? '手选 ' .. row.at : row.at
+  var target = row.at
+  if !empty(block) && !empty(row.digest)
+    target = (!row.batch ? '手选 ' : row.anchor == 0 ? '命中 ' : '') .. row.at
+  endif
   var tail = strwidth(target) + 2
   var room = width - tail - strwidth(prefix)
   if has_key(row, 'index') && room < 8
@@ -176,6 +184,12 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
     var actions = empty(menu.rows) ? ['Ctrl-J 返回  ^U 清空  F1']
       : menu.marked > 0 ? ['Ctrl-J 返回 Ctrl-S 选块 Ctrl-Y 复制 Ctrl-Q 导出 F1', 'Ctrl-J 返回 Ctrl-Y 复制 F1']
       : ['Ctrl-J 返回 Ctrl-L 预览 Ctrl-S 选块 Ctrl-Q 导出 F1', 'Ctrl-J 返回 Ctrl-S 选块 F1']
+    if !empty(menu.rows) && !empty(words)
+      add(menu.controls, ['F2', ' 标命中'])
+      var primary = menu.marked > 0 ? 'Ctrl-Y 复制' : 'Ctrl-S 选块'
+      actions = ['F2 标命中 ' .. primary .. ' Ctrl-J 返回 Ctrl-Q 导出 F1',
+        'F2 标命中 ' .. primary .. ' Ctrl-J 返回 F1', 'F2 标命中 Ctrl-J 返回 F1'] + actions
+    endif
     menu.hints = actions + ['Ctrl-J 返回  F1', 'Ctrl-J 返回'] + menu.hints
   endif
   View.MenuColors(id, [['WarningMsg', '\%(缺失 \|! \|无匹配 \)'], ['LineNr', '.*  \zs\d\+[:–]\d\+$']])
@@ -382,11 +396,11 @@ def Activate(menu: dict<any>, id: number, action: string)
       return
     endif
     Update(id, menu, 1, row)
-  elseif action ==# 'Ctrl-S' || action ==# 'Ctrl-O'
-    if menu.args && menu.review && Active(menu, id, row)
+  elseif action ==# 'Ctrl-S' || action ==# 'Ctrl-O' || action ==# 'F2'
+    if menu.args && menu.review && (action !=# 'F2' || has_key(menu, 'code')) && Active(menu, id, row)
       var context = action ==# 'Ctrl-O' ? get(g:, 'jvide_review_context', 3) : 0
       var error = type(context) != v:t_number || context < 0 || context > 20000
-        ? 'g:jvide_review_context 需为 0–20000 的整数' : Args.SelectHunks(menu, context)
+        ? 'g:jvide_review_context 需为 0–20000 的整数' : Args.SelectHunks(menu, context, action ==# 'F2')
       if !empty(error)
         menu.blocked = error
         Notice(menu, id, error)
@@ -430,7 +444,7 @@ def Activate(menu: dict<any>, id: number, action: string)
 enddef
 
 const ACTIONS = {"\<C-B>": 'Ctrl-B', "\<C-K>": 'Ctrl-K', "\<C-S>": 'Ctrl-S',
-  "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J',
+  "\<C-O>": 'Ctrl-O', "\<C-J>": 'Ctrl-J', "\<F2>": 'F2',
   "\<C-F>": 'Ctrl-F', "\<C-R>": 'Ctrl-R', "\<C-Y>": 'Ctrl-Y',
   "\<C-Q>": 'Ctrl-Q', "\<CR>": 'Enter', "\<kEnter>": 'Enter', "\<C-D>": 'Ctrl-D', "\<C-U>": '^U',
   "\<C-L>": 'Ctrl-L', "\<C-V>": 'Ctrl-V', "\<C-X>": 'Ctrl-X', "\<C-T>": 'Ctrl-T'}

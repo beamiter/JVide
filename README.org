@@ -50,6 +50,7 @@ rg --json 'TODO|FIXME' src | jvide --rg-json -
 jvide --rg-json matches.jsonl
 jvide --rg-json matches.jsonl --path src --exclude-path src/generated
 jvide --git-changes
+jvide --git-changes --staged --path src
 jvide --git-changes --include-untracked --path src
 jvide --git-changes --unstaged --path src --exclude-path src/generated
 jvide --git-changes --path src --path tests/test_app.py
@@ -95,6 +96,7 @@ jvide --here README.org
 
 | 审阅范围 | 命令 |
 |-
+| 只看已暂存、准备提交的改动 | =jvide --git-changes --staged= |
 | 只看尚未暂存的编辑 | =jvide --git-changes --unstaged= |
 | 连同新建、尚未加入 Git 的源码一起看 | =jvide --git-changes --unstaged --include-untracked --path src= |
 | 看 src 下尚未暂存的编辑，跳过生成目录 | =jvide --git-changes --unstaged --path src --exclude-path src/generated= |
@@ -108,6 +110,18 @@ jvide --here README.org
 =--merge-base= 使用该提交与 =HEAD= 的共同祖先，适合上游已有新提交时审阅
 自己的分支。找不到共同祖先或有多个同等候选时会提示退出，可直接用 =--base=
 指定某个提交。
+
+=--staged= 比较基线和暂存区，支持 =--base= 和 =--merge-base= 。例如先运行
+=git add -p= 选好几块代码，再执行 =jvide --git-changes --staged= 核对。若在同一
+文件的其他位置又插入或删除了几行，JVide 会调整行号，在磁盘上核对完整文件后再
+打开工作树文件。未暂存的编辑覆盖了暂存块、删除边界不明确或文件无法核实时，
+本次启动会停止。可用 =--exclude-path= 跳过该文件，或去掉 =--staged= 查看合并后的
+改动。要只复制暂存块，用 =Ctrl-S= 。预览和 =Ctrl-O= 包含工作树中的上下文。
+
+首次提交前也能使用 =--staged= 。该选项跳过未解决的冲突，不能与 =--unstaged=
+或 =--include-untracked= 同用。两次 Git 比较合计最多 64 MiB、20 秒。磁盘核对
+按入选文件的完整大小计算，合计另限 64 MiB。支持 Git 的 CRLF 换行转换。
+自定义 Git 过滤器若使文件内容无法核实，会提示退出。启动器不改动暂存区。
 
 =--unstaged= 以暂存区为基线。比如先暂存了函数改名，又改了函数体，此时只会
 列出后一次编辑。首次提交前也可使用。跳过尚未解决的冲突，默认跳过未跟踪文件。
@@ -126,13 +140,13 @@ Git 先识别重命名，再按新路径筛选。重叠范围不会重复列出�
 =--unstaged= 检查未解决的冲突时也单独应用 64 MiB 和 20 秒限制。
 文件名需为单行，参数总长度受系统限制。
 
-加 =--include-untracked= 可以同时审阅未跟踪文件。它适用于上述各类基线与路径筛选，
-遵循 Git 忽略规则，不会修改暂存区。新文件按 =git ls-files --others --exclude-standard=
+加 =--include-untracked= 可以同时审阅未跟踪文件，可搭配 =--base= 、=--merge-base=
+或 =--unstaged= 。遵循 Git 忽略规则，不会修改暂存区。新文件按 =git ls-files --others --exclude-standard=
 的顺序排在已跟踪改动之后，每个文件从首行起算一个新增块。只收录非空的 UTF-8
 普通文本，跳过含 NUL 的文件和符号链接。文件名清单另限 64 MiB 和 20 秒，
 筛选后读取的新文件内容合计另限 64 MiB，两类改动共用 5,000 个位置的上限。
 
-用 =--git-changes= 或 =--rg-json= 启动的审阅会话默认不弹出语言服务器安装提示，
+使用 =--git-changes= 、=--rg-json= 或一次传入多个文件时，默认不弹出语言服务器安装提示，
 以免打断连续按键。需要时可执行 =:SimpleCCInstall= 。若希望保留提示，在
 =~/.vimrc.before= 中设置 ~let g:simplecc_prompt_install = 1~ 。已明确配置的
 =g:simplecc_auto_install= 仍然生效。
@@ -744,6 +758,12 @@ let g:vimrc_focus_cursorline = 0
 列表会显示代码片段，原始行列和重复位置都保留。按 =Ctrl-J= 或 =Esc= 回到
 先前的路径筛选，按 =Ctrl-U= 清除全部筛选。
 
+按 =F2= 或点「标命中」，会逐块标记第一个搜索词首次出现的位置。例如输入
+=timeout retry= 就定位到每块里的第一个 =timeout= 。按 =Ctrl-L= 预览这个位置，
+按 =Ctrl-Y= 复制命中所在的整行，按 =Ctrl-Q= 导出精确行号和字节列。重复位置
+仍逐项导出。按 =Ctrl-S= 可改选整块，按 =Ctrl-D= 取消当前标记可恢复原位置。
+手选位置和筛选隐藏的标记都会保留。
+
 进入代码筛选时只读取当前列表中的原始范围，跳过纯删除，不搜索后来扩选的上下文。
 右侧标有「手选」时，片段来自原始范围，跳转、复制和导出沿用手选位置。
 每次最多读取 32 个文件，同一范围只计一次，正文合计最多 4 MiB。输入时不会反复
@@ -794,6 +814,7 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 |-
 | 缩小范围 | 输入用空格隔开的路径片段，顺序不限，忽略大小写。=Ctrl-U= 清除全部筛选并保留选中项 |
 | 搜代码 | 本地直连终端中，按 =Ctrl-J= 在当前 Git 改动块或搜索命中里查找正文，再按一次返回 |
+| 精确定位 | 搜代码时按 =F2= 标记每块中第一个搜索词首次出现的位置，可用于预览、复制、导出 |
 | 只看一个文件 | =Ctrl-F= 只看当前项所属文件的所有位置，再按一次返回 |
 | 复核标记 | =Ctrl-R= 只看已标记的项，再按一次返回。可与文件和路径筛选叠加，取消最后一个标记后退出此模式 |
 | 比较多个位置 | 按 =Ctrl-L= 预览，用 =[= / =]= 在筛选结果间切换。预览不会消耗首次定位 |
@@ -844,7 +865,9 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 
 要一起复制多处代码，先在参数列表中按 =Ctrl-L= 进入预览，用 =Vjj= 选三行，
 再按 =Ctrl-L= 带回。换一项重复操作，最后在列表按 =Ctrl-Y= 复制所有标记。
-普通标记复制所在行。没有标记时不会复制。一次最多 32 段、合计 1 MiB，遇到受保护
+普通标记复制所在行。若一次复制的几个文件同名，标题会用「文件 1」「文件 2」
+区分，按首次出现的顺序编号。同一文件的不同片段共用编号，标题不包含目录名。
+没有标记时不会复制。一次最多 32 段、合计 1 MiB，遇到受保护
 的文件、失效的预览选区或超限时保留原寄存器。复制后仍可调整标记或导出列表。
 系统剪贴板有独立的限制。例如 OSC52 默认上限为 75,000 字节，超过这个大小的
 有效摘录仍可在 Vim 中用 =p= 粘贴。

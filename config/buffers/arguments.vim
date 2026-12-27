@@ -3,6 +3,7 @@ vim9script
 import '../workbench/inspector_card.vim' as Card
 import '../core/terminal_location.vim' as Location
 import './review_range.vim' as Hunk
+import './preview_search.vim' as Search
 
 export const HINTS = ['Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  Enter 打开  F1',
   'Ctrl-L 预览  Ctrl-D 标记  Ctrl-Q 导出  F1', 'Ctrl-L 预览  Ctrl-D 标记  F1',
@@ -31,7 +32,8 @@ const EXCERPT_ACTIONS = ['V 选行后 Ctrl-L 带回整段',
   'Ctrl-Y 复制全部标记为 Markdown', '含隐藏标记，最多 32 段、1 MiB'] + ACTIONS
 export const LOCAL_GUIDE = SELECTION + EXCERPT_ACTIONS
 export const REVIEW_GUIDE = SELECTION + ['Ctrl-J 在当前结果里搜代码',
-  '空格分词，匹配同一块内的正文', 'Ctrl-J 或 Esc 回到原路径筛选', 'Ctrl-S 批选改动块或匹配行',
+  '空格分词，匹配同一块内的正文', 'F2     标记每块中首词首次出现处',
+  'Ctrl-J 或 Esc 回到原路径筛选', 'Ctrl-S 批选改动块或匹配行',
   'Ctrl-O 批选并带上前后文', '跳过纯删除，保留手选范围', '每次最多 32 个文件',
   'H 在预览中选中整块', '复制时合并连续重叠的批选范围'] + EXCERPT_ACTIONS
 
@@ -189,10 +191,25 @@ def CheckPosition(lines: list<string>, pos: dict<any>): string
   return Hunk.Check(lines, pos.hunk[0], pos.hunk[1], pos.hunk_digest, has_key(pos, 'match_column'))
 enddef
 
+# The snippet flattens lines and drops outer whitespace. Resolve the first
+# query term against the verified source to keep exact byte columns.
+def FirstHit(lines: list<string>, first: number, count: number, word: string): list<number>
+  for n in range(first, first + count - 1)
+    var text = lines[n - 1]
+    var folded = tolower(text)
+    var hit = stridx(folded, word)
+    if hit >= 0
+      var byte = Search.SourceByte(text, folded, hit)
+      return [n, byteidx(text, charidx(text, byte)) + 1]
+    endif
+  endfor
+  return []
+enddef
+
 # Verify the original imported ranges, one file at a time.
 # Only an explicit text search retains code. Never publish a partial index
 # or change any marks until every selected file has passed validation.
-def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0): dict<any>
+def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0, word: string = ''): dict<any>
   var targets: list<dict<any>> = []
   var deletions: list<dict<any>> = []
   for row in rows
@@ -217,6 +234,7 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0): di
     endif
     var digest = action ==# 'select' ? sha256(join(source.lines, "\n")) : ''
     var checked: dict<number> = {}
+    var points: dict<list<number>> = {}
     for i in indexes
       var row = targets[i]
       var [first, count] = row.pos.hunk
@@ -237,12 +255,21 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0): di
           endif
           text = trim(text)
           add(blocks, {text: text, folded: tolower(text)})
+        elseif !empty(word)
+          points[key] = FirstHit(source.lines, first, count, word)
+          if empty(points[key])
+            return {error: printf('参数 %d 找不到首词，请重新搜索', row.index + 1)}
+          endif
         endif
       endif
       if action ==# 'verify'
         continue
       elseif action ==# 'search'
         entries[string(row.index)] = blocks[checked[key]]
+        continue
+      elseif !empty(word)
+        var point = points[key]
+        add(picks, {row: row, first: point[0], start: point[1], last: 0, end: 0, digest: digest})
         continue
       endif
       var last = min([len(source.lines), first + count - 1 + context])
@@ -256,8 +283,12 @@ def PrepareHunks(rows: list<dict<any>>, action: string, context: number = 0): di
   return {error: '', picks: picks, deletions: deletions, rows: targets, blocks: blocks, entries: entries}
 enddef
 
-export def SelectHunks(menu: dict<any>, context: number): string
-  var plan = PrepareHunks(menu.rows, 'select', context)
+export def SelectHunks(menu: dict<any>, context: number, focus: bool = false): string
+  var word = focus ? get(menu.code.words, 0, '') : ''
+  if focus && empty(word)
+    return '请先输入要定位的词'
+  endif
+  var plan = PrepareHunks(menu.rows, 'select', context, word)
   if !empty(plan.error)
     return plan.error
   endif
@@ -418,6 +449,29 @@ def Marked(menu: dict<any>): list<dict<any>>
   return filter(copy(menu.all), (_, row) => row.marked)
 enddef
 
+# Keep directory names private. Number distinct paths with the same basename
+# in copy order, reusing the number for later excerpts from the same file.
+def FileLabels(rows: list<dict<any>>): dict<string>
+  var names: dict<list<string>> = {}
+  for row in rows
+    var name = fnamemodify(row.name, ':t')
+    if !has_key(names, name)
+      names[name] = [row.name]
+    elseif index(names[name], row.name) < 0
+      add(names[name], row.name)
+    endif
+  endfor
+  var labels: dict<string> = {}
+  for paths in values(names)
+    if len(paths) > 1
+      for [i, path] in items(paths)
+        labels[path] = printf('文件 %d · ', i + 1)
+      endfor
+    endif
+  endfor
+  return labels
+enddef
+
 # One snapshot per distinct file, never retained in the menu. Validate the
 # whole selection before changing any register, even for hidden entries.
 export def CopyMarked(menu: dict<any>): string
@@ -446,6 +500,7 @@ export def CopyMarked(menu: dict<any>): string
     add(rows, {name: row.name, index: row.index, batch: row.batch, digest: row.digest,
       first: first, last: last, pos: empty(row.digest) && has_key(row, 'reviewed') ? row.pos : {}})
   endfor
+  var labels = FileLabels(rows)
   var parts = repeat([''], len(rows))
   var size = len(rows) - 1
   for [path, indexes] in items(Groups(rows))
@@ -469,7 +524,7 @@ export def CopyMarked(menu: dict<any>): string
       if row.first < 1 || row.last > len(snapshot.lines) || (!empty(row.digest) && digest !=# row.digest)
         return printf('参数 %d 已变化，请重新预览', row.index + 1)
       endif
-      parts[i] = Location.Markdown(path, snapshot.lines, row.first, row.last)
+      parts[i] = get(labels, path, '') .. Location.Markdown(path, snapshot.lines, row.first, row.last)
       size += strlen(parts[i])
       if size > 1024 * 1024
         return '复制内容超过 1 MiB'
