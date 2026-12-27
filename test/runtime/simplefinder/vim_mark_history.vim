@@ -104,7 +104,10 @@ try
   call feedkeys("\<F10>\<C-u>largeB", 'xt')
   call s:Wait('4098 marked.*4096 results')
   call feedkeys("\<F10>\<F4>", 'xt')
-  " Reject a sort too large to undo without discarding earlier history.
+  " Reject an edit too large to undo without discarding earlier history.
+  call assert_false(simplefinder#UniqueMarks('file'))
+  call assert_match('Too many rows for one undo step', getline('$'))
+  call s:Marks(8194)
   call assert_false(simplefinder#SortMarks(1))
   call assert_match('Too many rows for one undo step', getline('$'))
   call assert_match('large.txt:1:', getline(4))

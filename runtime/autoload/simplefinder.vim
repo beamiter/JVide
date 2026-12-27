@@ -1992,7 +1992,11 @@ def PanelRender()
     endif
   else
     label = (s_review_key ? ' F4/Esc' : ' Esc')
-      .. (ConfigFlag('terminal_ui', false) ? ' 返回 ' : ' back ') .. s_grep_clear_hint
+      .. (ConfigFlag('terminal_ui', false) ? ' 返回' : ' back')
+    if len(s_items) > 1 && s_review.unique_key
+      label ..= ConfigFlag('terminal_ui', false) ? ' Shift-F6 去重' : ' Shift-F6 unique'
+    endif
+    label = trim(substitute(label .. s_grep_clear_hint, '  \+', ' ', 'g'))
   endif
   label = TruncDisplay(label, width)
   add(lines, label .. repeat('─', max([0, width - strdisplaywidth(label)])))
@@ -3431,12 +3435,14 @@ def SetupReviewKeys()
   var up = SetupMarkKey('<S-Up>', '<Cmd>SimpleFinderMarkUp<CR>', active)
   var down = SetupMarkKey('<S-Down>', '<Cmd>SimpleFinderMarkDown<CR>', active)
   var sort_key = SetupMarkKey('<S-F4>', '<ScriptCmd>SortMarks(ReviewAscending())<CR>', active, '<F16>')
+  var unique_key = SetupMarkKey('<S-F6>', '<Cmd>SimpleFinderMarkUnique<CR>', active, '<F18>')
   if active
     var terminal = ConfigFlag('terminal_ui', false)
     var arrows = (up ? '↑' : '') .. (down ? '↓' : '')
     s_review.move_hint = arrows ==# '' ? '' : '  Shift+' .. arrows
       .. (terminal ? ' 移动' : ' move')
     s_review.sort_hint = sort_key ? '  Shift-F4 ' .. (terminal ? '排序' : 'sort') : ''
+    s_review.unique_key = unique_key
   endif
 enddef
 
@@ -3507,7 +3513,22 @@ export def SortMarks(descending: bool = false): bool
   if !FocusedPanel() || empty(s_review)
     return false
   endif
-  return PanelHandleKey(0, descending ? 'sort-desc' : 'sort-asc')
+  BeginPanelAction(0)
+  return SortReview(descending)
+enddef
+
+const MARK_SCOPES = ['file', 'line', 'position']
+
+export def CompleteMarkScope(prefix: string, _line: string, _pos: number): list<string>
+  return filter(copy(MARK_SCOPES), (_, scope) => stridx(scope, prefix) == 0)
+enddef
+
+export def UniqueMarks(scope: string = 'line', last: bool = false): bool
+  if !FocusedPanel() || empty(s_review)
+    return false
+  endif
+  BeginPanelAction(0)
+  return UniqueReview(scope ==# '' ? 'line' : scope, last)
 enddef
 
 export def Review()
@@ -3731,11 +3752,9 @@ def RunPendingKey()
   endif
 enddef
 
-def PanelHandleKey(winid: number, key: string): bool
+def BeginPanelAction(winid: number)
   CancelPendingOpen()
-  var lost_target = s_source_missing
   s_source_missing = false
-  var had_notice = s_notice !=# ''
   s_notice = ''
   # TextChanged is normally delivered before the next key, but command
   # mappings can run first on some Vim builds.  Never let that key's render
@@ -3751,6 +3770,12 @@ def PanelHandleKey(winid: number, key: string): bool
   if s_panel_bufnr > 0 && winbufnr(active_winid) == s_panel_bufnr
     s_panel_winid = active_winid
   endif
+enddef
+
+def PanelHandleKey(winid: number, key: string): bool
+  var lost_target = s_source_missing
+  var had_notice = s_notice !=# ''
+  BeginPanelAction(winid)
   var k = key
   var special_keys = {
     '<Esc>': "\<Esc>",
@@ -3959,9 +3984,6 @@ def PanelHandleKey(winid: number, key: string): bool
   endif
   if k ==# "\<S-Up>" || k ==# "\<S-Down>"
     return MoveReviewMark(k ==# "\<S-Up>" ? -1 : 1)
-  endif
-  if k ==# 'sort-asc' || k ==# 'sort-desc'
-    return SortReview(k ==# 'sort-desc')
   endif
   if k ==# "\<F9>" || k ==# "\<F10>"
     ToggleGrepMarks(k ==# "\<F9>")
@@ -5394,11 +5416,12 @@ def ClearMarks()
   ResetMarkHistory()
 enddef
 
-def RecordMarks(rows: list<dict<any>>, positions: list<number> = [])
+def RecordMarks(rows: list<dict<any>>, positions: list<number> = [], unique: string = '')
   if empty(rows) || !GrepPanel()
     return
   endif
-  RecordMarkChange({rows: rows, positions: positions, focus: empty(s_review) ? -1 : s_cursor_idx})
+  RecordMarkChange({rows: rows, positions: positions, unique: unique,
+    focus: empty(s_review) ? -1 : s_cursor_idx})
 enddef
 
 def RecordMarkChange(change: dict<any>)
@@ -5492,7 +5515,7 @@ enddef
 
 def SortReview(descending: bool): bool
   if s_error !=# '' || GrepBusy() || empty(s_review) || len(s_items) < 2
-      || !ValidGrepBuffers(s_items, 'sort')
+      || !ValidGrepBuffers(s_items, 'review')
     return false
   endif
   # Vim's sort() is stable. Swap operands for descending order so that
@@ -5520,6 +5543,56 @@ def SortReview(descending: bool): bool
   RecordMarkChange(change)
   PanelRender()
   return true
+enddef
+
+# Group by the exported address, without including the query, the matched
+# text or its end column. A buffer number distinguishes unnamed buffers.
+def MarkGroup(row: dict<any>, scope: string): string
+  var path = has_key(row, '_simplefinder_live_path') ? row._simplefinder_live_path : row.path
+  return string([path, path ==# '' ? row.bufnr : 0, scope ==# 'file' ? 0 : row.lnum,
+    scope ==# 'position' ? max([1, row.col]) : 0])
+enddef
+
+def UniqueReview(scope: string, last: bool): bool
+  if s_error !=# '' || GrepBusy() || empty(s_review)
+    return false
+  elseif index(MARK_SCOPES, scope) < 0
+    s_notice = 'Choose file, line or position.'
+    PanelRender()
+    return false
+  elseif !ValidGrepBuffers(s_items, 'review')
+    return false
+  endif
+  # A reverse scan chooses the last occurrence. Compact in the original
+  # order in either case and leave history untouched if nothing changed.
+  var seen: dict<bool> = {}
+  var duplicates: list<dict<any>> = []
+  for i in range(len(s_items))
+    var row = s_items[last ? len(s_items) - i - 1 : i]
+    var group = MarkGroup(row, scope)
+    if !has_key(seen, group)
+      seen[group] = true
+    elseif len(duplicates) == MARK_ROWS
+      s_notice = 'Too many rows for one undo step. Reduce the selection.'
+      PanelRender()
+      return false
+    else
+      add(duplicates, row)
+    endif
+  endfor
+  if empty(duplicates)
+    s_notice = ConfigFlag('terminal_ui', false) ? '没有重复标记' : 'No duplicate marks.'
+    PanelRender()
+    return false
+  endif
+  RemoveRowMarks(duplicates, scope)
+  PanelRender()
+  return true
+enddef
+
+def GroupFocus(row: dict<any>, scope: string): number
+  var group = MarkGroup(row, scope)
+  return indexof(s_items, (_, item) => MarkGroup(item, scope) ==# group)
 enddef
 
 def RestoreMarks(rows: list<dict<any>>, positions: list<number>)
@@ -5560,7 +5633,7 @@ def ReplayMarks(redo: bool)
   elseif step < 0 || step >= len(s_mark_history)
     s_notice = redo ? 'No mark change to redo.' : 'No mark change to undo.'
   elseif has_key(s_mark_history[step], 'slots')
-    if s_mode ==# 'list' && !ValidGrepBuffers(SelectedRows(), 'sort')
+    if s_mode ==# 'list' && !ValidGrepBuffers(SelectedRows(), 'review')
       return
     endif
     ExchangeSort(s_mark_history[step])
@@ -5580,9 +5653,15 @@ def ReplayMarks(redo: bool)
     # An empty slot list denotes an append. Undo removes those rows.
     var restore = redo == !!empty(change.positions)
     var focus = empty(s_review) ? '' : get(s_mark_order, s_cursor_idx, '')
+    var selected = empty(s_review) || change.unique ==# '' ? {} : s_items[s_cursor_idx]
+    # Each group retains a representative, so checking the current marks
+    # covers every participating buffer on both undo and redo.
+    if change.unique !=# '' && s_mode ==# 'list' && !ValidGrepBuffers(SelectedRows(), 'review')
+      return
+    endif
     if restore
       # Also check hidden snapshots before changing any part of the batch.
-      if !ValidGrepBuffers(change.rows)
+      if change.unique ==# '' && !ValidGrepBuffers(change.rows)
         return
       endif
       RestoreMarks(change.rows, change.positions)
@@ -5615,7 +5694,13 @@ def ReplayMarks(redo: bool)
         s_items = mapnew(s_mark_order, (_, id) => s_marked_items[id])
       endif
       var idx = restore && change.focus >= 0 ? change.focus : index(s_mark_order, focus)
-      UpdateReview(idx < 0 ? s_cursor_idx : idx)
+      if change.unique !=# ''
+        if idx < 0
+          idx = GroupFocus(selected, change.unique)
+        endif
+        s_scroll_off = max([0, s_scroll_off + idx - s_cursor_idx])
+      endif
+      UpdateReview(idx < 0 ? s_cursor_idx : idx, !empty(selected) && s_items[idx] is selected)
     endif
   endif
   PanelRender()
@@ -5670,7 +5755,7 @@ enddef
 
 # The entire group is marked. Compact just once, keeping hidden marks
 # and the original position of each removed row for undo.
-def RemoveRowMarks(rows: list<dict<any>>)
+def RemoveRowMarks(rows: list<dict<any>>, unique: string = '')
   for item in rows
     remove(s_marked, ItemIdentity(item))
   endfor
@@ -5687,7 +5772,7 @@ def RemoveRowMarks(rows: list<dict<any>>)
     endif
   endfor
   s_mark_order = kept
-  RecordMarks(removed, positions)
+  RecordMarks(removed, positions, unique)
   if !empty(s_review)
     # Rows before the focus can disappear. Keep the same focused row
     # and its preview if possible, otherwise advance to its successor.
@@ -5697,9 +5782,13 @@ def RemoveRowMarks(rows: list<dict<any>>)
         next += 1
       endif
     endfor
-    var same = has_key(s_marked, ItemIdentity(s_items[s_cursor_idx]))
-    s_scroll_off = max([0, s_scroll_off - (s_cursor_idx - next)])
+    var selected = s_items[s_cursor_idx]
+    var same = has_key(s_marked, ItemIdentity(selected))
     filter(s_items, (_, item) => has_key(s_marked, ItemIdentity(item)))
+    if !same && unique !=# ''
+      next = GroupFocus(selected, unique)
+    endif
+    s_scroll_off = max([0, s_scroll_off + next - s_cursor_idx])
     UpdateReview(next, same)
   endif
 enddef
@@ -5730,7 +5819,7 @@ def ValidGrepBuffers(rows: list<dict<any>>, path_check: string = ''): bool
       # :file can rename a buffer without changing its text revision.
       if path_check !=# '' && (getbufinfo(row.bufnr)[0].name !=# row._simplefinder_live_path
           || (path_check ==# 'tree' && (!LocalTextBuffer(row.bufnr) || row._simplefinder_live_path ==# '')))
-        s_notice = path_check ==# 'sort' ? 'Buffer renamed. Repeat the search.'
+        s_notice = path_check ==# 'review' ? 'Buffer renamed. Repeat the search.'
           : 'Expected named, unchanged local files. Search again.'
         PanelRender()
         return false
