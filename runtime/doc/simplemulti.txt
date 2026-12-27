@@ -436,7 +436,8 @@ keys. Example for copying distinct matching lines to register a >
     the whole batch is cancelled.
 
     Select nonempty text on at least two lines in an editable buffer
-    with undo enabled. Limits are 10000 fields, 1 MiB of source lines,
+    with undo enabled. g:simplemulti_max_selections defaults to 1000.
+    Alignment itself allows at most 10000 fields, 1 MiB of source lines,
     4096 display cells to any target and 1 MiB of added spaces. Padding
     may not split a character. Already aligned or unsupported input leaves
     the text and selections intact.

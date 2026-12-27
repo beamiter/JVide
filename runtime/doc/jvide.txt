@@ -248,6 +248,24 @@ are skipped. Each list must supply at least one path. Control characters
 are invalid. All lists together can contain up to 50000 paths and 8 MiB,
 with at most 4096 bytes per path. Git path checks have a 20-second limit.
 
+                                                      *jvide-lines*
+Use --lines to select the same line ranges in each file. Use
+--exclude-lines to leave lines out. Both options are repeatable. >
+    jvide --grep TODO --lines 20:80 --exclude-lines 40:45 --limit-per-file 1
+    jvide --rg-json matches.jsonl --lines :30 --lines 90:
+    jvide --git-changes --staged --lines 100:200
+<
+Line numbers start at 1 and both ends are inclusive. Use a single number
+for one line, :30 for the first 30 lines or 90: for line 90 to the end.
+Overlapping or adjacent ranges merge. The whole match or Git hunk must
+fit in the selected lines. Touching any excluded line drops the entire
+result. A pure deletion uses its jump line.
+
+Ranges refer to worktree lines after staged changes have been mapped.
+These filters combine with --changed-lines and apply before per-file
+paging and path export. Git review can inspect up to 50000 input hunks
+when filtering by line. See |jvide-per-file| and |jvide-print-paths|.
+
                                                       *jvide-per-file*
 To review a few hits in each file, use --skip-per-file N (default 0)
 and --limit-per-file M (positive, no limit by default). For example >
@@ -256,7 +274,7 @@ and --limit-per-file M (positive, no limit by default). For example >
     jvide --git-changes --staged --limit-per-file 2
     jvide --grep FIXME --skip-per-file 1 --print-paths
 <
-After path and change filters, skip N locations per file, then keep at
+After path, change and line filters, skip N locations per file and keep at
 most M. Count each match, even several on one line. For --git-changes
 count hunks, including deletion anchors. Staged hunks are mapped and
 verified before paging. Interleaved JSON events share a counter per
@@ -289,6 +307,14 @@ paths relative to the root and gP marks paths from a register. See
 Use |:SimpleTreeMarkFile|! to replace marks, |:SimpleTreeMarkIntersectFile|
 to keep only shared paths and |:SimpleTreeMarkSubtractFile| to remove
 listed paths. gU and gR undo and redo a whole set change.
+To mark visible files by root-relative path, use |:SimpleTreeMarkPattern|
+with a Vim pattern. Add ! to remove matching marks. For example >
+    :SimpleTreeMarkPattern ^src/.*\.rs$
+    :SimpleTreeMarkPattern! ^src/generated/
+<
+The workbench actions simple_tree_mark_pattern and simple_tree_unmark_pattern
+check the tree root, visible file paths and their marks again after input.
+Git status decorations alone do not cancel a pending action.
 
 To limit a search or import to Git changes, choose one of the following.
 See |jvide-git-changes| for --base, --merge-base and index options.
@@ -344,9 +370,17 @@ the group. Press F4 to review marks in first-mark order, Tab to remove
 one row and Esc to return. See |:SimpleFinderReview| and |simplefinder-keys|.
 Shift-F9 undoes a mark change, including clearing the entire review.
 Shift-F10 redoes it. See |:SimpleFinderMarkUndo| and |:SimpleFinderMarkRedo|.
+With SimpleTree open in the same tab, F5 adds the marked local files to
+the tree and Shift-F5 replaces the tree marks. The review stays open.
+See |:SimpleFinderMarkTree| for alternative bindings and restrictions.
+
 To reorder selections press Space xo.
 Use |:SimpleMultiSort| with line natural to keep the rows independent.
 Space x[ and Space x] rotate all selections left and right respectively.
+To line up fields across multiple rows, press Space x= for their starts
+or Space x> for their ends. Each row's first selection forms the first
+column, its second selection the next, and so on. One u removes all
+padding. Reselecting skips the added spaces. See |:SimpleMultiAlign|.
 Before saving or editing again, press Space x. to select the resulting
 text, even when byte lengths changed. See |:SimpleMultiReselect|.
 
