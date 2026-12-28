@@ -157,6 +157,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderLines	simplefinder.txt	/*:SimpleFinderLines*
 :SimpleFinderLoclist	simplefinder.txt	/*:SimpleFinderLoclist*
 :SimpleFinderLog	simplefinder.txt	/*:SimpleFinderLog*
+:SimpleFinderMarkCount	simplefinder.txt	/*:SimpleFinderMarkCount*
 :SimpleFinderMarkDown	simplefinder.txt	/*:SimpleFinderMarkDown*
 :SimpleFinderMarkFromFilter	simplefinder.txt	/*:SimpleFinderMarkFromFilter*
 :SimpleFinderMarkFromTree	simplefinder.txt	/*:SimpleFinderMarkFromTree*
@@ -288,6 +289,8 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleMultiAppend	simplemulti.txt	/*:SimpleMultiAppend*
 :SimpleMultiBelow	simplemulti.txt	/*:SimpleMultiBelow*
 :SimpleMultiClear	simplemulti.txt	/*:SimpleMultiClear*
+:SimpleMultiCount	simplemulti.txt	/*:SimpleMultiCount*
+:SimpleMultiCountRows	simplemulti.txt	/*:SimpleMultiCountRows*
 :SimpleMultiDelete	simplemulti.txt	/*:SimpleMultiDelete*
 :SimpleMultiExtract	simplemulti.txt	/*:SimpleMultiExtract*
 :SimpleMultiFilter	simplemulti.txt	/*:SimpleMultiFilter*
@@ -382,6 +385,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleTreeFilterForward	simpletree.txt	/*:SimpleTreeFilterForward*
 :SimpleTreeFilterGit	simpletree.txt	/*:SimpleTreeFilterGit*
 :SimpleTreeFilterMarked	simpletree.txt	/*:SimpleTreeFilterMarked*
+:SimpleTreeFilterPattern	simpletree.txt	/*:SimpleTreeFilterPattern*
 :SimpleTreeFilterQuickfix	simpletree.txt	/*:SimpleTreeFilterQuickfix*
 :SimpleTreeFilterRegister	simpletree.txt	/*:SimpleTreeFilterRegister*
 :SimpleTreeFilteredQuickfix	simpletree.txt	/*:SimpleTreeFilteredQuickfix*
@@ -893,6 +897,7 @@ g:simplewhichkey_show_builtins	simplewhichkey.txt	/*g:simplewhichkey_show_builti
 g:simplewhichkey_sort	simplewhichkey.txt	/*g:simplewhichkey_sort*
 g:simplewhichkey_width	simplewhichkey.txt	/*g:simplewhichkey_width*
 jvide	jvide.txt	/*jvide*
+jvide-argument-count	jvide.txt	/*jvide-argument-count*
 jvide-argument-history	jvide.txt	/*jvide-argument-history*
 jvide-argument-slice	jvide.txt	/*jvide-argument-slice*
 jvide-argument-summary	jvide.txt	/*jvide-argument-summary*
@@ -902,6 +907,7 @@ jvide-daemon	jvide.txt	/*jvide-daemon*
 jvide-excerpts	jvide.txt	/*jvide-excerpts*
 jvide-git-batch	jvide.txt	/*jvide-git-batch*
 jvide-git-changes	jvide.txt	/*jvide-git-changes*
+jvide-group-size	jvide.txt	/*jvide-group-size*
 jvide-lines	jvide.txt	/*jvide-lines*
 jvide-locations	jvide.txt	/*jvide-locations*
 jvide-per-file	jvide.txt	/*jvide-per-file*
@@ -1003,6 +1009,7 @@ simplefinder-highlights	simplefinder.txt	/*simplefinder-highlights*
 simplefinder-intro	simplefinder.txt	/*simplefinder-intro*
 simplefinder-keys	simplefinder.txt	/*simplefinder-keys*
 simplefinder-mappings	simplefinder.txt	/*simplefinder-mappings*
+simplefinder-mark-count	simplefinder.txt	/*simplefinder-mark-count*
 simplefinder-mark-history	simplefinder.txt	/*simplefinder-mark-history*
 simplefinder-mark-order	simplefinder.txt	/*simplefinder-mark-order*
 simplefinder-mark-repeated	simplefinder.txt	/*simplefinder-mark-repeated*
@@ -1204,6 +1211,7 @@ simpletree#FilterAllPaths()	simpletree.txt	/*simpletree#FilterAllPaths()*
 simpletree#FilterArgs()	simpletree.txt	/*simpletree#FilterArgs()*
 simpletree#FilterFile()	simpletree.txt	/*simpletree#FilterFile()*
 simpletree#FilterPaths()	simpletree.txt	/*simpletree#FilterPaths()*
+simpletree#FilterPattern()	simpletree.txt	/*simpletree#FilterPattern()*
 simpletree#FilterRegister()	simpletree.txt	/*simpletree#FilterRegister()*
 simpletree#FilterRevision()	simpletree.txt	/*simpletree#FilterRevision()*
 simpletree#FilteredQuickfix()	simpletree.txt	/*simpletree#FilteredQuickfix()*

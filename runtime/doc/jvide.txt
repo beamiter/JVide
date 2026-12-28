@@ -350,6 +350,28 @@ Use --print-review to save just the selected records and the checksums
 of files they refer to, --print-locations to export jumps or --print-paths
 to export distinct paths. Empty exports exit 1. Invalid input exits 2.
 
+                                                       *jvide-group-size*
+Use --group-size to keep every row in groups of a given size. Use
+--exclude-group-size to drop those groups. Give a positive decimal N,
+MIN:MAX, :MAX or MIN: with inclusive endpoints. Choose the group key with
+--group-by line (default), file, position or item. For example >
+    jvide --grep TODO --group-by file --group-size 3: --limit-per-file 1
+    jvide --git-changes --group-by file --exclude-group-size 1 --print-summary
+    jvide --review-from combined.json --group-size 2:4 --slice-by line --slice=-1
+<
+The first command opens one hit per file with three or more hits. The
+second counts files and hunks in files with multiple changes. The third
+keeps the last match on each line having two to four records.
+
+Counts include nonadjacent rows. Size filters run after path, line, item
+and membership filtering, before deduplication, sorting, slicing and
+paging. Use just one size filter, --single-by or --repeated-by at a time.
+With --grep, --rg-json and --git-changes, apply path and line filters
+first. Size filters then check the remaining candidates under the same
+limits as --print-review before counting. This includes the 5000-record
+limit, even with --print-paths or paging. With --review-from, all files
+in the original manifest must still pass verification, even excluded ones.
+
                                                   *jvide-review-summary*
 Use --print-summary with --grep, --rg-json, --git-changes or --review-from
 to count the verified results after all filters, ordering and paging. >
@@ -550,6 +572,9 @@ use Space xm and enter a column to keep all rows with repeated values
 there. Space xM keeps rows where that value occurs once. Count from 1
 on the left or -1 on the right. See |:SimpleMultiRepeated| and
 |:SimpleMultiRepeatedRows| for comparisons across whole rows.
+Use |:SimpleMultiCount| to specify a range of counts. For example, use
+|:SimpleMultiCountRows| with 2:4 -1 to keep every selected row whose last
+selected field occurs two to four times in that column.
 
 Press F6 in local Files, Grep, IGrep or Symbols to narrow the search by
 path. Enter src/** first, then press F6 again and enter *.py. To remove
@@ -586,6 +611,11 @@ F12 and Shift-F12 add or remove matching search rows using the tree filter.
 See |:SimpleFinderFilterTree| and |:SimpleFinderMarkFromFilter|. To copy
 those paths or send the filtered files to a new quickfix list, see
 |:SimpleTreeYankFilter| and |:SimpleTreeFilteredQuickfix|.
+Refine those paths with |:SimpleTreeFilterPattern|. Use ! to exclude
+matches. The pattern sees paths relative to the tree root, including
+collapsed entries. Use [F and ]F to return to earlier and later results.
+In Finder review, |:SimpleFinderMarkCount| filters whole groups of marks
+by size, including those hidden by the search.
 
 To reorder selections press Space xo.
 Use |:SimpleMultiSort| with line natural to keep the rows independent.
@@ -743,6 +773,15 @@ In the list, marks are grouped by file and starting line. Shift-F2 keeps
 all marks in groups of at least two. Shift-F3 keeps single occurrences.
 Shift-F6 keeps the first visible mark per group. These three keys only
 count and update visible marks. An empty result leaves all marks intact.
+
+                                                   *jvide-argument-count*
+Press F7 and enter line #2 to keep both marks on lines marked exactly
+twice. Without the #, line 2 keeps the second mark on each line that has
+one. Enter file #3: to keep files with at least three visible marks, or
+!line #2:4 to remove marks on lines with two to four. Use the ranges
+from |jvide-group-size|. As with position filters, the default key is
+file. Hidden marks are neither counted nor changed. F8 includes them in
+the export preview. See |jvide-argument-summary|.
 
                                                    *jvide-argument-slice*
 Press F7 to select positions within the visible marks. Enter 2 for the

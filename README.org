@@ -166,6 +166,7 @@ jvide --review-from ../combined.json --items :100 --print-paths > ../files.txt
    每份清单对同一组只计一次，即使这一组里有多条记录。比较会保留符合条件的全部原始记录。
 2. 查找重复项时，=--repeated-by line= 保留同一文件同一起始行上出现两次及以上的所有记录，
    包括第一条。=--single-by line= 只保留出现一次的行。这里按记录数统计，一份清单也能用。
+   要指定次数，用 =--group-size 2:4= 保留同一行有 2 至 4 条记录的所有项。
 3. 用 =--unique-by item= 或简写 =--unique-items= 合并完全相同的记录。
    同一位置的不同匹配长度或改动块范围仍各自保留。若只关心跳转位置，用
    =--unique-by position= 比较文件、行号和起始字节列，或用 =line= 按文件和
@@ -180,6 +181,23 @@ jvide --review-from ../combined.json --items :100 --print-paths > ../files.txt
 jvide --review-from ../combined.json --unique-by line --keep-last \
   --sort-review asc --limit-per-file 10
 #+end_src
+
+直接搜索时也可以先按次数筛选。比如想找出至少有 3 处 TODO 的文件，每个文件只打开第一处。
+
+#+begin_src sh
+jvide --grep TODO --group-by file --group-size 3: --limit-per-file 1
+jvide --git-changes --group-by file --exclude-group-size 1 --print-summary
+jvide --review-from ../combined.json --group-size 2:4 --slice-by line --slice=-1 --print-locations
+#+end_src
+
+第二条命令统计有多个改动块的文件。第三条先找出有 2 至 4 条记录的行，再取每行最后一条。
+=--group-size= 按整组的记录数判断，=--exclude-group-size= 排除符合次数的组。
+两者与 =--repeated-by=、=--single-by= 四选一。=--group-by= 默认为 =line=，还可以用
+=file=、=position= 或 =item=。=2= 表示恰好两次，=:2= 至多两次，=3:= 至少三次。
+范围包含两端，只接受十进制正整数。不相邻的记录也算在同一组中，筛选保留原顺序。
+使用 =--grep=、=--rg-json= 或 =--git-changes= 时，先应用路径和行范围，再按审阅清单的
+限制校验文件和最多 5,000 条候选记录，最后才按次数筛选、分页和导出。
+从 =--review-from= 重读时会先校验整份清单。即使排除了某个路径，该文件过期仍会中止操作。
 
 例如要在每个文件中各取最后两条结果，或在每行中跳过第一处、只查看后续匹配。
 
@@ -791,6 +809,19 @@ IDE 默认关闭 SimpleCC 自动 inlay hints。可在 =~/.vimrc.before= 中加�
 =:SimpleTreeFilteredQuickfix= 只导出文件，每个文件从第一行开始。用 =:copen= 查看。
 动作面板也提供这三项操作。若路径已失效，保留原寄存器和 quickfix。
 
+要在当前这批路径里继续筛选，可对树根相对路径使用 Vim 正则。下面从 quickfix 的文件里
+保留 =src/= 下的 Python 文件，排除测试文件，最后把结果复制到寄存器 a。
+
+#+begin_src vim
+:SimpleTreeFilterQuickfix
+:SimpleTreeFilterPattern ^src/.*\.py$
+:SimpleTreeFilterPattern! /test_
+:SimpleTreeYankFilter a
+#+end_src
+
+按 =[F= 逐步返回，=]F= 前进。目录只匹配自身，折叠的文件也参与筛选。
+原有标记不变。正则无效、路径失效或结果为空时保留当前视图。
+
 要从当前树中挑选文件，按相对树根的路径匹配 Vim 正则。例如标记展开的 =src= 中所有
 可见的 Rust 文件，再取消生成目录中的标记。
 
@@ -1315,6 +1346,7 @@ printf '%s\n' 'utils/jvide:20' '.vimrc:30' 'utils/jvide:100' | ./utils/jvide --f
 | 查找重复行 | =Shift-F2= 保留每个文件中同一起始行有多条标记的所有项，=Shift-F3= 只保留单次标记的行。只处理可见标记 |
 | 标记去重 | =Shift-F6= 在当前可见的标记中，每个文件的每个起始行只保留第一项。隐藏标记不变 |
 | 按序号取标记 | =F7= 输入 =-2:= 每个文件保留末两项，=line 2= 每行保留第二项，=!all odd= 去掉奇数项。只计可见标记 |
+| 按次数取整组 | =F7= 输入 =line #2= 保留正好标记两次的行，=file #3:= 保留至少有三条可见标记的文件，=!line #2:4= 排除标记两至四次的行。隐藏标记不变 |
 | 导出概览 | =F8= 核对每个文件的条数、隐藏标记、起始位置、重复行、精确匹配和整行选段。上下滚动，按 =F8= 、回车或 =Esc= 回到原来的行 |
 | 撤销和重做 | =Shift-F9= 撤销一次标记或选段操作，=Shift-F10= 重做。批量操作只占一步 |
 | 精选行列 | 在预览中用 =/= 查找或用 =:= 定位，再按 =Ctrl-L= 把该位置带回列表并标记 |
@@ -2767,6 +2799,12 @@ long=xxx;2
 保留只出现一次的选区。分别对应 =:SimpleMultiRepeated= 和 =:SimpleMultiRepeated!= 。
 比较区分大小写。没有符合条件的选区时，原选区与选区历史保持不变。
 
+要保留恰好出现两次的文字，执行 =:SimpleMultiCount 2= 。要以第二个字段分组，
+保留该值恰好出现两次的行，执行 =:SimpleMultiCountRows 2 2= 。例如甲、乙、丙的
+第二个字段依次为 =A=、=B=、=A=，甲和丙的所有选中字段都会保留。
+省略列号时比较整组选中字段，=-1= 指最后一列。加 =!= 排除符合次数的组，
+例如 =:SimpleMultiCountRows! 3: -1= 排除最后一列出现至少三次的行。
+
 *** 按出现顺序选择重复值和整行字段
 
 沿用上面的水果示例，完成搜索并去掉行首标签后，按 =Space xi= 输入 =value 2=，
@@ -3427,6 +3465,11 @@ quickfix；只标记了一个文件时可按 =Ctrl-B= 转成多选。结果被�
 多条标记会一起保留，包括各自的匹配范围。单条标记里的多处命中只算一条标记。
 按 =Shift-F3= 或执行 =:SimpleFinderMarkRepeated! line= 仅保留只标记一次的行，也可将 =line=
 换成 =file= 或 =position=。没有符合条件的组时原列表保持不变。
+
+在复核中执行 =:SimpleFinderMarkCount file 3:= 保留至少有三条标记的文件。
+=:SimpleFinderMarkCount! 2:4= 按默认的行分组，排除标记两到四次的行。
+复核中的隐藏标记也参与计数。用 =:SimpleFinderMarkSlice file #3:= 也能按次数保留整组，
+省略分组时 =MarkSlice= 仍按文件计数。按 =Shift-F9= 撤销。
 
 在 =F4= 标记复核中，按冒号可直接输入 Vim 命令，按 =Esc= 取消。回到普通搜索后，
 冒号仍是查询文字。要保留每个文件最后两条标记，执行 =:SimpleFinderMarkSlice file -2:= 。
