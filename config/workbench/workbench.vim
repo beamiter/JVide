@@ -78,13 +78,19 @@ enddef
 
 # While the editor owns input(), the tree can finish a scan or switch
 # filters independently. Only mark the view the user started from.
-def TreePromptTarget(): list<any>
+def TreePromptTarget(filtered: bool): list<any>
   var buf = TreeBuffer()
   var root = Cached('simpletree#GetRoot')
   if buf <= 0 || type(root) != v:t_string || empty(root)
     return []
   endif
-  return [buf, bufwinid(buf), root, getcwd(), call('simpletree#MarkPatternView', [])]
+  # The saved filter also covers collapsed paths. Redrawing the same
+  # visible rows does not prove that the snapshot is still current.
+  var target = [buf, bufwinid(buf), root, getcwd()]
+  if filtered
+    return target + [call('simpletree#FilterRevision', [])]
+  endif
+  return target + [call('simpletree#MarkPatternView', [])]
 enddef
 
 def PromptOrigin(tree_prompt: bool): list<any>
@@ -471,7 +477,7 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     endif
     return cache.alignable
   elseif index(['selection-transpose', 'selection-sort-rows', 'selection-unique-rows',
-      'selection-repeated-rows', 'selection-slice-rows'], scope) >= 0
+      'selection-repeated-rows', 'selection-slice-rows', 'selection-count-rows'], scope) >= 0
     # Grid operations require a rectangular group. Check the shape once
     # per action catalog, even with thousands of selections.
     if !has_key(cache, 'rectangular')
@@ -867,7 +873,8 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
         # the revision even if the user restores the same spans before Enter.
         var selection_prompt = stridx(entry.handler, 'simplemulti#') == 0
         var revision = get(b:, 'simplemulti_revision', 0)
-        var tree_target = tree_prompt ? TreePromptTarget() : []
+        var filtered = entry.scope ==# 'tree-path-filter'
+        var tree_target = tree_prompt ? TreePromptTarget(filtered) : []
         var value = input(entry.prompt .. ' ')
         if empty(value)
           return false
@@ -877,7 +884,7 @@ def g:VimrcWorkbenchAction(action: string, diagnostic: dict<any> = {}): bool
             || empty(AvailableActions([entry]))
           throw '[JVide] 输入期间源文件或选区已变化，请重新执行'
         endif
-        if tree_prompt && (empty(tree_target) || tree_target !=# TreePromptTarget())
+        if tree_prompt && (empty(tree_target) || tree_target !=# TreePromptTarget(filtered))
           throw '[JVide] 输入期间文件树已变化，请重新执行'
         endif
         if selection_prompt || tree_prompt
