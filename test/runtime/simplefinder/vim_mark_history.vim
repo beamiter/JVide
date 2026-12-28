@@ -126,6 +126,8 @@ try
   call assert_match('Too many rows for one undo step', getline('$'))
   call assert_false(simplefinder#RepeatedMarks('line', 1))
   call assert_match('Too many rows for one undo step', getline('$'))
+  call assert_false(simplefinder#CountMarks('1'))
+  call assert_match('Too many rows for one undo step', getline('$'))
   call s:Marks(8196)
   call assert_false(simplefinder#SortMarks(1))
   call assert_match('Too many rows for one undo step', getline('$'))

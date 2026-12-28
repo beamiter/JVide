@@ -3556,7 +3556,10 @@ enddef
 const MARK_SCOPES = ['file', 'line', 'position']
 const SLICE_SCOPES = MARK_SCOPES + ['all']
 
-export def CompleteMarkScope(prefix: string, _line: string, _pos: number): list<string>
+export def CompleteMarkScope(prefix: string, cmdline: string, pos: number): list<string>
+  if strpart(cmdline, 0, pos) =~# '\m\s\%(file\|line\|position\)\s'
+    return []
+  endif
   return filter(copy(MARK_SCOPES), (_, scope) => stridx(scope, prefix) == 0)
 enddef
 
@@ -3569,23 +3572,44 @@ export def CompleteMarkSlice(prefix: string, cmdline: string, pos: number): list
 enddef
 
 export def SliceMarks(args: string, invert: bool = false): bool
+  return FilterMarkRange(args, invert, false)
+enddef
+
+export def CountMarks(args: string, invert: bool = false): bool
+  return FilterMarkRange(args, invert, true)
+enddef
+
+def FilterMarkRange(args: string, invert: bool, count_command: bool): bool
   if !BeginMarkFilter()
     return false
   endif
   var fields = split(args, '\m[ \t]\+')
-  var scope = len(fields) == 2 ? fields[0] : 'file'
-  var bounds = len(fields) == 1 || len(fields) == 2 ? simpleslice#Parse(fields[-1]) : []
-  if empty(bounds) || index(SLICE_SCOPES, scope) < 0
-    s_notice = ConfigFlag('terminal_ui', false) ? '请输入范围和序号、odd、even 或 起点:终点:步长'
-      : 'Expected [scope] odd, even, index or start:end[:step].'
+  # A # changes what the slice selects, not its default grouping.
+  var scope = len(fields) == 2 ? fields[0] : (count_command ? 'line' : 'file')
+  var spec = len(fields) == 1 || len(fields) == 2 ? fields[-1] : ''
+  var shorthand = !count_command && stridx(spec, '#') == 0
+  var by_count = count_command || shorthand
+  var bounds = by_count ? simpleslice#ParseCount(shorthand ? strpart(spec, 1) : spec)
+    : simpleslice#Parse(spec)
+  var terminal = ConfigFlag('terminal_ui', false)
+  if empty(bounds) || index(count_command ? MARK_SCOPES : SLICE_SCOPES, scope) < 0
+    if by_count
+      s_notice = terminal ? '请输入正整数个数 N、N:M、N: 或 :M'
+        : 'Expected [scope] N, N:M, N: or :M with positive counts.'
+    else
+      s_notice = terminal ? '请输入范围和序号、odd、even 或 起点:终点:步长'
+        : 'Expected [scope] odd, even, index or start:end[:step].'
+    endif
     PanelRender()
     return false
   endif
   # Review order can interleave files and several snapshots of one line.
   var groups: list<string> = mapnew(s_items, (_, row) => MarkGroup(row, scope))
-  var keep = simpleslice#Select(groups, bounds, invert)
+  var keep = by_count ? simpleslice#SelectCount(groups, bounds, invert)
+    : simpleslice#Select(groups, bounds, invert)
   if index(keep, true) < 0
-    s_notice = ConfigFlag('terminal_ui', false) ? '没有符合位置的标记' : 'No marks at those positions.'
+    s_notice = by_count ? (terminal ? '没有符合数量的标记组' : 'No groups match that count.')
+      : (terminal ? '没有符合位置的标记' : 'No marks at those positions.')
     PanelRender()
     return false
   endif

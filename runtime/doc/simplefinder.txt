@@ -235,12 +235,20 @@ applies to regular expressions. |:SimpleFinderResume| keeps this setting.
                              to keep only groups with one mark.
                              See |simplefinder-mark-repeated|.
 
+                                                      *:SimpleFinderMarkCount*
+:SimpleFinderMarkCount[!] [scope] {range}
+                             In review, keep whole groups by their number
+                             of marks. Choose file, line (default) or
+                             position. Use ! to discard matching groups.
+                             See |simplefinder-mark-count|.
+
                                                       *:SimpleFinderMarkSlice*
 :SimpleFinderMarkSlice[!] [scope] {spec}
                              In review, keep marks by position within each
                              file (default), line or starting byte position.
                              Use all to count across the list. Add ! to drop
-                             those marks. See |simplefinder-mark-slice|.
+                             those marks. Prefix the range with # to select
+                             whole groups. See |simplefinder-mark-slice|.
 
                                                        *:SimpleFinderMarkUndo*
 :SimpleFinderMarkUndo        Undo one grep mark change in the focused panel.
@@ -669,8 +677,8 @@ and <F10> clears all marks, including those hidden in the search. Use
 matches in one file. An empty review stays open, so these keys cannot
 act on the entire search by accident.
 
-In review, type : to enter a Vim command such as
-|:SimpleFinderMarkSlice|. Press <Esc> on the command line to cancel it.
+In review, type : to enter a Vim command such as |:SimpleFinderMarkCount|
+or |:SimpleFinderMarkSlice|. Press <Esc> on the command line to cancel it.
 Use <C-f> to put a literal colon in your query, or return to the search
 first. A colon pasted from a register stays part of the query.
 
@@ -788,6 +796,37 @@ simplefinder#RepeatedMarks() works like Shift-F2. To run Shift-F3 use
 simplefinder#RepeatedMarks('line', v:true). The function returns true
 only if marks were removed.
 
+                                                     *simplefinder-mark-count*
+Filtering grep marks by group size~
+Press <F4>, then type :SimpleFinderMarkCount 2 and press <CR>. This
+keeps both marks on each line marked exactly twice. Each marked result
+counts once, even if it contains several matches. Marks from previous
+queries count too, including those hidden by the current query.
+
+Use N for an exact size, N:M for an inclusive range, :M for at most M
+or N: for at least N. Enter positive decimal integers using ASCII digits.
+Leading zeros are allowed. Signs, zero, steps and a lone colon are invalid.
+The groups are the same as for |:SimpleFinderMarkRepeated|. For example >
+    :SimpleFinderMarkCount file 3:
+    :SimpleFinderMarkCount! line 2:4
+    :SimpleFinderMarkCount position :2
+<
+These keep files with at least three marks, discard lines marked two
+to four times, or keep groups of at most two marks sharing a file,
+line and starting byte column.
+
+The same ranges work with |:SimpleFinderMarkSlice| when prefixed with #.
+Its default scope remains file. For example, :SimpleFinderMarkSlice #3
+keeps every mark in files with exactly three marks. Without the #,
+:SimpleFinderMarkSlice 3 keeps the third mark in each file that has one.
+
+Retained marks keep their export order and original match ranges.
+Focus, stale buffers and empty results follow |simplefinder-mark-repeated|.
+Shift-F9 restores the batch and Shift-F10 reapplies it. Invalid input
+or removing more than 8,192 marks leaves the selection and history intact.
+simplefinder#CountMarks('file 3:') returns true only if marks changed.
+Pass v:true as the second argument to discard matching groups instead.
+
                                                      *simplefinder-mark-slice*
 Keeping grep marks by position~
 Press <F4> to review all marks. Type :SimpleFinderMarkSlice 2 and
@@ -810,6 +849,8 @@ Use odd, even, a nonzero index or start:end[:step]. Negative indices
 count from the end of each group. Endpoints are inclusive and default
 to the first and last mark. A range is clipped to the group before
 applying the positive step. Tab completes scopes, odd and even.
+To select by group size, use # followed by a positive count or a count
+range as described in |simplefinder-mark-count|.
 
 Examples for the focused review window follow. >
     :SimpleFinderMarkSlice file -2:
@@ -953,7 +994,8 @@ A change to more than 8,192 rows with <F9> or <F10> takes effect in
 full and clears the history. The panel reports that it cannot undo this
 change. Tree imports, sorting and filtering by group reject a change
 this large. Sorting counts only marks that move. Shift-F2, Shift-F3,
-Shift-F6 and |:SimpleFinderMarkSlice| count only discarded marks.
+Shift-F6, |:SimpleFinderMarkCount| and |:SimpleFinderMarkSlice| count
+only discarded marks.
 
 Existing mappings take precedence, including <F21> and <F22> on terminals
 that use those codes for shifted function keys. If the keys are unavailable,
