@@ -366,7 +366,8 @@ simpletree#MarkFilter([{mode}])
         Use / between path components and omit pattern delimiters.
         Matching respects 'ignorecase', 'smartcase' and 'magic'. Use
         \c to ignore case or \C for an exact case match. The search
-        register, current filter and window stay unchanged.
+        register, current filter and window stay unchanged. To narrow
+        a saved view while keeping marks, use |:SimpleTreeFilterPattern|.
 
         Use gU or gR for the entire batch. An invalid pattern or a change
         exceeding the 4 MiB history budget preserves all marks and history.
@@ -513,14 +514,49 @@ simpletree#FilterAllPaths({paths})
         to update the snapshot. simpletree#GitFilterPending() reports
         whether the job is still running.
 
+                                             *:SimpleTreeFilterPattern*
+                                             *simpletree#FilterPattern()*
+:SimpleTreeFilterPattern[!] {pattern}
+simpletree#FilterPattern({pattern} [, {invert}])
+        Narrow the current saved path filter to entries matching a Vim
+        regular expression. Use ! to keep only the nonmatching entries.
+        For example, start with the argument list, keep Rust files under
+        src and exclude generated code >
+          :SimpleTreeFilterArgs
+          :SimpleTreeFilterPattern ^src/.*\.rs$
+          :SimpleTreeFilterPattern! ^src/generated/
+<
+        Match paths relative to the tree root, using / between components
+        and no pattern delimiters. An explicit directory has no trailing
+        slash. For example, ^src$ matches that directory alone and ^src/
+        matches paths below it. Ancestors shown only for navigation are
+        never candidates. Hidden and collapsed paths in the snapshot
+        participate even when their rows are invisible.
+
+        Matching follows |:SimpleTreeMarkPattern|, including 'magic',
+        'ignorecase', 'smartcase', \c and \C. The command keeps marks,
+        the search register, focus and manual expansion. Use [F or ]F to
+        revisit the saved results without repeating the match. Use
+        |:SimpleTreeFilterCombine| to compare them, |:SimpleTreeYankFilter|
+        to copy their paths or |:SimpleTreeFilteredQuickfix| to export files.
+
+        A tree with a completed path filter must be open in this tab.
+        Temporary name searches and pending Git filters are ineligible.
+        The entire input is checked, even paths the pattern would remove.
+        An invalid or empty pattern, an empty result, a missing or changed
+        path type, an input above |g:simpletree_filter_max_results| or an
+        input and result exceeding 4 MiB together leave the view and both
+        history branches intact. The function returns true on success.
+        Pass true for {invert} to use the ! form.
+
                                              *:SimpleTreeClearFilter*
 :SimpleTreeClearFilter
         Cancel any pending Git filter and restore manual expansion.
         simpletree#FilterSource() returns 'quickfix', 'location', 'args',
         'args-marked', 'file', 'file-marked', 'register', 'register-marked',
         'paths', 'paths-marked', 'git', 'staged', 'marked', 'bookmarks',
-        'union', 'intersect', 'subtract', 'xor', 'daemon' or 'loaded' while
-        filtering, otherwise ''.
+        'pattern', 'pattern-invert', 'union', 'intersect', 'subtract',
+        'xor', 'daemon' or 'loaded' while filtering, otherwise ''.
         The SimpleTreeFilterChanged event includes source, query and
         count. For a snapshot, count is the number of eligible paths
         and the query is empty. For a name filter, count is zero.

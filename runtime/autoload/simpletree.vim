@@ -3225,7 +3225,7 @@ enddef
 
 # match() uses 'ignorecase' but always starts in magic mode and does not
 # apply 'smartcase'. Ignore escaped directives like \V when checking case.
-def MarkPatternFlags(pattern: string): string
+def PathPatternFlags(pattern: string): string
   var flags = &magic ? '' : '\M'
   if &ignorecase && &smartcase
     var plain = substitute(pattern, '\\.', '', 'g')
@@ -3241,6 +3241,11 @@ def MarkPatternFlags(pattern: string): string
   return engine .. flags .. strpart(pattern, strlen(engine))
 enddef
 
+def TreeRelativePath(path: string, prefix: string): string
+  var key = WINDOWS_PATHS ? substitute(path, '\\', '/', 'g') : path
+  return stridx(key, prefix) == 0 ? strpart(key, strlen(prefix)) : ''
+enddef
+
 export def MarkPattern(pattern: string, unmark: bool = false): bool
   if s_root ==# '' || !WinValid()
     echo '[SimpleTree] open the tree in this tab first'
@@ -3250,7 +3255,7 @@ export def MarkPattern(pattern: string, unmark: bool = false): bool
     echo '[SimpleTree] expected a nonempty path pattern'
     return false
   endif
-  var query = MarkPatternFlags(pattern)
+  var query = PathPatternFlags(pattern)
   var prefix = TreePathPrefix()
   var parents: dict<bool> = {}
   var changed: list<string> = []
@@ -3262,8 +3267,8 @@ export def MarkPattern(pattern: string, unmark: bool = false): bool
       if !VisibleFileRow(node) || IsMarked(node.path) != unmark
         continue
       endif
-      var path = WINDOWS_PATHS ? substitute(node.path, '\\', '/', 'g') : node.path
-      if stridx(path, prefix) == 0 && match(strpart(path, strlen(prefix)), query) >= 0
+      var relative = TreeRelativePath(node.path, prefix)
+      if relative !=# '' && match(relative, query) >= 0
           && EligibleTreePath(node.path, parents)
         add(changed, node.path)
       endif
@@ -3335,6 +3340,7 @@ const LIST_FILTER_LABELS = {
   paths: '路径', 'paths-marked': '已标路径',
   file: '清单', 'file-marked': '已标清单',
   register: '寄存器', 'register-marked': '已标寄存器',
+  pattern: '正则', 'pattern-invert': '反选正则',
   union: '并集', intersect: '交集', subtract: '差集', xor: '对称差',
 }
 
@@ -3572,6 +3578,47 @@ def CheckedFilterSnapshot(quiet: bool = false): dict<bool>
     return {}
   endif
   return step.paths
+enddef
+
+export def FilterPattern(pattern: string, invert: bool = false): bool
+  if pattern ==# ''
+    echo '[SimpleTree] expected a nonempty path pattern'
+    return false
+  endif
+  var snapshot = CheckedFilterSnapshot()
+  if empty(snapshot)
+    return false
+  endif
+  # Match explicit paths in the saved view, including currently hidden
+  # ones. Keep the original file/directory flags for replay and export.
+  var result: dict<bool> = {}
+  var prefix = TreePathPrefix()
+  var query = PathPatternFlags(pattern)
+  try
+    for [path, file] in items(snapshot)
+      var relative = TreeRelativePath(path, prefix)
+      if relative ==# ''
+        echo '[SimpleTree] expected a path below the tree root'
+        return false
+      endif
+      if (match(relative, query) >= 0) != invert
+        result[path] = file
+      endif
+    endfor
+  catch /^Vim/
+    echo '[SimpleTree] path match failed: ' .. v:exception
+    return false
+  endtry
+  if empty(result)
+    echo '[SimpleTree] no paths remain after matching the pattern'
+    return false
+  endif
+  # Keep the input reachable with [F, even for a large snapshot.
+  if s_filter_history[s_filter_at].cost + MarkCost(keys(result)) > MARK_HISTORY_BUDGET
+    echo '[SimpleTree] filter and result exceed the 4 MiB history budget'
+    return false
+  endif
+  return ApplyPathSnapshot(invert ? 'pattern-invert' : 'pattern', result)
 enddef
 
 def PreviousPathFilter(): number
@@ -8666,11 +8713,7 @@ def FilterSavedPaths(bookmarks: bool)
   for path in keys(bookmarks ? s_bookmarks : s_marked)
     # Reject unrelated bookmarks before any filesystem lookup. Only canonical
     # descendants can correspond to a row returned by the scanner.
-    var key = WINDOWS_PATHS ? substitute(path, '\\', '/', 'g') : path
-    if stridx(key, prefix) != 0
-      continue
-    endif
-    var relative = strpart(key, strlen(prefix))
+    var relative = TreeRelativePath(path, prefix)
     if relative ==# '' || relative =~# '^/\|//\|/$\|\%(^\|/\)\.\.\=\%(/\|$\)'
         || (s_hide_dotfiles && relative =~# '\%(^\|/\)\.')
         || !EligibleTreePath(path, parents, true)
