@@ -1174,26 +1174,28 @@ export def Unique(foldcase: bool = false): bool
   return Refine(state, kept)
 enddef
 
-def Frequencies(keys: list<string>): dict<number>
-  var counts: dict<number> = {}
-  for key in keys
-    counts[key] = get(counts, key, 0) + 1
-  endfor
-  return counts
+export def CompleteCount(lead: string, cmdline: string, pos: number): list<string>
+  var prefix = strpart(cmdline, 0, pos - strlen(lead))
+  if prefix =~# '\mSimpleMultiCount\%(Rows\)\=!\=\s\+$'
+    return filter(['1', '2', '2:', ':2', '2:3'], (_, spec) => stridx(spec, lead) == 0)
+  endif
+  var spec = matchstr(prefix, '\mSimpleMultiCountRows!\=\s\+\zs\S\+\ze\s\+$')
+  return empty(spec) || empty(simpleslice#ParseCount(spec)) ? []
+    : filter(ColumnChoices(lead), (_, name) => stridx(name, lead) == 0)
 enddef
 
-# Count once per key, then retain every occurrence in file order, including
-# the first. A key covers a single selection or one whole row of fields.
-def RefineByFrequency(state: dict<any>, ordered: list<dict<any>>, keys: list<string>,
-    invert: bool, cols: number = 1): bool
-  var counts = Frequencies(keys)
-  var mask = mapnew(keys, (_, key) => (counts[key] > 1) != invert)
-  return RefineMask(state, ordered, mask, cols)
-enddef
+const COUNT_SYNTAX = '[SimpleMulti] Expected a positive count N, N:M, N: or :M'
 
-export def Repeated(invert: bool = false): bool
+# Keep whole groups. Each member of a group has the same total, including
+# the first occurrence even when other values are interleaved.
+export def Count(args: string, invert: bool = false): bool
   var state = LiveState(bufnr())
   if empty(state) || !&l:modifiable || &l:readonly
+    return false
+  endif
+  var bounds = simpleslice#ParseCount(trim(args, " \t"))
+  if empty(bounds)
+    echo COUNT_SYNTAX
     return false
   endif
   var ordered = FileOrder(state.items)
@@ -1202,7 +1204,11 @@ export def Repeated(invert: bool = false): bool
     echo '[SimpleMulti] Comparing occurrences requires text selections'
     return false
   endif
-  return RefineByFrequency(state, ordered, texts, invert)
+  return RefineMask(state, ordered, simpleslice#SelectCount(texts, bounds, invert))
+enddef
+
+export def Repeated(invert: bool = false): bool
+  return Count('2:', invert)
 enddef
 
 # Collect variable-width matches from live source lines. A count-only
@@ -1947,9 +1953,9 @@ enddef
 def TemplateTotals(originals: list<string>, cache: dict<any>): dict<number>
   if has_key(cache, 'all') && len(originals) < len(cache.all)
     var rest = SelectedText(cache.all[len(originals) :], true, {}, TEMPLATE_BYTES)
-    return empty(rest) ? {} : Frequencies(originals + rest)
+    return empty(rest) ? {} : simpleslice#Frequencies(originals + rest)
   endif
-  return Frequencies(originals)
+  return simpleslice#Frequencies(originals)
 enddef
 
 # Compile a single row of literal parts and reusable slots. A counter
@@ -2536,8 +2542,12 @@ export def CanSliceRows(): bool
   return !empty(GridShape(EditableState()))
 enddef
 
-export def CanRepeatedRows(): bool
+export def CanCountRows(): bool
   return !empty(GridShape(EditableState()))
+enddef
+
+export def CanRepeatedRows(): bool
+  return CanCountRows()
 enddef
 
 # Charge each participating line once, including unselected text.
@@ -2654,9 +2664,23 @@ export def SliceRows(args: string, invert: bool = false): bool
   return RefineMask(grid.state, grid.ordered, mask, grid.cols)
 enddef
 
+export def CountRows(args: string, invert: bool = false): bool
+  var fields = split(args, '\m[ \t]\+')
+  var bounds = len(fields) <= 2 ? simpleslice#ParseCount(get(fields, 0, '')) : []
+  if empty(bounds)
+    echo COUNT_SYNTAX .. ' [column]'
+    return false
+  endif
+  var grid = KeyedGrid(get(fields, 1, ''))
+  if empty(grid)
+    return false
+  endif
+  var mask = simpleslice#SelectCount(grid.keys, bounds, invert)
+  return RefineMask(grid.state, grid.ordered, mask, grid.cols)
+enddef
+
 export def RepeatedRows(args: string = '', invert: bool = false): bool
-  var grid = KeyedGrid(args)
-  return !empty(grid) && RefineByFrequency(grid.state, grid.ordered, grid.keys, invert, grid.cols)
+  return CountRows('2: ' .. args, invert)
 enddef
 
 export def UniqueRows(args: string = '', last: bool = false): bool

@@ -42,6 +42,8 @@ command! -bang -nargs=+ -complete=customlist,simplemulti#CompleteSlice SimpleMul
 command! -bang SimpleMultiLines simplemulti#Lines('<bang>' ==# '!')
 command! -bang SimpleMultiUnique simplemulti#Unique('<bang>' ==# '!')
 command! -bang -nargs=? -complete=customlist,simplemulti#CompleteOrder SimpleMultiUniqueRows simplemulti#UniqueRows(<q-args>, '<bang>' ==# '!')
+command! -bang -nargs=1 -complete=customlist,simplemulti#CompleteCount SimpleMultiCount simplemulti#Count(<q-args>, '<bang>' ==# '!')
+command! -bang -nargs=+ -complete=customlist,simplemulti#CompleteCount SimpleMultiCountRows simplemulti#CountRows(<q-args>, '<bang>' ==# '!')
 command! -bang SimpleMultiRepeated simplemulti#Repeated('<bang>' ==# '!')
 command! -bang -nargs=? -complete=customlist,simplemulti#CompleteOrder SimpleMultiRepeatedRows simplemulti#RepeatedRows(<q-args>, '<bang>' ==# '!')
 command! SimpleMultiLoclist simplemulti#Loclist()

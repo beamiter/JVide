@@ -7,6 +7,8 @@
 |:SimpleMultiSlice|            Keep positions overall, per line or per value.
 |:SimpleMultiSliceRows|        Keep rows by occurrence within each key.
 |:SimpleMultiUniqueRows|       Keep whole records by one key or all fields.
+|:SimpleMultiCount|            Keep texts by total occurrence count.
+|:SimpleMultiCountRows|        Keep rows by total occurrences of their key.
 |:SimpleMultiRepeated|         Keep repeated text or text seen only once.
 |:SimpleMultiRepeatedRows|     Keep rows with repeated or single keys.
 *:SimpleMultiSkip*             Move the primary to the next unselected match.
@@ -262,8 +264,8 @@ Confirmation always applies the edit to the original, complete lines.
         After |:SimpleMultiUndo|, use :SimpleMultiSlice value -1 to keep
         the last of each value or :SimpleMultiSlice! value 1 to drop
         the first of each. Compare exact bytes regardless of 'ignorecase'.
-        Use |:SimpleMultiRepeated| to include every occurrence of a value
-        that appears at least twice.
+        Use |:SimpleMultiCount| to include every occurrence of a value
+        based on its total count.
 
         Only the active selections count. The primary stays primary if
         retained. Otherwise the first remaining selection becomes primary.
@@ -368,6 +370,57 @@ keys. Example for copying distinct matching lines to register a >
     the current selections and history untouched.
     Normal-mode targets <Plug>(simplemulti-unique-rows) and
     <Plug>(simplemulti-unique-rows-last) compare all selected fields.
+
+                                                      *:SimpleMultiCount*
+:SimpleMultiCount[!] {range}
+    Keep every occurrence of each selected text whose total count falls
+    within {range}. Add ! to keep the groups outside the range. Only
+    active selections count. Comparison uses exact bytes, even with
+    'ignorecase'. Tab suggests example ranges.
+
+    {range}     Number of occurrences ~
+    2           Exactly two
+    2:4         Two through four, inclusive
+    :4          At most four
+    3:          At least three
+
+    Use positive ASCII decimal numbers. Leading zeros are allowed.
+    Omit at most one endpoint. Signs, zero, reversed ranges and steps
+    are invalid. Use 2: for |:SimpleMultiRepeated| or 1 for singletons.
+
+    In "red blue blue red red green", keep both blues >
+        :SimpleMultiSearch \S\+
+        :SimpleMultiCount 2
+<
+    On the original selections, :SimpleMultiCount! 2 keeps the three
+    reds and green. For the second blue and second red in file order,
+    use |:SimpleMultiSlice| with value 2.
+
+                                                  *:SimpleMultiCountRows*
+:SimpleMultiCountRows[!] {range} [column]
+    Keep all selected fields on each row whose key occurs on a number
+    of rows in {range}. Add ! to exclude those rows. Use the same
+    ranges as |:SimpleMultiCount|. Omit the column to compare all
+    selected fields in order, preserving field boundaries. To compare
+    one field, count from 1 on the left or -1 on the right. Tab completes
+    available column numbers after a valid range. The rectangular
+    selection and size limits of |:SimpleMultiRepeatedRows| apply.
+
+    For the five fruit records in |:SimpleMultiSliceRows|, keep the
+    two records with key B, on the 梨 and kiwi lines >
+        :SimpleMultiSearch [^=,;]\+
+        :SimpleMultiSlice line 2:
+        :SimpleMultiCountRows 2 2
+<
+    After |:SimpleMultiUndo|, use :SimpleMultiCountRows 3: -2 for the
+    three records with key A. The labels and gaps remain unselected.
+
+    Both count commands preserve file order, text, cursor and any
+    surviving primary selection. If the primary is removed, the first
+    remaining selection becomes primary. |:SimpleMultiAll| stays within
+    the result. Use |:SimpleMultiUndo| and |:SimpleMultiRedo| to switch
+    sets. Invalid input, insertion cursors and an empty result leave
+    the selections and history intact.
 
                                                    *:SimpleMultiRepeated*
 :SimpleMultiRepeated[!]
@@ -800,6 +853,7 @@ the selection or editing the buffer cancels a late paste.
 
                                                            *simplemulti-api*
 simplemulti#CanSliceRows()
+simplemulti#CanCountRows()
 simplemulti#CanRepeatedRows()
 simplemulti#CanUniqueRows()
 simplemulti#CanSortRows()
@@ -812,6 +866,13 @@ simplemulti#SliceRows({args} [, {invert}])
     simplemulti#SliceRows('2:4 -1') keeps the second through fourth rows
     for each last-column value. Pass true to exclude those rows. Return
     true on a nonempty result, including an unchanged set.
+simplemulti#Count({args} [, {invert}])
+simplemulti#CountRows({args} [, {invert}])
+    Accept the argument string of |:SimpleMultiCount| or
+    |:SimpleMultiCountRows|. For example, simplemulti#CountRows('2:4 -1')
+    keeps rows whose final field occurs two to four times. Pass true
+    to exclude matching groups. Return true on a nonempty result,
+    including an unchanged set.
 simplemulti#Repeated([{invert}])
 simplemulti#RepeatedRows([{args} [, {invert}]])
     Apply |:SimpleMultiRepeated| or |:SimpleMultiRepeatedRows|. Pass a
