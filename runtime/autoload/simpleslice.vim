@@ -12,6 +12,46 @@ export def Decimal(field: string): list<number>
   return string(value) ==# decimal ? [value] : []
 enddef
 
+# A size selects whole groups, never a position within a group. Only
+# positive decimal endpoints make sense, including in open-ended ranges.
+export def ParseCount(spec: string): list<number>
+  if spec !~# '\m^[0-9:]\+$' || spec ==# ':'
+    return []
+  endif
+  var fields = split(spec, ':', true)
+  if len(fields) > 2
+    return []
+  endif
+  var bounds = [1, v:numbermax]
+  for [i, field] in items(fields)
+    if !empty(field)
+      var parsed = Decimal(field)
+      if empty(parsed) || parsed[0] < 1
+        return []
+      endif
+      bounds[i] = parsed[0]
+    endif
+  endfor
+  if len(fields) == 1
+    bounds[1] = bounds[0]
+  endif
+  return bounds[0] <= bounds[1] ? bounds : []
+enddef
+
+export def Frequencies(keys: list<string>): dict<number>
+  var sizes: dict<number> = {}
+  for key in keys
+    sizes[key] = get(sizes, key, 0) + 1
+  endfor
+  return sizes
+enddef
+
+export def SelectCount(keys: list<string>, bounds: list<number>, invert: bool = false): list<bool>
+  var [low, high] = bounds
+  var sizes = Frequencies(keys)
+  return mapnew(keys, (_, key) => (sizes[key] >= low && sizes[key] <= high) != invert)
+enddef
+
 # Inclusive, one-based endpoints. Resolve negative indices only after the
 # group's size is known. A single index supplies both endpoints.
 export def Parse(spec: string): list<number>
@@ -49,12 +89,7 @@ enddef
 # A mask lets callers preserve the original rows, focus and metadata.
 export def Select(keys: list<string>, bounds: list<number>, invert: bool = false): list<bool>
   var [first, last, step] = bounds
-  var sizes: dict<number> = {}
-  if first < 0 || last < 0
-    for key in keys
-      sizes[key] = get(sizes, key, 0) + 1
-    endfor
-  endif
+  var sizes: dict<number> = first < 0 || last < 0 ? Frequencies(keys) : {}
   var seen: dict<number> = {}
   var mask: list<bool> = []
   for key in keys
