@@ -19,6 +19,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --grep 'def ' --changed-lines --change-context 5
     jvide --grep 'api_\w+' --changed-files --glob 'src/**/*.py'
     jvide --grep TODO --limit-per-file 1
+    jvide --grep TODO --group-by file --group-size 3: --limit-per-file 1
     jvide --grep TODO --lines 20:80 --exclude-lines 40:45
     jvide --rg-json matches.jsonl --lines :30 --lines 90:
     jvide --rg-json matches.jsonl --skip-per-file 5 --limit-per-file 5
@@ -27,6 +28,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --locations-from review.locations
     jvide --grep TODO --print-review > review.json
     jvide --review-from review.json --repeated-by line --print-summary
+    jvide --review-from review.json --group-by file --group-size 3: --print-paths
     jvide --git-changes --staged --print-summary
     jvide --review-from review.json
     jvide --review-from review.json --lines 50: --limit-per-file 10
@@ -97,9 +99,16 @@ groups present in an odd number of inputs. Use --compare-by to choose
 item (default), position, line or file. All rows in a group survive
 together, including multiple occurrences from a single review.
 Use --repeated-by or --single-by to keep groups with multiple rows
-or exactly one row respectively, before deduplication. Use --unique-items
-(--unique-by item) for identical records, or group by position, line
-or file. Keep the first surviving record per group unless --keep-last
+or exactly one row respectively, before deduplication. For other counts,
+--group-size 2:4 keeps all rows in groups of two to four. Use
+--exclude-group-size to drop those groups. The default group is the
+starting line in each file. Use --group-by file, position or item for
+other keys. A size is a positive N, MIN:MAX, :MAX or MIN: (inclusive).
+You can also use size filters directly with --grep, --rg-json or
+--git-changes. The same review checks and 5000-record limit apply
+before counting groups. Per-file paging follows the size filter.
+Use --unique-items (--unique-by item) for identical records, or group
+by position, line or file. Keep the first surviving record per group unless --keep-last
 is set. Then optionally sort by path bytes, line and byte column with
 --sort-review asc or desc. Equal positions stay in input order.
 Use --slice SPEC to keep positions in this new order or --exclude-slice
@@ -749,7 +758,7 @@ def read_rg(records, scope, source, changes=None, output=None):
                         i = bisect_right(windows, start, key=lambda w: w[0]) - 1
                         if i < 0 or end > windows[i][1]:
                             continue
-                if scope.window is not None and not scope.window.take(path):
+                if scope.scan_window is not None and not scope.scan_window.take(path):
                     continue
                 if changes is not None:
                     required = checks.setdefault(path, {})
@@ -937,6 +946,9 @@ class FileScope:
         self.window = None
         if args.skip_per_file or args.limit_per_file is not None:
             self.window = PerFileWindow(args.skip_per_file or 0, args.limit_per_file)
+        # A size predicate needs the whole group. For a direct search,
+        # defer pagination to the same stage as for a saved review.
+        self.scan_window = None if args.group_by else self.window
         self.globs = [file_glob(p) for p in args.glob]
         self.omit = [file_glob(p) for p in args.exclude_glob]
         self.included = path_prefixes(args.include_path)
@@ -1357,9 +1369,7 @@ def verify_review(paths, items, git, expected=None, option="--review-from"):
     return reviews
 
 
-def write_review(files, counts, metadata, option):
-    if not files:
-        raise SystemExit(1)
+def prepare_review(files, counts, metadata, option):
     git = counts is not None
     names, items = {}, []
     for i, (path, (line, column)) in enumerate(files):
@@ -1375,7 +1385,7 @@ def write_review(files, counts, metadata, option):
         items.append([index, line, column, count, length, digest])
     reviews = verify_review(list(names), items, git, option=option)
     files = [[name, entry.digest.hexdigest()] for name, entry in zip(names, reviews.values())]
-    emit_review(files, items, git, option)
+    return files, items, git, list(reviews)
 
 
 def review_summary(files, items, kind):
@@ -1450,6 +1460,14 @@ def decode_review(raw):
 
 
 REVIEW_KEYS = {"item": 6, "position": 3, "line": 2, "file": 1}
+
+
+def group_size(spec):
+    """Inclusive positive bounds, shared with the F7 #range syntax."""
+    if not re.fullmatch(r"[0-9]+(?::[0-9]*)?|:[0-9]+", spec):
+        raise argparse.ArgumentTypeError("use a positive N, MIN:MAX, :MAX or MIN:")
+    first, last, _ = slice_spec(spec)
+    return first, last if last > 0 else 2**63 - 1
 
 
 def slice_spec(spec):
@@ -1552,7 +1570,7 @@ def compare_reviews(args, rows):
     return [item for _, item in rows if keep(members[tuple(item[:width])])]
 
 
-def select_review(args, scope, files, rows, verified):
+def review_candidates(args, scope, rows, verified):
     # Item numbers always refer to the concatenated, unfiltered inputs.
     numbers = LineFilter(args.items, args.exclude_items)
     allowed = [scope.accepts(path) for path in verified]
@@ -1564,14 +1582,19 @@ def select_review(args, scope, files, rows, verified):
         if scope.lines and not scope.lines.accepts(line, line + max(1, count)):
             continue
         filtered.append((origin, item))
-    selected = compare_reviews(args, filtered) if args.review_op else [item for _, item in filtered]
-    if args.repeated_by or args.single_by:
-        width = REVIEW_KEYS[args.repeated_by or args.single_by]
-        counts = Counter(tuple(item[:width]) for item in selected)
-        if args.repeated_by:
-            selected = [item for item in selected if counts[tuple(item[:width])] > 1]
-        else:
-            selected = [item for item in selected if counts[tuple(item[:width])] == 1]
+    return compare_reviews(args, filtered) if args.review_op else [item for _, item in filtered]
+
+
+def select_review(args, scope, files, selected, verified):
+    if args.repeated_by or args.single_by or args.group_by:
+        width = REVIEW_KEYS[args.repeated_by or args.single_by or args.group_by]
+        # A repeated group is the complement of a singleton. Count only
+        # surviving rows, before any deduplication or pagination.
+        low, high = args.group_size or args.exclude_group_size or (1, 1)
+        invert = bool(args.repeated_by or args.exclude_group_size)
+        keys = [tuple(item[:width]) for item in selected]
+        counts = Counter(keys)
+        selected = [item for item, key in zip(selected, keys) if (low <= counts[key] <= high) != invert]
     if args.unique_by:
         # Compare prefixes of the remapped record. Preserve the order of
         # the actual survivors even when keeping the last row of a group.
@@ -1594,7 +1617,8 @@ def select_review(args, scope, files, rows, verified):
     if not selected:
         if args.export:
             raise SystemExit(1)
-        raise ValueError("--review-from selected no locations")
+        raise ValueError("group size filter selected no locations" if args.group_by
+                         else "--review-from selected no locations")
     return selected
 
 
@@ -1845,9 +1869,9 @@ def git_changes(args, revision, scope, *, scan=None, matches=None):
     # the same window applies to actual matches, never to the input hunks.
     if scope.lines is not None:
         hunks = list(filter(scope.lines.accepts_hunk, hunks))
-    if scope.window is not None:
-        hunks = [h for h in hunks if scope.window.take(h[0])]
-    if args.export != "--print-paths" and len(hunks) > LOCATION_COUNT:
+    if scope.scan_window is not None:
+        hunks = [h for h in hunks if scope.scan_window.take(h[0])]
+    if (args.export != "--print-paths" or args.group_by) and len(hunks) > LOCATION_COUNT:
         raise ValueError("--git-changes found more than 5000 locations")
     if not hunks and not args.export:
         kind = "text" if args.include_untracked else "tracked text"
@@ -2000,7 +2024,8 @@ COMPLETION_FLAGS = (
     "--unstaged", "--staged", "--include-untracked", "--base", "--merge-base",
     "--path", "--exclude-path", "--paths-from", "--exclude-paths-from", "-0", "--null",
     "--items", "--exclude-items", "--review-op", "--compare-by",
-    "--repeated-by", "--single-by", "--unique-items", "--unique-by", "--keep-last",
+    "--repeated-by", "--single-by", "--group-size", "--exclude-group-size", "--group-by",
+    "--unique-items", "--unique-by", "--keep-last",
     "--sort-review", "--slice", "--exclude-slice", "--slice-by",
     "--lines", "--exclude-lines", "--skip-per-file", "--limit-per-file",
     "--print-paths", "--print-locations", "--print-review", "--print-summary",
@@ -2066,6 +2091,8 @@ def open_session(session_file, env):
 def emit_completion(shell):
     words = " ".join(COMPLETION_FLAGS)
     hosts = " ".join(HOSTS)
+    groups = " ".join(REVIEW_KEYS)
+    group_flags = ("--compare-by", "--group-by", "--repeated-by", "--single-by", "--unique-by")
     if shell == "bash":
         print(f"""# jvide bash completion — eval "$(jvide --completion bash)"
 _jvide_complete() {{
@@ -2076,6 +2103,8 @@ _jvide_complete() {{
     -H|--host) COMPREPLY=( $(compgen -W "{hosts}" -- "$cur") ); return ;;
     --completion) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ); return ;;
     --review-op) COMPREPLY=( $(compgen -W "intersect subtract xor" -- "$cur") ); return ;;
+    {"|".join(group_flags)}) COMPREPLY=( $(compgen -W "{groups}" -- "$cur") ); return ;;
+    --slice-by) COMPREPLY=( $(compgen -W "all {groups}" -- "$cur") ); return ;;
     --sort-review) COMPREPLY=( $(compgen -W "asc desc" -- "$cur") ); return ;;
   esac
   if [[ "$cur" == -* ]]; then
@@ -2095,6 +2124,10 @@ _jvide() {{
     compadd {hosts}
   elif [[ "$words[CURRENT-1]" == --completion ]]; then
     compadd bash zsh fish
+  elif [[ "$words[CURRENT-1]" == ({"|".join(group_flags)}) ]]; then
+    compadd {groups}
+  elif [[ "$words[CURRENT-1]" == --slice-by ]]; then
+    compadd all {groups}
   elif [[ "$words[CURRENT]" == -* ]]; then
     compadd -a opts
   else
@@ -2105,7 +2138,11 @@ compdef _jvide jvide""")
     elif shell == "fish":
         lines = ["# jvide fish completion — jvide --completion fish | source"]
         for flag in COMPLETION_FLAGS:
-            if flag.startswith("--"):
+            if flag in group_flags:
+                lines.append(f"complete -c jvide -l {flag[2:]} -xa '{groups}'")
+            elif flag == "--slice-by":
+                lines.append(f"complete -c jvide -l slice-by -xa 'all {groups}'")
+            elif flag.startswith("--"):
                 lines.append(f"complete -c jvide -l {flag[2:]}")
             elif flag.startswith("-") and len(flag) == 2:
                 lines.append(f"complete -c jvide -s {flag[1:]}")
@@ -2279,6 +2316,12 @@ def main():
                            help="retain every row of groups occurring more than once")
     frequency.add_argument("--single-by", choices=REVIEW_KEYS,
                            help="retain groups occurring exactly once")
+    frequency.add_argument("--group-size", type=group_size, metavar="RANGE",
+                           help="keep whole groups of N, MIN:MAX, :MAX or MIN: records")
+    frequency.add_argument("--exclude-group-size", type=group_size, metavar="RANGE",
+                           help="remove whole groups with this many records")
+    review_grp.add_argument("--group-by", choices=REVIEW_KEYS,
+                            help="group records for --group-size or --exclude-group-size (default: line)")
     unique = review_grp.add_mutually_exclusive_group()
     unique.add_argument("--unique-items", dest="unique_by", action="store_const", const="item",
                         help="shorthand for --unique-by item")
@@ -2313,21 +2356,32 @@ def main():
     diag_grp.add_argument("--json", action="store_true", help="output --doctor diagnostics as JSON")
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
-    if args.json and not args.doctor:
-        parser.error("--json requires --doctor")
-    if args.version:
-        if args.paths or args.host or args.mode or args.layout or args.session is not None or args.last_session:
-            parser.error("Run --version separately from an editor launch")
-        print(f"jvide {JVIDE_VERSION} ({ROOT})")
-        return
-    if args.completion:
-        if args.paths or args.host or args.mode or args.layout or args.session is not None or args.last_session:
-            parser.error("Run --completion separately from an editor launch")
-        emit_completion(args.completion)
-        return
+    if (args.items or args.exclude_items or args.unique_by or args.keep_last or args.sort_review
+            or args.repeated_by or args.single_by or args.review_op or args.compare_by
+            or args.slice or args.exclude_slice or args.slice_by) and not args.review_from:
+        parser.error("review filters, comparisons and sorting require --review-from")
     search = args.rg_json is not None or args.grep is not None
     filterable = search or args.git_changes or args.review_from is not None
+    if (args.group_by or args.group_size or args.exclude_group_size) and not filterable:
+        parser.error("group size filters require --review-from, --grep, --rg-json or --git-changes")
+    if args.group_by and not (args.group_size or args.exclude_group_size):
+        parser.error("--group-by requires --group-size or --exclude-group-size")
+    if args.group_size or args.exclude_group_size:
+        args.group_by = args.group_by or "line"
+    if args.json and not args.doctor:
+        parser.error("--json requires --doctor")
     has_session = args.session is not None or args.last_session
+    if args.version or args.completion:
+        # Never send a version or completion script to a result pipeline.
+        if (args.paths or args.host or args.mode or args.layout or has_session or filterable or args.export
+                or args.files_from is not None or args.locations_from is not None or args.at is not None):
+            flag = "--version" if args.version else "--completion"
+            parser.error(f"Run {flag} separately from an editor launch or export")
+        if args.version:
+            print(f"jvide {JVIDE_VERSION} ({ROOT})")
+        else:
+            emit_completion(args.completion)
+        return
     if has_session:
         if (filterable or args.files_from is not None or args.locations_from is not None
                 or args.paths or args.at is not None or args.layout or args.host
@@ -2341,10 +2395,6 @@ def main():
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return
-    if (args.items or args.exclude_items or args.unique_by or args.keep_last or args.sort_review
-            or args.repeated_by or args.single_by or args.review_op or args.compare_by
-            or args.slice or args.exclude_slice or args.slice_by) and not args.review_from:
-        parser.error("review filters, comparisons and sorting require --review-from")
     if args.slice_by and not (args.slice or args.exclude_slice):
         parser.error("--slice-by requires --slice or --exclude-slice")
     if args.compare_by and not args.review_op:
@@ -2433,7 +2483,10 @@ def main():
         args.mode = "tui"
         try:
             changes = matches = replay = None
-            output = PathOutput(args.null) if args.export == "--print-paths" else None
+            # A grouped path export cannot discard repeated occurrences
+            # during the scan. Collect full records and export survivors.
+            stream_paths = args.export == "--print-paths" and not (args.group_by or args.review_from)
+            output = PathOutput(args.null) if stream_paths else None
             load_path_lists(args)
             scope = FileScope(args)
             scan = GrepSearch(args, options, scope) if args.grep is not None else None
@@ -2456,16 +2509,7 @@ def main():
                 files, metadata = scan.search(changes, output)
             elif args.review_from:
                 table, rows, git, verified = read_reviews(args.review_from)
-                items = select_review(args, scope, table, rows, verified)
-                if args.export == "--print-summary":
-                    return emit_review(table, items, git, args.export)
-                if args.export == "--print-review":
-                    return export_review_subset(table, items, git)
-                if output is not None:
-                    for item in items:
-                        output.add(verified[item[0]])
-                    return output.write()
-                files, counts, metadata = review_arguments(verified, items, git)
+                items = review_candidates(args, scope, rows, verified)
             else:
                 with replay if replay is not None else input_stream(input_source) as stream:
                     if args.rg_json is not None:
@@ -2476,10 +2520,29 @@ def main():
                         files = read_locations(stream, args.null)
                     else:
                         args.paths = read_paths(stream, args.null)
+            if not args.review_from and (args.group_by or args.export in ("--print-review", "--print-summary")):
+                if not files and args.export:
+                    raise SystemExit(1)
+                option = args.export
+                if args.group_by:
+                    option = "--group-size" if args.group_size else "--exclude-group-size"
+                table, items, git, verified = prepare_review(files, counts, metadata, option)
+                if not args.group_by:
+                    return emit_review(table, items, git, args.export)
+            if args.review_from or args.group_by:
+                items = select_review(args, scope, table, items, verified)
+                if args.export == "--print-summary":
+                    return emit_review(table, items, git, args.export)
+                if args.export == "--print-review":
+                    return export_review_subset(table, items, git)
+                if args.export == "--print-paths":
+                    output = PathOutput(args.null)
+                    for item in items:
+                        output.add(verified[item[0]])
+                    return output.write()
+                files, counts, metadata = review_arguments(verified, items, git)
             if args.export == "--print-locations":
                 return write_locations(files, args.null)
-            if args.export in ("--print-review", "--print-summary"):
-                return write_review(files, counts, metadata, args.export)
             if filterable:
                 if output is not None:
                     return output.write()

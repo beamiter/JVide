@@ -517,6 +517,98 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertIn(b"stale", self.exported("--print-review", *pair, "--review-op", "subtract",
                                               "--items", "1:3", status=2))
 
+    def test_review_group_size_retains_whole_groups_in_input_order(self):
+        other = self.cwd / "a:01"
+        other.write_text("one\n")
+        a = self.match_event(self.source, 1, 0, 1)
+        b = self.match_event(self.source, 1, 0, 3)
+        c = self.match_event(self.source, 2, 0, 3)
+        d = self.match_event(self.source, 2, 3, 6)
+        x = self.match_event(other, 1, 0, 1)
+
+        def review(data):
+            return self.exported("--print-review", "--rg-json", "-", payload=data)
+
+        saved = self.home / "saved"
+        saved.write_bytes(review(a + x + c + b))
+        pair = ("--review-from", saved, "--review-from", "-")
+        right = review(d + a)
+        for flags, expected in (
+                (("--group-size", "3"), a + b + a),
+                (("--group-size", ":2"), x + c + d),
+                (("--exclude-group-size", "1:02"), a + b + a),
+                (("--group-by", "file", "--group-size", "5:"), a + c + b + d + a),
+                (("--group-by", "position", "--group-size", "2:3"), a + b + a),
+                (("--group-by", "item", "--group-size", "2:"), a + a),
+                (("--group-size", "2", "--exclude-items", "1"), c + b + d + a),
+                (("--review-op", "intersect", "--group-size", "2"), a + a),
+                (("--group-size", "2:", "--unique-by", "line", "--keep-last", "--slice", "1"), d),
+                (("--group-size", "3", "--skip-per-file", "1", "--limit-per-file", "1"), b),
+                (("--group-size", "1:9223372036854775807"), a + x + c + b + d + a)):
+            with self.subTest(flags=flags):
+                result = self.exported("--print-review", *pair, *flags, payload=right)
+                self.assertEqual(result, review(expected))
+        self.assertEqual(self.tty(*pair, "--group-size", "2", payload=right),
+                         self.tty("--rg-json", "-", payload=c + d))
+        for option in ("--print-review", "--print-paths", "--print-summary", "--print-locations"):
+            self.assertEqual(self.exported(option, *pair, "--group-size", "4:", payload=right, status=1), b"")
+        other.write_text("changed\n")
+        self.assertIn(b"stale", self.exported("--print-paths", *pair, "--group-size", "2:",
+                                              payload=right, status=2))
+
+    @unittest.skipUnless(shutil.which("rg"), "ripgrep required for direct search")
+    def test_direct_group_size_before_paging_matches_reopened_review(self):
+        self.init_changed_search("old\nskip\nold\n")
+        self.source.write_text("中 hit hit\nskip\nhit\n")
+        search = ("--grep", "hit", "--changed-lines")
+        saved = self.home / "hits.json"
+        saved.write_bytes(self.exported(*search, "--print-review"))
+        group = ("--group-by", "file", "--group-size", "3:", "--skip-per-file", "1", "--limit-per-file", "1")
+        for export in ("--print-review", "--print-locations", "--print-summary", "--print-paths"):
+            direct = self.exported(*search, *group, export)
+            self.assertEqual(direct, self.exported("--review-from", saved, *group, export))
+        self.assertEqual(self.invoke(*search, *group), self.invoke("--review-from", saved, *group))
+        self.assertEqual(self.exported(*search, "--group-size", "2", "--print-locations", "-0"),
+                         b"".join(os.fsencode(f"{self.source.name}:1:{col}\0") for col in (5, 9)))
+        self.assertEqual(self.exported(*search, "--lines", "1", *group, "--print-paths", status=1), b"")
+        self.assertEqual(self.exported("--grep", "missing", "--group-size", "1", "--print-summary", status=1), b"")
+        self.assertIn("selected no locations", self.invoke(*search, "--group-size", "4", ok=False))
+
+    def test_direct_group_size_verifies_excluded_rows_and_mixed_paths(self):
+        first = self.match_event(self.source, 1, 0, 1)
+        second = self.match_event(self.source, 2, 0, 3)
+        other = self.cwd / "other.txt"
+        other.write_text("abc\n")
+        third = self.match_event(other, 1, 0, 3)
+        data = first + third + second + first
+        args = ("--rg-json", "-", "--group-by", "file", "--exclude-group-size", "1")
+        saved = self.exported("--rg-json", "-", "--print-review", payload=data)
+        self.assertEqual(self.exported(*args, "--print-paths", "-0", payload=data),
+                         os.fsencode(self.source.name) + b"\0")
+        self.assertEqual(self.tty(*args, payload=data), self.tty("--rg-json", "-", payload=first + second + first))
+        other.write_text("xyz\n")
+        self.assertIn(b"stale", self.exported(*args, "--print-locations", payload=data, status=2))
+        # Direct input checks candidates after path filtering. A saved
+        # review always verifies every original file before filtering.
+        skip = ("--exclude-path", other.name, "--print-paths")
+        self.assertEqual(self.exported(*args, *skip, payload=data), os.fsencode(self.source.name + "\n"))
+        self.assertIn(b"stale", self.exported("--review-from", "-", *args[2:], *skip, payload=saved, status=2))
+        self.assertIn(b"5000", self.exported(*args, "--print-paths", payload=first * 5001, status=2))
+
+    def test_review_group_size_validation_precedes_io(self):
+        for spec in ("", "0", "0:", ":0", ":", "1:0", "1::", "1:2:3", "-1", "+1", "2:1", "1.2",
+                     "odd", " 2", "1\n", "２", "9223372036854775808", "9" * 5000):
+            error = self.invoke("--review-from", "missing", "--group-size=" + spec, ok=False)
+            self.assertIn("argument --group-size:", error)
+        for flags in (("--group-by", "file"), ("--group-size", "2", "--group-by", "path"),
+                      ("--group-size", "2", "--single-by", "item"),
+                      ("--exclude-group-size", "2:", "--repeated-by", "file"),
+                      ("--group-size", "2", "--exclude-group-size", "3")):
+            self.assertIn("--group", self.invoke("--review-from", "missing", *flags, ok=False))
+        for flags in (("--group-size", "1"), ("--group-by", "line"), ("--exclude-group-size", "2:"),
+                      ("--last-session", "--group-size", "1")):
+            self.assertIn("require --review-from", self.invoke(*flags, ok=False))
+
     def test_review_slice_in_presentation_order_before_per_file_paging(self):
         second = self.cwd / "a:01"
         second.write_text("one\n")
@@ -752,6 +844,11 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         direct = self.invoke(*flags)
         page = self.invoke(*flags, "--lines", "1:2", "--limit-per-file", "1")
         data = self.exported("--print-review", *flags)
+        group = ("--group-by", "file", "--group-size", "2", "--skip-per-file", "1")
+        one = self.exported(*flags, *group, "--print-review")
+        self.assertEqual(one, self.exported("--review-from", "-", *group, "--print-review", payload=data))
+        self.assertEqual(json.loads(one)["items"][0][3], 0)
+        self.assertEqual(self.exported(*flags, *group, "--print-paths", "-0"), os.fsencode(self.source.name) + b"\0")
         self.assertEqual(index.read_bytes(), before)
         self.assertEqual(json.loads(data)["kind"], "git")
         self.assertEqual(sorted(item[3] for item in json.loads(data)["items"]), [0, 0, 1])
@@ -2864,7 +2961,14 @@ autocmd VimEnter * call writefile([json_encode([expand('%:p'), line('.'), col('.
         for shell, token in (("bash", "_jvide_complete"), ("zsh", "#compdef jvide"), ("fish", "complete -c jvide")):
             out = self.tty("--completion", shell).decode()
             self.assertIn(token, out)
+            self.assertIn("group-size", out)
+            self.assertIn("group-by", out)
+            self.assertIn("item position line file", out)
         self.invoke("--completion", "bash", self.source.name, ok=False)
+        for flags in (("--version",), ("--completion", "bash")):
+            self.assertIn("separately", self.invoke(*flags, "--grep", "x", "--group-size", "2:",
+                                                    "--print-summary", ok=False))
+            self.assertIn("separately", self.invoke(*flags, "--files-from", "missing", ok=False))
 
         self.invoke("--json", ok=False)
         doc_json = json.loads(self.tty("--doctor", "--json").decode())
