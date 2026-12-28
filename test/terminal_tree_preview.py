@@ -295,6 +295,44 @@ let g:watch_excerpts = 1
             self.pty.send("]F")
             self.pty.wait(lambda s: s["tree_filter"] == "union" and all(n in s["tree_rows"] for n in names))
 
+    def test_filter_pattern_actions_narrow_replay_and_export_without_changing_marks(self):
+        setup = SETUP + """
+let g:watch_tree_rows = 1
+let g:watch_tree_marks = 1
+let g:watch_arguments = 1
+let g:watch_excerpts = 1
+call setreg('a', ['checkout.txt', 'nested/other.txt', 'cart.txt'], 'V')
+"""
+        with self.pty.editor("forge", setup):
+            tree = self.open_tree()
+            home = self.pty.state.parent
+            names = ("cart.txt", "checkout.txt", "other.txt")
+
+            def expect(source, *visible):
+                state = self.pty.wait(lambda s: s["tree_filter"] == source and
+                                      all((name in s["tree_rows"]) == (name in visible) for name in names))
+                self.assertEqual(state["tree_marks"], [str(home / "src/cart.txt")])
+                self.assertEqual(state["origin"], tree["origin"])
+
+            self.pty.send(":SimpleTreeMarkPattern ^cart\r:SimpleTreeFilterRegister a\r")
+            expect("register", *names)
+            self.pty.send(":call setreg('a', 'cart.txt')\r:VimrcAction simple_tree_filter_pattern\r"
+                          "^\\%(nested/\\|checkout\\.txt$\\)\r")
+            expect("pattern", "checkout.txt", "other.txt")
+            self.pty.send(":VimrcAction simple_tree_filter_exclude_pattern\r^checkout\\.\r")
+            expect("pattern-invert", "other.txt")
+            self.pty.send("[F")
+            expect("pattern", "checkout.txt", "other.txt")
+            self.pty.send("[F")
+            expect("register", *names)
+            self.pty.send("]F]F")
+            expect("pattern-invert", "other.txt")
+            self.pty.send(":VimrcAction simple_tree_filter_copy\r:VimrcAction simple_tree_filter_export\r")
+            result = self.pty.wait(lambda s: s["copied"] == "nested/other.txt\n" and s["exported"])
+            self.assertEqual([[str(home / path), line, col] for path, line, col in result["exported"]],
+                             [[str(home / "src/nested/other.txt"), 1, 1]])
+            expect("pattern-invert", "other.txt")
+
     def test_mark_filter_uses_exact_snapshot_and_one_history_step(self):
         setup = SETUP + "\nlet g:watch_tree_rows = 1\nlet g:watch_tree_marks = 1\n"
         with self.pty.editor("forge", setup):
