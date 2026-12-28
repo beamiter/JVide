@@ -447,7 +447,7 @@ def Activate(menu: dict<any>, id: number, action: string)
         endif
         var args = ''
         try
-          args = input('筛选标记（如 2、line odd、!file -1） ')
+          args = input('筛选标记（如 2、line odd、!file -1、line #2:） ')
         catch /^Vim:Interrupt$/
           return
         endtry

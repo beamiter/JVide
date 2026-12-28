@@ -38,6 +38,7 @@ const SELECTION = ['输入   按路径筛选', '↑ ↓    选择参数', 'Ctrl-
   'Shift-F2 只保留重复行上的标记', 'Shift-F3 只保留单次标记的行',
   'Shift-F6 可见标记按起始行去重', 'F7     按序号筛选可见标记',
   '默认每个文件，例 2 或 !file -1', '也可用 line、position、all',
+  '加 # 按次数整组筛选，如 line #2:4', '例 !file #1 排除只标记一次的文件',
   '以上筛选只处理可见标记',
   'Shift-F9 撤销标记或选段', 'Shift-F10 重做标记或选段']
 const ACTIONS = ['F8     预览导出数量和文件分布', 'Ctrl-Q 导出到 quickfix',
@@ -251,10 +252,10 @@ enddef
 # Work only on the visible, marked occurrences. If focus is discarded,
 # prefer a survivor from the same group, then the next row or the tail.
 def ApplyFilter(menu: dict<any>, focus: dict<any>, rows: list<dict<any>>,
-    keys: list<string>, mask: list<bool>): dict<any>
+    keys: list<string>, mask: list<bool>, by_count: bool = false): dict<any>
   # Clearing the final mark would make Ctrl-Q export all filtered rows.
   if index(mask, true) < 0
-    return {error: '没有符合位置的可见标记'}
+    return {error: by_count ? '没有符合次数的可见标记' : '没有符合位置的可见标记'}
   endif
   var at = indexof(rows, (_, row) => row is focus)
   var keep = at >= 0 && !mask[at] ? {} : focus
@@ -288,13 +289,17 @@ export def SliceMarks(menu: dict<any>, focus: dict<any>, args: string): dict<any
   var invert = stridx(text, '!') == 0
   var fields = split(invert ? strpart(text, 1) : text, '\m[ \t]\+')
   var scope = len(fields) == 2 ? fields[0] : 'file'
-  var bounds = len(fields) == 1 || len(fields) == 2 ? Slice.Parse(fields[-1]) : []
+  var spec = len(fields) == 1 || len(fields) == 2 ? fields[-1] : ''
+  var by_count = stridx(spec, '#') == 0
+  var bounds = by_count ? Slice.ParseCount(strpart(spec, 1)) : Slice.Parse(spec)
   if empty(bounds) || index(['file', 'line', 'position', 'all'], scope) < 0
-    return {error: '请输入序号、odd、even 或 起点:终点:步长'}
+    return {error: by_count ? '请输入正整数次数，如 #2、#3: 或 line #2:4'
+      : '请输入序号、odd、even 或 起点:终点:步长'}
   endif
   var rows = filter(copy(menu.rows), (_, row) => row.marked)
   var keys = mapnew(rows, (_, row) => MarkKey(row, scope))
-  return ApplyFilter(menu, focus, rows, keys, Slice.Select(keys, bounds, invert))
+  var mask = by_count ? Slice.SelectCount(keys, bounds, invert) : Slice.Select(keys, bounds, invert)
+  return ApplyFilter(menu, focus, rows, keys, mask, by_count)
 enddef
 
 export def FilterMarks(menu: dict<any>, focus: dict<any>, mode: string): dict<any>
