@@ -180,10 +180,13 @@ augroup END
 # character, including a wide glyph. Never override t_ve: popup_clear()
 # and some exit paths bypass popup callbacks and cannot restore it.
 export def MenuFrame(id: number, width: number, height: number, count: number,
-    cursorline: bool, preview: bool = false): number
+    cursorline: bool, preview: bool = false, title: string = ''): number
   var pad = &lines >= 22 ? 1 : 0
   var limit = height
   var options: dict<any> = {minwidth: width, maxwidth: width, cursorline: cursorline}
+  if !empty(title)
+    options.title = title
+  endif
   if getwinvar(id, 'VimrcMenuTty', false)
     var cur = screenpos(win_getid(), line('.'), col('.'))
     var wide = width + 4 + (!preview && count > height ? 1 : 0)
@@ -430,14 +433,17 @@ export def EditQuery(menu: dict<any>, key: string, line: bool = false): bool
   return true
 enddef
 
-def MenuPosition(menu: dict<any>, id: number, at: number)
+def BuildMenuTitle(menu: dict<any>, at: number): string
   var count = len(menu.rows)
   var counter = count == 0 ? '0' : printf('%d/%d', at, count)
   # The action offered by a title button can depend on the selected row.
   # Update it on keyboard and wheel navigation as well as on a full render.
   var hints = has_key(menu, 'Hints') ? menu.Hints(menu, at) : menu.hints
-  var title = MenuTitle(menu, menu.name, menu.width, counter, hints, get(menu, 'prompt', ''))
-  popup_setoptions(id, {title: title})
+  return MenuTitle(menu, menu.name, menu.width, counter, hints, get(menu, 'prompt', ''))
+enddef
+
+def MenuPosition(menu: dict<any>, id: number, at: number)
+  popup_setoptions(id, {title: BuildMenuTitle(menu, at)})
 enddef
 
 # Exclude the cursor row so PopupSelected remains readable with any
@@ -500,14 +506,25 @@ enddef
 # cursor and viewport after reflowing the list, even at the very last item.
 export def MenuRows(id: number, rows: list<any>, current: number, height: number)
   popup_settext(id, rows)
-  var first = 1 + First(current - 1, len(rows), height, -1)
-  win_execute(id, printf("call winrestview({'lnum': %d, 'col': 0, 'topline': %d})", current, first))
+  var count = len(rows)
+  if count <= 0
+    return
+  endif
+  var safe_cur = max([1, min([count, current])])
+  var first = max([1, min([count, 1 + First(safe_cur - 1, count, height, -1)])])
+  # Vim 9.2 -es ignores winrestview({topline}) when lnum > topline; anchor
+  # topline with lnum == topline first, then place the cursor without :normal!
+  # (which would otherwise feed keys into an active popup filter).
+  win_execute(id, [
+    printf("call winrestview({'lnum': %d, 'col': 0, 'topline': %d})", first, first),
+    printf('call cursor(%d, 1)', safe_cur),
+  ])
 enddef
 
 export def MenuList(menu: dict<any>, id: number, rows: list<any>, current: number, height: number)
-  var size = MenuFrame(id, menu.width, height, len(rows), !empty(menu.rows))
+  var title = BuildMenuTitle(menu, current)
+  var size = MenuFrame(id, menu.width, height, len(rows), !empty(menu.rows), false, title)
   MenuRows(id, rows, current, size)
-  MenuPosition(menu, id, current)
 enddef
 
 # A short, scrollable reference in the same popup. No secondary window can

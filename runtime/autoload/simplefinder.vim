@@ -117,6 +117,12 @@ var s_remote_preview_epoch: number = 0
 # ─────────────────── Recent files ───────────────────
 
 var s_recent_files: list<string> = []
+if exists('g:_simplefinder_pending_recent')
+  if type(g:_simplefinder_pending_recent) == v:t_list
+    s_recent_files = filter(copy(g:_simplefinder_pending_recent), (_, v) => type(v) == v:t_string)
+  endif
+  unlet g:_simplefinder_pending_recent
+endif
 
 # ─────────────────── Logging ───────────────────
 

@@ -39,6 +39,10 @@ const MAX_CACHED_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_HIGHLIGHT_SPANS: usize = 100_000;
 const MAX_SYMBOLS: usize = 100_000;
 const MAX_FOLDS: usize = 50_000;
+/// Bound pathological parses and queries so a single minified/malformed buffer
+/// cannot hang the synchronous Tree-sitter worker indefinitely.
+const MAX_PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_QUERY_MATCH_LIMIT: u32 = 10_000;
 const LINE_INDEX_STRIDE: usize = 256;
 /// Ancestors reported for one `scope` request. Deep enough for any real nesting
 /// and shallow enough that a pathological tree cannot make an interactive
@@ -552,6 +556,7 @@ struct BufCache {
     /// rather than the separator before an unterminated empty line.
     eol: bool,
     line_index: SparseLineIndex,
+    last_used: u64,
 }
 
 /// Sparse mapping from 1-based line numbers to byte offsets.
@@ -599,6 +604,7 @@ struct Server {
     incremental_parses: u64,
     unchanged_syncs: u64,
     cache_evictions: u64,
+    lru_clock: u64,
 }
 
 /// Line-range replacement payload for `edit_lines`.
@@ -728,6 +734,7 @@ impl Server {
             incremental_parses: 0,
             unchanged_syncs: 0,
             cache_evictions: 0,
+            lru_clock: 0,
         }
     }
 
@@ -885,11 +892,9 @@ impl Server {
     ) -> Result<&mut tree_sitter::Parser> {
         use std::collections::hash_map::Entry;
         Ok(match self.parsers.entry(lang.to_string()) {
-            Entry::Occupied(e) => {
-                let p = e.into_mut();
-                p.set_language(&language)?;
-                p
-            }
+            // Each parser entry is keyed exclusively by `lang`, so its
+            // language is already configured and needs no redundant reset.
+            Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(v) => {
                 let mut p = tree_sitter::Parser::new();
                 p.set_language(&language)?;
@@ -962,9 +967,21 @@ impl Server {
     ) -> Result<ParseMode> {
         let language = self.queries[lang].language.clone();
         let p = self.parser_for(lang, language)?;
+        let deadline = std::time::Instant::now() + MAX_PARSE_TIMEOUT;
+        let mut progress = |_state: &tree_sitter::ParseState| {
+            if std::time::Instant::now() >= deadline {
+                ops::ControlFlow::Break(())
+            } else {
+                ops::ControlFlow::Continue(())
+            }
+        };
         let tree = p
-            .parse(&text, prior.as_ref().map(|(tree, _)| tree))
-            .ok_or_else(|| anyhow!("parse failed"))?;
+            .parse_with_options(
+                &mut |byte, _| text.as_bytes().get(byte..).unwrap_or(&[]),
+                prior.as_ref().map(|(tree, _)| tree),
+                Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
+            )
+            .ok_or_else(|| anyhow!("parse failed or timed out"))?;
         let (mode, line_index) = if let Some((_, index)) = prior {
             self.incremental_parses += 1;
             (ParseMode::Incremental, index)
@@ -974,6 +991,8 @@ impl Server {
         };
         let (injections, injected_ranges) = self.parse_injections(lang, &tree, &text)?;
         self.reserve_cache_capacity(buf, text.len());
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let stamp = self.lru_clock;
         self.cache.insert(
             buf,
             BufCache {
@@ -985,6 +1004,7 @@ impl Server {
                 revision,
                 eol,
                 line_index,
+                last_used: stamp,
             },
         );
         Ok(mode)
@@ -1114,9 +1134,10 @@ impl Server {
             }
             let Some(victim) = self
                 .cache
-                .keys()
-                .copied()
-                .find(|buffer| *buffer != current_buf)
+                .iter()
+                .filter(|(buffer, _)| **buffer != current_buf)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(buffer, _)| *buffer)
             else {
                 break;
             };
@@ -1945,6 +1966,7 @@ fn run_highlight_cached(
     let mut seen = HashMap::<(u32, u32, u32, u32), (usize, u8)>::new();
     'passes: for (query, pass_root, injected) in passes {
         let mut cursor = tree_sitter::QueryCursor::new();
+        cursor.set_match_limit(MAX_QUERY_MATCH_LIMIT);
         if let Some(bytes) = &byte_range {
             let b_range = expand_range_for_multiline_token(pass_root, bytes.clone());
             cursor.set_byte_range(b_range);
@@ -2045,6 +2067,7 @@ fn run_symbols_cached_filtered(
     let root = cache.tree.root_node();
     let query = &server.queries.get(&cache.lang).unwrap().sym_query;
     let mut cursor = tree_sitter::QueryCursor::new();
+    cursor.set_match_limit(MAX_QUERY_MATCH_LIMIT);
 
     if let Some((ls, le)) = lrange {
         let b_range = line_range_from_index(&cache.line_index, &cache.text, ls, le);
@@ -2797,6 +2820,24 @@ fn foldable_kinds(lang: &str) -> &'static [&'static str] {
             "do",
             "case",
         ],
+        "lua" => &[
+            "function_declaration",
+            "function_definition",
+            "if_statement",
+            "for_statement",
+            "while_statement",
+            "repeat_statement",
+            "do_statement",
+            "table_constructor",
+        ],
+        "html" => &["element", "script_element", "style_element"],
+        "css" => &[
+            "rule_set",
+            "media_statement",
+            "keyframes_statement",
+            "supports_statement",
+        ],
+        "markdown" => &["section", "fenced_code_block", "list", "block_quote"],
         _ => &[],
     }
 }
@@ -3075,6 +3116,7 @@ fn inspect_cached(
     let mut captures: Vec<InspectCapture> = Vec::new();
     for (query, pass_root, injected_lang) in passes {
         let mut cursor = tree_sitter::QueryCursor::new();
+        cursor.set_match_limit(MAX_QUERY_MATCH_LIMIT);
         cursor.set_byte_range(offset..offset.saturating_add(1));
         let mut it = cursor.captures(query, pass_root, bytes);
         while let Some((m, cap_ix)) = it.next() {

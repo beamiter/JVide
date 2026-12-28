@@ -30,6 +30,8 @@ simpletreesitter = { path = "crates/simpletreesitter" }
 # Isolate service panics and preserve per-request error recovery in SimpleTree.
 panic = "unwind"
 strip = true
+lto = "thin"
+codegen-units = 4
 
 [profile.dev]
 debug = 0

@@ -6,7 +6,8 @@ import './task_results.vim' as Results
 # Runners are user-owned per-root argv lists, never executable strings read
 # from a checkout. Prefer the language of the source in polyglot projects.
 const EXTENSIONS = {
-  pytest: ['py'], go: ['go'], cargo: ['rs'],
+  pytest: ['py'], unittest: ['py'], go: ['go'], cargo: ['rs'], nextest: ['rs'],
+  ctest: ['c', 'cc', 'cpp', 'cxx', 'h', 'hpp'], julia: ['jl'],
   jest: ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts'],
   vitest: ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts'],
 }
@@ -15,10 +16,16 @@ const EXTENSIONS = {
 # checkout for commands or write a configuration file on its behalf.
 const PRESETS = {
   pytest: ['python3', '-m', 'pytest', '-q'],
-  go: ['go', 'test'], cargo: ['cargo', 'test'],
+  unittest: ['python3', '-m', 'unittest'],
+  go: ['go', 'test'],
+  cargo: ['cargo', 'test'],
+  nextest: ['cargo', 'nextest', 'run'],
+  ctest: ['ctest', '--output-on-failure'],
+  julia: ['julia', '--project=.', '-e', 'using Pkg; Pkg.test()'],
   jest: ['./node_modules/.bin/jest', '--runInBand'],
   vitest: ['./node_modules/.bin/vitest', 'run'],
 }
+const PRESET_ORDER = ['cargo', 'go', 'jest', 'pytest', 'vitest', 'nextest', 'unittest', 'ctest', 'julia']
 var sessions: dict<string> = {}
 
 export def Active(): bool
@@ -32,7 +39,7 @@ enddef
 export def Choices(): list<dict<any>>
   var result: list<dict<any>> = []
   var ext = expand('%:e')
-  for [i, name] in items(sort(keys(PRESETS)))
+  for [i, name] in items(PRESET_ORDER)
     add(result, {name: name, matches: index(EXTENSIONS[name], ext) >= 0,
       display: printf(' %d.  %-8s  %s', i + 1, name, join(PRESETS[name]))})
   endfor
@@ -202,11 +209,18 @@ export def Index(root: string, records: list<dict<any>>, preview: bool = false):
       runs[test.label] = record.id
     endif
   endfor
+  if empty(phases) && empty(runs)
+    var base_phase = empty(runner) ? 'setup' : ''
+    return {runner: runner, revision: indexes[buf].revision, plain: true,
+      items: mapnew(indexes[buf].items, (_, item) => ({
+        lnum: item.lnum, label: item.label, phase: base_phase, run_id: 0,
+      }))}
+  endif
   return {runner: runner, revision: indexes[buf].revision,
-    items: mapnew(indexes[buf].items, (_, item) => {
-      return {lnum: item.lnum, label: item.label, phase: empty(runner) ? 'setup' : get(phases, item.label, ''),
-        run_id: get(runs, item.label, 0)}
-    })}
+    items: mapnew(indexes[buf].items, (_, item) => ({
+      lnum: item.lnum, label: item.label, phase: empty(runner) ? 'setup' : get(phases, item.label, ''),
+      run_id: get(runs, item.label, 0),
+    }))}
 enddef
 
 def Indexed(root: string, runner: string, argv: list<any>, row: dict<any>): bool

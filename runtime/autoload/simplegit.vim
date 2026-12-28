@@ -86,6 +86,9 @@ const PROP_TYPE = 'simplegit_line_blame'
 const SIGN_GROUP = 'simplegit'
 const STATUS_BUF = 'simplegit://status'
 const COMMIT_BUF = 'simplegit://commit'
+const BRANCHES_BUF = 'simplegit://branches'
+const STASH_BUF = 'simplegit://stash'
+const WORKTREES_BUF = 'simplegit://worktrees'
 const CAP_REPOSITORY_FILE_OPS = 'repository_file_ops'
 const CAP_BRANCH_SUMMARY = 'branch_summary'
 const CAP_BLAME_LINE = 'blame_line'
@@ -93,6 +96,9 @@ const CAP_HUNK_RANGE = 'hunk_range'
 const CAP_REPO_WATCH = 'repo_watch'
 const CAP_REF_COMPARE = 'ref_compare'
 const CAP_CHANGED_SEARCH = 'changed_search'
+const CAP_BRANCH_OPS = 'branch_ops'
+const CAP_STASH = 'stash'
+const CAP_WORKTREES = 'worktrees'
 const CAP_REMOTE_EXEC = 'remote_exec'
 # How SimpleRemote names a file that lives in a remote workspace, and how this
 # plugin spells every path it hands around for one: `remote:///abs/path`.  A
@@ -382,7 +388,7 @@ enddef
 
 # Requests whose `path` is a repository directory rather than a file in one.
 const DIR_REQUEST_TYPES = ['status', 'branch', 'watch', 'file_op', 'commit',
-  'commit_message']
+  'commit_message', 'branches', 'branch_op', 'stash_list', 'stash_op', 'worktrees']
 
 # Attach the workspace transport to a request whose path is remote: the exec
 # prefix, the directory git runs in (the daemon must not guess it from the
@@ -709,6 +715,16 @@ def OnDaemonEvent(ev: dict<any>)
     OnCommit(ctx, ev)
   elseif ev.type ==# 'commit_message'
     OnCommitMessage(ctx, ev)
+  elseif ev.type ==# 'branches'
+    OnBranches(ctx, ev)
+  elseif ev.type ==# 'branch_op_result'
+    OnBranchOp(ctx, ev)
+  elseif ev.type ==# 'stash_list'
+    OnStashList(ctx, ev)
+  elseif ev.type ==# 'stash_op_result'
+    OnStashOp(ctx, ev)
+  elseif ev.type ==# 'worktrees'
+    OnWorktrees(ctx, ev)
   endif
 enddef
 
@@ -4346,6 +4362,324 @@ export def Status()
 enddef
 
 # =============================================================
+# Branch, Stash & Worktree workflows
+# =============================================================
+
+def RefreshBranchesView(dir: string)
+  var ctx: dict<any> = {kind: 'branches', interactive: true, dir: dir,
+    requires_capability: CAP_BRANCH_OPS}
+  if !Dispatch({type: 'branches', path: dir}, ctx)
+    Warn('daemon unavailable; run :JVideBuild')
+  endif
+enddef
+
+export def Branches(target: string = '')
+  var dir = CommitRepoDir()
+  var branch_name = trim(target)
+  if branch_name !=# ''
+    var ctx: dict<any> = {kind: 'branch_op_result', interactive: true, dir: dir,
+      requires_capability: CAP_BRANCH_OPS, refresh_branches: false}
+    if !Dispatch({type: 'branch_op', path: dir, op: 'switch', name: branch_name, force: false}, ctx)
+      Warn('daemon unavailable; run :JVideBuild')
+    endif
+    return
+  endif
+  RefreshBranchesView(dir)
+enddef
+
+def BranchAction(op: string, force: bool = false)
+  var dir = get(b:, 'simplegit_dir', getcwd())
+  var names = get(b:, 'simplegit_branches', [])
+  var lnum = line('.')
+  var name = ''
+  if op ==# 'create'
+    name = trim(input('New branch name: '))
+    if name ==# ''
+      return
+    endif
+  else
+    if lnum < 1 || lnum > len(names) || names[lnum - 1] ==# ''
+      return
+    endif
+    name = names[lnum - 1]
+    if op ==# 'delete'
+      var prompt = (force ? 'Force delete branch ' : 'Delete branch ') .. name .. '?'
+      if confirm(prompt, "&No\n&Yes", 1) != 2
+        return
+      endif
+    endif
+  endif
+  var ctx: dict<any> = {kind: 'branch_op_result', interactive: true, dir: dir,
+    requires_capability: CAP_BRANCH_OPS, refresh_branches: true}
+  if !Dispatch({type: 'branch_op', path: dir, op: op, name: name, force: force}, ctx)
+    Warn('daemon unavailable')
+  endif
+enddef
+
+def OnBranches(ctx: dict<any>, ev: dict<any>)
+  var branches = get(ev, 'branches', [])
+  if type(branches) != v:t_list
+    Warn('invalid branch list from daemon')
+    return
+  endif
+  var dir = get(ctx, 'dir', getcwd())
+  var display: list<string> = [
+    '# Branches (' .. dir .. ')  <CR>:switch  c:create  d:delete  D:force-delete  R:refresh  q:close',
+  ]
+  var names: list<string> = ['']
+  var current_line = 2
+  for entry in branches
+    if type(entry) != v:t_dict
+      continue
+    endif
+    var bname = string(get(entry, 'name', ''))
+    var cur = !empty(get(entry, 'current', false))
+    var hash = ShortSha(string(get(entry, 'hash', '')))
+    var upstream = string(get(entry, 'upstream', ''))
+    var subject = string(get(entry, 'subject', ''))
+    var line = printf('%s %-28s %s%s  %s', cur ? '*' : ' ', bname, hash,
+      upstream !=# '' ? ' [' .. upstream .. ']' : '', subject)
+    add(display, line)
+    add(names, bname)
+    if cur
+      current_line = len(display)
+    endif
+  endfor
+  if len(display) == 1
+    add(display, '  (no local branches)')
+    add(names, '')
+  endif
+  var height = min([max([6, len(display) + 1]), 18])
+  OpenScratch(BRANCHES_BUF, height)
+  setline(1, display)
+  setlocal nomodifiable nowrap
+  b:simplegit_dir = dir
+  b:simplegit_branches = names
+  syntax match SimpleGitStatusBranch /^\*.*/
+  nnoremap <silent><buffer> <CR> <ScriptCmd>BranchAction('switch')<CR>
+  nnoremap <silent><buffer> c <ScriptCmd>BranchAction('create')<CR>
+  nnoremap <silent><buffer> d <ScriptCmd>BranchAction('delete', false)<CR>
+  nnoremap <silent><buffer> D <ScriptCmd>BranchAction('delete', true)<CR>
+  nnoremap <silent><buffer> R <ScriptCmd>RefreshBranchesView(get(b:, 'simplegit_dir', getcwd()))<CR>
+  nnoremap <silent><buffer> q <Cmd>close<CR>
+  execute ':' .. min([current_line, line('$')])
+enddef
+
+def OnBranchOp(ctx: dict<any>, ev: dict<any>)
+  var ok = !empty(get(ev, 'ok', false))
+  var op = string(get(ev, 'op', ''))
+  var name = string(get(ev, 'name', ''))
+  var msg = string(get(ev, 'message', ''))
+  if !ok
+    Warn(printf('branch %s %s failed: %s', op, name, msg))
+    return
+  endif
+  InvalidateBranches()
+  RefreshVisibleGitState()
+  silent! checktime
+  echom printf('[SimpleGit] branch %s %s%s', op, name, msg !=# '' ? ' — ' .. msg : '')
+  if get(ctx, 'refresh_branches', false)
+    var buf = ScratchBufnr(BRANCHES_BUF)
+    if buf > 0 && bufexists(buf) && !empty(win_findbuf(buf))
+      RefreshBranchesView(get(ctx, 'dir', getcwd()))
+    endif
+  endif
+enddef
+
+def RefreshStashView(dir: string)
+  var ctx: dict<any> = {kind: 'stash_list', interactive: true, dir: dir,
+    requires_capability: CAP_STASH}
+  if !Dispatch({type: 'stash_list', path: dir}, ctx)
+    Warn('daemon unavailable; run :JVideBuild')
+  endif
+enddef
+
+export def Stash(args: string = '')
+  var dir = CommitRepoDir()
+  var trimmed = trim(args)
+  if trimmed ==# '' || trimmed ==# 'list'
+    RefreshStashView(dir)
+    return
+  endif
+  var space = stridx(trimmed, ' ')
+  var op = space >= 0 ? strpart(trimmed, 0, space) : trimmed
+  var rest = space >= 0 ? trim(strpart(trimmed, space + 1)) : ''
+  if index(['push', 'pop', 'apply', 'drop'], op) < 0
+    Warn('usage: :SimpleGitStash [list | push [msg] | pop [ref] | apply [ref] | drop [ref]]')
+    return
+  endif
+  var req: dict<any> = {type: 'stash_op', path: dir, op: op}
+  if op ==# 'push'
+    if rest !=# ''
+      req.message = rest
+    endif
+  elseif rest !=# ''
+    req.target_ref = rest
+  endif
+  var ctx: dict<any> = {kind: 'stash_op_result', interactive: true, dir: dir,
+    requires_capability: CAP_STASH, refresh_stash: false}
+  if !Dispatch(req, ctx)
+    Warn('daemon unavailable; run :JVideBuild')
+  endif
+enddef
+
+def StashAction(op: string)
+  var dir = get(b:, 'simplegit_dir', getcwd())
+  var refs = get(b:, 'simplegit_stashes', [])
+  var lnum = line('.')
+  var req: dict<any> = {type: 'stash_op', path: dir, op: op}
+  if op ==# 'push'
+    var msg = trim(input('Stash message (optional): '))
+    if msg !=# ''
+      req.message = msg
+    endif
+  else
+    if lnum < 1 || lnum > len(refs) || refs[lnum - 1] ==# ''
+      return
+    endif
+    var ref = refs[lnum - 1]
+    if op ==# 'drop' && confirm('Drop ' .. ref .. '?', "&No\n&Yes", 1) != 2
+      return
+    endif
+    req.target_ref = ref
+  endif
+  var ctx: dict<any> = {kind: 'stash_op_result', interactive: true, dir: dir,
+    requires_capability: CAP_STASH, refresh_stash: true}
+  if !Dispatch(req, ctx)
+    Warn('daemon unavailable')
+  endif
+enddef
+
+def OnStashList(ctx: dict<any>, ev: dict<any>)
+  var entries = get(ev, 'entries', [])
+  if type(entries) != v:t_list
+    Warn('invalid stash list from daemon')
+    return
+  endif
+  var dir = get(ctx, 'dir', getcwd())
+  var display: list<string> = [
+    '# Stashes (' .. dir .. ')  <CR>/a:apply  p:pop  d:drop  s:push  R:refresh  q:close',
+  ]
+  var refs: list<string> = ['']
+  for entry in entries
+    if type(entry) != v:t_dict
+      continue
+    endif
+    var ref = string(get(entry, 'ref', ''))
+    var hash = ShortSha(string(get(entry, 'hash', '')))
+    var date = string(get(entry, 'date', ''))
+    var subject = string(get(entry, 'subject', ''))
+    add(display, printf('  %-12s %s  %s  %s', ref, hash, date, subject))
+    add(refs, ref)
+  endfor
+  if len(display) == 1
+    add(display, '  (stash is empty)')
+    add(refs, '')
+  endif
+  var height = min([max([6, len(display) + 1]), 16])
+  OpenScratch(STASH_BUF, height)
+  setline(1, display)
+  setlocal nomodifiable nowrap
+  b:simplegit_dir = dir
+  b:simplegit_stashes = refs
+  nnoremap <silent><buffer> <CR> <ScriptCmd>StashAction('apply')<CR>
+  nnoremap <silent><buffer> a <ScriptCmd>StashAction('apply')<CR>
+  nnoremap <silent><buffer> p <ScriptCmd>StashAction('pop')<CR>
+  nnoremap <silent><buffer> d <ScriptCmd>StashAction('drop')<CR>
+  nnoremap <silent><buffer> s <ScriptCmd>StashAction('push')<CR>
+  nnoremap <silent><buffer> R <ScriptCmd>RefreshStashView(get(b:, 'simplegit_dir', getcwd()))<CR>
+  nnoremap <silent><buffer> q <Cmd>close<CR>
+  execute ':' .. min([2, line('$')])
+enddef
+
+def OnStashOp(ctx: dict<any>, ev: dict<any>)
+  var ok = !empty(get(ev, 'ok', false))
+  var op = string(get(ev, 'op', ''))
+  var msg = string(get(ev, 'message', ''))
+  if !ok
+    Warn(printf('stash %s failed: %s', op, msg))
+    return
+  endif
+  RefreshVisibleGitState()
+  silent! checktime
+  echom printf('[SimpleGit] stash %s%s', op, msg !=# '' ? ' — ' .. msg : '')
+  if get(ctx, 'refresh_stash', false)
+    var buf = ScratchBufnr(STASH_BUF)
+    if buf > 0 && bufexists(buf) && !empty(win_findbuf(buf))
+      RefreshStashView(get(ctx, 'dir', getcwd()))
+    endif
+  endif
+enddef
+
+def RefreshWorktreesView(dir: string)
+  var ctx: dict<any> = {kind: 'worktrees', interactive: true, dir: dir,
+    requires_capability: CAP_WORKTREES}
+  if !Dispatch({type: 'worktrees', path: dir}, ctx)
+    Warn('daemon unavailable; run :JVideBuild')
+  endif
+enddef
+
+export def Worktrees()
+  RefreshWorktreesView(CommitRepoDir())
+enddef
+
+def WorktreeSwitch()
+  var paths = get(b:, 'simplegit_worktrees', [])
+  var lnum = line('.')
+  if lnum < 1 || lnum > len(paths) || paths[lnum - 1] ==# ''
+    return
+  endif
+  var target = paths[lnum - 1]
+  if !isdirectory(target)
+    Warn('worktree directory not accessible locally: ' .. target)
+    return
+  endif
+  close
+  execute 'tcd ' .. fnameescape(target)
+  echom '[SimpleGit] switched tab cwd to worktree: ' .. target
+enddef
+
+def OnWorktrees(ctx: dict<any>, ev: dict<any>)
+  var worktrees = get(ev, 'worktrees', [])
+  if type(worktrees) != v:t_list
+    Warn('invalid worktree list from daemon')
+    return
+  endif
+  var dir = get(ctx, 'dir', getcwd())
+  var display: list<string> = [
+    '# Worktrees (' .. dir .. ')  <CR>:tcd  R:refresh  q:close',
+  ]
+  var paths: list<string> = ['']
+  for entry in worktrees
+    if type(entry) != v:t_dict
+      continue
+    endif
+    var wpath = string(get(entry, 'path', ''))
+    var branch = string(get(entry, 'branch', ''))
+    var head = ShortSha(string(get(entry, 'head', '')))
+    var tag = !empty(get(entry, 'bare', false)) ? '(bare)'
+      : !empty(get(entry, 'detached', false)) ? '(detached ' .. head .. ')'
+      : branch .. ' ' .. head
+    add(display, printf('  %-44s  %s', wpath, tag))
+    add(paths, wpath)
+  endfor
+  if len(display) == 1
+    add(display, '  (no worktrees found)')
+    add(paths, '')
+  endif
+  var height = min([max([6, len(display) + 1]), 16])
+  OpenScratch(WORKTREES_BUF, height)
+  setline(1, display)
+  setlocal nomodifiable nowrap
+  b:simplegit_dir = dir
+  b:simplegit_worktrees = paths
+  nnoremap <silent><buffer> <CR> <ScriptCmd>WorktreeSwitch()<CR>
+  nnoremap <silent><buffer> R <ScriptCmd>RefreshWorktreesView(get(b:, 'simplegit_dir', getcwd()))<CR>
+  nnoremap <silent><buffer> q <Cmd>close<CR>
+  execute ':' .. min([2, line('$')])
+enddef
+
+# =============================================================
 # Statusline API (public, stable)
 #
 # The gitsigns `b:gitsigns_status_dict` / FugitiveStatusline() equivalent: a
@@ -4955,6 +5289,12 @@ export def Health()
         .. (!s_daemon_ready ? 'unknown (handshake pending)'
           : simplegit#core#HasCap(CAP_BRANCH_SUMMARY) ? 'supported'
           : 'unavailable (run :JVideBuild)')
+  echo '  branch/stash/wt:'
+        .. (!s_daemon_ready ? ' unknown (handshake pending)'
+          : printf(' branches=%s stash=%s worktrees=%s',
+              simplegit#core#HasCap(CAP_BRANCH_OPS) ? 'yes' : 'no',
+              simplegit#core#HasCap(CAP_STASH) ? 'yes' : 'no',
+              simplegit#core#HasCap(CAP_WORKTREES) ? 'yes' : 'no'))
   echo '  hunk ranges:    '
         .. (!s_daemon_ready ? 'unknown (handshake pending)'
           : simplegit#core#HasCap(CAP_HUNK_RANGE) ? 'supported'

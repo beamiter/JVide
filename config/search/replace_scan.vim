@@ -53,24 +53,98 @@ def File(s: dict<any>, path: string, info: dict<any>): dict<any>
   return {path: path, buf: buf, tick: get(info, 'changedtick', -1), size: size, mtime: getftime(path)}
 enddef
 
-def Add(s: dict<any>, file: dict<any>, lnum: number, before: string)
-  var pos = stridx(before, s.needle)
-  if pos < 0
-    return
+# Build a safe Vim regex pattern for regex / case-insensitive / whole-word
+# project replacements. Captures use \1..\9 (and $1..$9 in replacement), never
+# Vim's \= expression evaluation.
+def SafeRegexReplacement(text: string): string
+  # Escape backslashes, & and ~ first, then restore $1..$9 and \1..\9 backrefs.
+  var out = ''
+  var i = 0
+  var n = strlen(text)
+  while i < n
+    var ch = text[i]
+    if ch ==# '$' && i + 1 < n && text[i + 1] =~# '[0-9]'
+      out ..= (text[i + 1] ==# '0' ? '&' : '\' .. text[i + 1])
+      i += 2
+    elseif ch ==# '\' && i + 1 < n && text[i + 1] =~# '[1-9]'
+      out ..= '\' .. text[i + 1]
+      i += 2
+    elseif ch ==# '\' || ch ==# '&' || ch ==# '~'
+      out ..= '\' .. ch
+      i += 1
+    else
+      out ..= ch
+      i += 1
+    endif
+  endwhile
+  return out
+enddef
+
+def BuildVimPattern(s: dict<any>): string
+  var prefix = s.ignore_case ? '\c' : '\C'
+  var body = s.regex ? '\v' .. s.needle : '\V' .. escape(s.needle, '\')
+  if s.word
+    return prefix .. (s.regex ? '\v<(' .. s.needle .. ')>' : '\<' .. body .. '\>')
   endif
-  # Measure expansion before allocating any replacement strings. Never feed
-  # replacement text to :substitute, where \=, &, ~ and backrefs have meaning.
+  return prefix .. body
+enddef
+
+def Add(s: dict<any>, file: dict<any>, lnum: number, before: string)
   if strlen(before) >= LINE_BYTES || before =~# '[\r\n]'
     s.skipped += 1
     return
   endif
-  var hits = count(before, s.needle)
-  var bytes = strlen(before) + hits * (strlen(s.replacement) - strlen(s.needle))
-  if bytes >= LINE_BYTES
-    s.skipped += 1
-    return
+  var after = ''
+  var hits = 0
+  var first = -1
+  if !s.regex && !s.ignore_case && !s.word
+    var pos = stridx(before, s.needle)
+    if pos < 0
+      return
+    endif
+    # Measure expansion before allocating any replacement strings. Never feed
+    # replacement text to :substitute, where \=, &, ~ and backrefs have meaning.
+    hits = count(before, s.needle)
+    var bytes = strlen(before) + hits * (strlen(s.replacement) - strlen(s.needle))
+    if bytes >= LINE_BYTES
+      s.skipped += 1
+      return
+    endif
+    var parts: list<string> = []
+    var start = 0
+    first = pos
+    while pos >= 0
+      add(parts, strpart(before, start, pos - start))
+      start = pos + strlen(s.needle)
+      pos = stridx(before, s.needle, start)
+    endwhile
+    add(parts, strpart(before, start))
+    after = join(parts, s.replacement)
+  else
+    var pat = s.vim_pattern
+    first = match(before, pat)
+    if first < 0
+      return
+    endif
+    var pos = first
+    while pos >= 0
+      hits += 1
+      var end_pos = matchend(before, pat, pos)
+      if end_pos <= pos
+        break
+      endif
+      pos = match(before, pat, end_pos)
+    endwhile
+    var repl = s.regex ? s.safe_repl : escape(s.replacement, '\&~')
+    after = substitute(before, pat, repl, 'g')
+    if after ==# before || strlen(after) >= LINE_BYTES
+      if strlen(after) >= LINE_BYTES
+        s.skipped += 1
+      endif
+      return
+    endif
   endif
-  s.preview += strlen(before) + bytes
+  s.preview += strlen(before) + strlen(after)
   if len(s.rows) >= 1000 || s.preview > PREVIEW_BYTES
     Finish(s, 'limited', '预览达到行数或大小上限')
     return
@@ -83,16 +157,7 @@ def Add(s: dict<any>, file: dict<any>, lnum: number, before: string)
       return
     endif
   endif
-  var parts: list<string> = []
-  var start = 0
-  var first = pos
-  while pos >= 0
-    add(parts, strpart(before, start, pos - start))
-    start = pos + strlen(s.needle)
-    pos = stridx(before, s.needle, start)
-  endwhile
-  add(parts, strpart(before, start))
-  add(s.rows, extend(copy(file), {lnum: lnum, before: before, after: join(parts, s.replacement),
+  add(s.rows, extend(copy(file), {lnum: lnum, before: before, after: after,
     count: hits, col: first + 1}))
 enddef
 
@@ -191,8 +256,18 @@ def Complete(s: dict<any>, code: any = v:null)
 enddef
 
 def Disk(s: dict<any>)
-  var argv = ['rg', '--no-config', '--json', '--hidden', '--fixed-strings', '--case-sensitive',
+  var argv = ['rg', '--no-config', '--json', '--hidden',
+    s.ignore_case ? '--ignore-case' : '--case-sensitive',
     '--encoding', 'none', '--max-filesize', string(s.maxfile - 1)]
+  if !s.regex
+    add(argv, '--fixed-strings')
+  endif
+  if s.word
+    add(argv, '--word-regexp')
+  endif
+  if !empty(s.glob)
+    extend(argv, ['--glob', s.glob])
+  endif
   for dir in ['.git', '.hg', '.svn', 'node_modules', 'target']
     extend(argv, ['--glob', '!**/' .. dir .. '/**'])
   endfor
@@ -256,10 +331,18 @@ def Memory(s: dict<any>)
   s.step = timer_start(1, (_) => Memory(s))
 enddef
 
-def g:VimrcScanReplacements(root: string, needle: string, replacement: string, Done: func)
+def g:VimrcScanReplacements(root: string, needle: string, replacement: string, Done: func,
+    options: dict<any> = {})
   g:VimrcStopReplaceScan()
+  var is_regex = !!get(options, 'regex', false)
+  var ignore_case = !!get(options, 'ignore_case', false)
+  var whole_word = !!get(options, 'word', false)
+  var raw_glob: any = get(options, 'glob', '')
+  var glob_filter = type(raw_glob) == v:t_string ? trim(raw_glob) : ''
   var s: dict<any> = {
     root: root, prefix: root .. '/', needle: needle, replacement: replacement, Done: Done,
+    regex: is_regex, ignore_case: ignore_case, word: whole_word, glob: glob_filter,
+    vim_pattern: '', safe_repl: '',
     timer: -1, step: -1, job: v:null, pending: '', stderr: '', exit: v:null, closed: false,
     preview: 0, output: 0, load: 0, skipped: 0, buffers: {}, dirty: [], files: {}, next: 1,
     rows: [], file: {}, begin: 0,
@@ -267,9 +350,13 @@ def g:VimrcScanReplacements(root: string, needle: string, replacement: string, D
   active = s
   var threshold: any = get(g:, 'vimrc_large_file_bytes', 0)
   s.maxfile = type(threshold) == v:t_number && threshold > 0 ? min([threshold, FILE_BYTES]) : FILE_BYTES
-  if empty(needle) || needle =~# '[\r\n]' || replacement =~# '[\r\n]' || needle ==# replacement
+  if empty(needle) || needle =~# '[\r\n]' || replacement =~# '[\r\n]'
+      || (!is_regex && !ignore_case && needle ==# replacement)
       || strlen(needle) >= LINE_BYTES || strlen(replacement) >= LINE_BYTES
     Finish(s, 'failed', '请输入不同的单行搜索词和替换内容')
+    return
+  elseif !empty(glob_filter) && (glob_filter[0] ==# '-' || glob_filter =~# '[[:cntrl:]]' || strlen(glob_filter) > 512)
+    Finish(s, 'failed', '路径 glob 过滤格式无效')
     return
   elseif root !~# '^/' || root =~# '/$' || !isdirectory(root) || resolve(root) !=# root
     Finish(s, 'failed', '项目目录无效')
@@ -278,12 +365,27 @@ def g:VimrcScanReplacements(root: string, needle: string, replacement: string, D
     Finish(s, 'failed', '项目替换需要 ripgrep、+job、+channel 和 +timers')
     return
   endif
+  if is_regex || ignore_case || whole_word
+    s.vim_pattern = BuildVimPattern(s)
+    if is_regex
+      s.safe_repl = SafeRegexReplacement(replacement)
+      try
+        match('', s.vim_pattern)
+      catch
+        Finish(s, 'failed', '正则表达式无效')
+        return
+      endtry
+    endif
+  endif
   for info in getbufinfo({bufloaded: 1})
     if stridx(info.name, s.prefix) != 0
       continue
     endif
     s.buffers[info.name] = info
-    if info.changed && strpart(info.name, strlen(s.prefix)) !~# '\(^\|/\)\(\.git\|\.hg\|\.svn\|node_modules\|target\)/'
+    var rel = strpart(info.name, strlen(s.prefix))
+    if info.changed && rel !~# '\(^\|/\)\(\.git\|\.hg\|\.svn\|node_modules\|target\)/'
+        && (empty(glob_filter) || rel =~# glob2regpat(glob_filter)
+          || fnamemodify(rel, ':t') =~# glob2regpat(glob_filter))
       var file = File(s, info.name, info)
       if !empty(file)
         add(s.dirty, file)

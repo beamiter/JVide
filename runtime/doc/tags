@@ -12,6 +12,8 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :JVideColorRefresh	jvide.txt	/*:JVideColorRefresh*
 :JVideColorToggle	jvide.txt	/*:JVideColorToggle*
 :JVideCopyLocation	jvide.txt	/*:JVideCopyLocation*
+:JVideDaemonRestart	jvide.txt	/*:JVideDaemonRestart*
+:JVideDaemonStatus	jvide.txt	/*:JVideDaemonStatus*
 :JVideDebug	jvide.txt	/*:JVideDebug*
 :JVideFile	jvide.txt	/*:JVideFile*
 :JVideFollowTheme	jvide.txt	/*:JVideFollowTheme*
@@ -179,6 +181,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleFinderWindows	simplefinder.txt	/*:SimpleFinderWindows*
 :SimpleGitBlame	simplegit.txt	/*:SimpleGitBlame*
 :SimpleGitBlameLine	simplegit.txt	/*:SimpleGitBlameLine*
+:SimpleGitBranches	simplegit.txt	/*:SimpleGitBranches*
 :SimpleGitCommit	simplegit.txt	/*:SimpleGitCommit*
 :SimpleGitDaemonLog	simplegit.txt	/*:SimpleGitDaemonLog*
 :SimpleGitDiff	simplegit.txt	/*:SimpleGitDiff*
@@ -202,10 +205,12 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :SimpleGitSelectedLinesPreview	simplegit.txt	/*:SimpleGitSelectedLinesPreview*
 :SimpleGitShow	simplegit.txt	/*:SimpleGitShow*
 :SimpleGitStageAll	simplegit.txt	/*:SimpleGitStageAll*
+:SimpleGitStash	simplegit.txt	/*:SimpleGitStash*
 :SimpleGitStatus	simplegit.txt	/*:SimpleGitStatus*
 :SimpleGitToggleLineBlame	simplegit.txt	/*:SimpleGitToggleLineBlame*
 :SimpleGitToggleSigns	simplegit.txt	/*:SimpleGitToggleSigns*
 :SimpleGitUnstageAll	simplegit.txt	/*:SimpleGitUnstageAll*
+:SimpleGitWorktrees	simplegit.txt	/*:SimpleGitWorktrees*
 :SimpleLine	simpleline.txt	/*:SimpleLine*
 :SimpleLineBufferJump	simpleline.txt	/*:SimpleLineBufferJump*
 :SimpleLineDebug	simpleline.txt	/*:SimpleLineDebug*
@@ -455,6 +460,8 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :VimrcClosedFiles	jvide.txt	/*:VimrcClosedFiles*
 :VimrcGo	jvide.txt	/*:VimrcGo*
 :VimrcGoLine	jvide.txt	/*:VimrcGoLine*
+:VimrcReplaceRegex	jvide.txt	/*:VimrcReplaceRegex*
+:VimrcTaskSetup	jvide.txt	/*:VimrcTaskSetup*
 :VimrcTestSetup	jvide.txt	/*:VimrcTestSetup*
 <Plug>(SimpleCopyClear)	simpleclipboard.txt	/*<Plug>(SimpleCopyClear)*
 <Plug>(SimpleCopyFormat)	simpleclipboard.txt	/*<Plug>(SimpleCopyFormat)*
@@ -472,12 +479,15 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 <Plug>(simpleedit-align)	simpleedit.txt	/*<Plug>(simpleedit-align)*
 <Plug>(simpleedit-unicode)	simpleedit.txt	/*<Plug>(simpleedit-unicode)*
 <Plug>(simplefinder-grep-visual)	simplefinder.txt	/*<Plug>(simplefinder-grep-visual)*
+<Plug>(simplegit-branches)	simplegit.txt	/*<Plug>(simplegit-branches)*
 <Plug>(simplegit-grep-changed)	simplegit.txt	/*<Plug>(simplegit-grep-changed)*
 <Plug>(simplegit-hunk-list)	simplegit.txt	/*<Plug>(simplegit-hunk-list)*
 <Plug>(simplegit-pick-diff)	simplegit.txt	/*<Plug>(simplegit-pick-diff)*
 <Plug>(simplegit-pick-log)	simplegit.txt	/*<Plug>(simplegit-pick-log)*
 <Plug>(simplegit-pick-status)	simplegit.txt	/*<Plug>(simplegit-pick-status)*
 <Plug>(simplegit-project-hunks)	simplegit.txt	/*<Plug>(simplegit-project-hunks)*
+<Plug>(simplegit-stash)	simplegit.txt	/*<Plug>(simplegit-stash)*
+<Plug>(simplegit-worktrees)	simplegit.txt	/*<Plug>(simplegit-worktrees)*
 <Plug>(simpleminimap-focus)	simpleminimap.txt	/*<Plug>(simpleminimap-focus)*
 <Plug>(simpleminimap-pin)	simpleminimap.txt	/*<Plug>(simpleminimap-pin)*
 <Plug>(simpleminimap-toggle)	simpleminimap.txt	/*<Plug>(simpleminimap-toggle)*

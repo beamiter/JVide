@@ -212,9 +212,13 @@ static KNOWN_SERVERS: &[ServerMeta] = &[
         name: "clangd",
         github_repo: Some("clangd/clangd"),
         download_url: |plat, version| {
-            let os_str = match plat.os {
-                "macos" => "mac",
-                _ => "linux",
+            let os_str = match (plat.os, plat.arch) {
+                ("macos", _) => "mac",
+                ("linux", "x86_64") => "linux",
+                // Upstream clangd GitHub releases only ship x86_64 Linux zips;
+                // returning an empty URL lets install_server reject cleanly
+                // instead of downloading an incompatible x86_64 binary on ARM64.
+                _ => return String::new(),
             };
             format!(
                 "https://github.com/clangd/clangd/releases/download/{}/clangd-{}-{}.zip",
@@ -537,6 +541,14 @@ async fn install_via_download(
     eprintln!("[simplecc] {} latest version: {}", meta.name, version);
 
     let url = (meta.download_url)(plat, &version);
+    if url.is_empty() {
+        bail!(
+            "no prebuilt {} archive for {}/{}; install it via your system package manager",
+            meta.name,
+            plat.os,
+            plat.arch
+        );
+    }
     eprintln!("[simplecc] downloading from: {}", url);
 
     // Download

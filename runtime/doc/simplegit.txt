@@ -162,6 +162,29 @@ COMMANDS                                                   *simplegit-commands*
   With [!] the previous commit is amended; its existing message is fetched
   and pre-filled, so amending edits the message rather than replacing it.
 
+                                                       *:SimpleGitBranches*
+:SimpleGitBranches [branch]                     *<Plug>(simplegit-branches)*
+  Open an interactive scratch view of local branches for the repository.
+  Inside the window: <CR> switches to the branch under the cursor, `c`
+  creates and switches to a new branch, `d` deletes a merged branch, `D`
+  force-deletes a branch (both confirm), `R` refreshes, `q` closes.
+  Passing [branch] directly switches to that branch. Requires a daemon with
+  branch_ops support (rerun :JVideBuild).
+
+                                                          *:SimpleGitStash*
+:SimpleGitStash [subcmd]                           *<Plug>(simplegit-stash)*
+  Without arguments (or `list`), open an interactive scratch view of git
+  stash entries (`<CR>`/`a` apply, `p` pop, `d` drop, `s` push, `R` refresh,
+  `q` close). Direct forms: `:SimpleGitStash push [msg]`,
+  `:SimpleGitStash pop [ref]`, `:SimpleGitStash apply [ref]`, and
+  `:SimpleGitStash drop [ref]`. Requires a daemon with stash support.
+
+                                                      *:SimpleGitWorktrees*
+:SimpleGitWorktrees                            *<Plug>(simplegit-worktrees)*
+  List git worktrees for the current repository in a scratch window. Press
+  <CR> to switch the current tab's working directory (:tcd) to the selected
+  worktree, `R` to refresh, `q` to close. Requires worktrees support.
+
 :SimpleGitHunkNext                                         *:SimpleGitHunkNext*
 :SimpleGitHunkPrev                                         *:SimpleGitHunkPrev*
   Jump to the next/previous hunk (working tree vs index) in the current file.

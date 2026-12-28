@@ -140,25 +140,31 @@ impl EventInput {
         ) {
             return;
         }
-        if event.paths.is_empty() {
+        // Ignore high-churn build/VCS directories before consuming burst budget
+        // so `cargo build` or `npm install` cannot overflow and disable watching.
+        let kept_paths: Vec<PathBuf> = event
+            .paths
+            .into_iter()
+            .filter(|path| !is_ignored_watch_path(path))
+            .collect();
+        if kept_paths.is_empty() {
             return;
         }
-        let bytes = event.paths.iter().try_fold(0usize, |sum, path| {
+        let bytes = kept_paths.iter().try_fold(0usize, |sum, path| {
             sum.checked_add(path.as_os_str().as_encoded_bytes().len())
         });
         let Some(bytes) = bytes.filter(|&n| n <= EVENT_MAX_PATH_BYTES) else {
             self.state.fail();
             return;
         };
-        if event.paths.len() > EVENT_MAX_PATHS || !self.state.reserve_paths(bytes) {
+        if kept_paths.len() > EVENT_MAX_PATHS || !self.state.reserve_paths(bytes) {
             self.state.fail();
             return;
         }
         // Retain only the data consumed below, not arbitrary backend metadata
         // or oversized spare Vec/PathBuf capacity. Rescan was handled above.
         let mut clean = Event::new(event.kind);
-        clean.paths = event
-            .paths
+        clean.paths = kept_paths
             .into_iter()
             .map(|path| path.into_boxed_path().into_path_buf())
             .collect::<Vec<_>>()
@@ -429,6 +435,26 @@ fn workspace_file_changes(pending: HashMap<PathBuf, u32>) -> Vec<(String, u32)> 
         .collect();
     changes.sort_unstable();
     changes
+}
+
+fn is_ignored_watch_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        component.as_os_str().to_str().is_some_and(|name| {
+            matches!(
+                name,
+                ".git"
+                    | ".hg"
+                    | ".svn"
+                    | "target"
+                    | "node_modules"
+                    | ".venv"
+                    | "__pycache__"
+                    | ".mypy_cache"
+                    | ".pytest_cache"
+                    | ".ruff_cache"
+            )
+        })
+    })
 }
 
 fn is_julia_manifest(path: &Path) -> bool {

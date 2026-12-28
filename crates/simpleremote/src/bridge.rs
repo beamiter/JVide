@@ -154,7 +154,7 @@ fn pump_requests<R: BufRead, W: Write>(
     while let Some(record) = read_record(input, "request", limit) {
         let line = match record {
             Ok(line) => line,
-            Err(message) => {
+            Err(RecordError { message, .. }) => {
                 eprintln!("simpleremote-daemon: {message}");
                 // The record was discarded through its newline, so no id
                 // survived it.  Vim's ids start at 1 and it drops a reply that
@@ -206,19 +206,19 @@ fn prepare_request(ops: &Ops, line: &[u8]) -> Forwarded {
         Ok(payload) => payload,
         Err(message) => return Forwarded::Reply(Reply::error(request.id, &message)),
     };
-    if needs_correlation(&request.op) {
-        if let Ok(mut table) = ops.lock() {
-            if table.len() >= MAX_TRACKED_REQUESTS && !table.contains_key(&request.id) {
-                return Forwarded::Reply(Reply::error(
-                    request.id,
-                    &format!(
-                        "the agent has left {MAX_TRACKED_REQUESTS} reads unanswered; \
-                         refusing to track another"
-                    ),
-                ));
-            }
-            table.insert(request.id, request.op.clone());
+    if needs_correlation(&request.op)
+        && let Ok(mut table) = ops.lock()
+    {
+        if table.len() >= MAX_TRACKED_REQUESTS && !table.contains_key(&request.id) {
+            return Forwarded::Reply(Reply::error(
+                request.id,
+                &format!(
+                    "the agent has left {MAX_TRACKED_REQUESTS} reads unanswered; \
+                     refusing to track another"
+                ),
+            ));
         }
+        table.insert(request.id, request.op.clone());
     }
     Forwarded::Wire(format!("{}\t{}\t{}\n", request.id, request.op, payload))
 }
@@ -244,13 +244,20 @@ fn best_effort_request_id(line: &str) -> u64 {
 /// through its newline, so the next well-formed record is still served.
 /// `BufRead::read_line` and `read_until` can provide neither guarantee: they
 /// grow one allocation until a newline arrives.
+#[derive(Debug)]
+struct RecordError {
+    id: Option<u64>,
+    message: String,
+}
+
 fn read_record<R: BufRead>(
     reader: &mut R,
     what: &str,
     limit: usize,
-) -> Option<Result<Vec<u8>, String>> {
+) -> Option<Result<Vec<u8>, RecordError>> {
     let mut bytes = Vec::new();
     let mut too_long = false;
+    let mut leading_id: Option<u64> = None;
 
     loop {
         let available = match reader.fill_buf() {
@@ -271,6 +278,18 @@ fn read_record<R: BufRead>(
             // The CR of a CRLF is framing, so retain one extra byte until the
             // record is finished and strip it before enforcing the limit.
             if bytes.len().saturating_add(content_len) > limit.saturating_add(1) {
+                if leading_id.is_none() {
+                    let prefix_src = if !bytes.is_empty() {
+                        bytes.as_slice()
+                    } else {
+                        &available[..content_len.min(32)]
+                    };
+                    if let Some(tab) = prefix_src.iter().position(|b| *b == b'\t') {
+                        leading_id = std::str::from_utf8(&prefix_src[..tab])
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok());
+                    }
+                }
                 bytes.clear();
                 too_long = true;
             } else {
@@ -280,27 +299,31 @@ fn read_record<R: BufRead>(
         reader.consume(consumed);
 
         if newline.is_some() {
-            return Some(finish_record(bytes, too_long, what, limit));
+            return Some(finish_record(bytes, too_long, leading_id, what, limit));
         }
     }
 
     if bytes.is_empty() && !too_long {
         return None;
     }
-    Some(finish_record(bytes, too_long, what, limit))
+    Some(finish_record(bytes, too_long, leading_id, what, limit))
 }
 
 fn finish_record(
     mut bytes: Vec<u8>,
     too_long: bool,
+    leading_id: Option<u64>,
     what: &str,
     limit: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, RecordError> {
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
     }
     if too_long || bytes.len() > limit {
-        return Err(format!("{what} line exceeds {limit} bytes"));
+        return Err(RecordError {
+            id: leading_id,
+            message: format!("{what} line exceeds {limit} bytes"),
+        });
     }
     Ok(bytes)
 }
@@ -390,10 +413,15 @@ fn pump_replies<R: BufRead>(ops: &Ops, agent: &mut R, limit: usize, reply: &mut 
     while let Some(record) = read_record(agent, "agent reply", limit) {
         let line = match record {
             Ok(line) => line,
-            Err(message) => {
-                // The id led the discarded record, so nothing here can resolve
-                // the request it belonged to; Vim's request timeout does that.
-                // Reporting it is what tells the user why.
+            Err(RecordError { id: maybe_id, message }) => {
+                // Reclaim the tracked op entry when the leading id was parsed
+                // before the oversized payload was discarded, and notify Vim.
+                if let Some(id) = maybe_id {
+                    if let Ok(mut table) = ops.lock() {
+                        table.remove(&id);
+                    }
+                    reply(&Reply::error(id, &message));
+                }
                 eprintln!("simpleremote-daemon: {message}");
                 continue;
             }
@@ -821,7 +849,10 @@ mod tests {
         let input = b"0123456789\n{\"id\":3,\"op\":\"ping\"}\r\n";
         let mut reader = io::Cursor::new(&input[..]);
         assert_eq!(
-            read_record(&mut reader, "request", 8).unwrap().unwrap_err(),
+            read_record(&mut reader, "request", 8)
+                .unwrap()
+                .unwrap_err()
+                .message,
             "request line exceeds 8 bytes"
         );
         assert_eq!(
@@ -903,7 +934,7 @@ mod tests {
         let outcome = read_record(&mut runaway, "request", 1024);
         let peak = crate::heap::peak_above(baseline);
         assert_eq!(
-            outcome.unwrap().unwrap_err(),
+            outcome.unwrap().unwrap_err().message,
             "request line exceeds 1024 bytes"
         );
         assert!(

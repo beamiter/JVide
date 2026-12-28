@@ -72,7 +72,51 @@ const LSP_FILETYPES = [
   'javascriptreact',
   'lua',
   'julia',
+  'sh',
+  'bash',
+  'yaml',
+  'json',
+  'jsonc',
+  'toml',
+  'cmake',
+  'dockerfile',
+  'zig',
 ]
+
+# Also attach LSP mappings for any extra filetypes declared in the user's
+# trusted simplecc.json (cached by path + mtime so buffer entry stays O(1)).
+var configured_lsp_cache: dict<any> = {path: '', mtime: -1, filetypes: {}}
+
+def ConfiguredLspFiletype(ft: string): bool
+  if index(LSP_FILETYPES, ft) >= 0
+    return true
+  endif
+  var cfg_path: any = get(g:, 'simplecc_config_path', '')
+  if type(cfg_path) != v:t_string || empty(cfg_path) || !filereadable(cfg_path)
+    return false
+  endif
+  var mtime = getftime(cfg_path)
+  if configured_lsp_cache.path !=# cfg_path || configured_lsp_cache.mtime != mtime
+    var fts: dict<bool> = {}
+    try
+      var parsed: any = json_decode(join(readfile(cfg_path), "\n"))
+      if type(parsed) == v:t_dict && type(get(parsed, 'languageServers', 0)) == v:t_dict
+        for server in values(parsed.languageServers)
+          if type(server) == v:t_dict && type(get(server, 'filetypes', 0)) == v:t_list
+            for item in server.filetypes
+              if type(item) == v:t_string && !empty(item)
+                fts[item] = true
+              endif
+            endfor
+          endif
+        endfor
+      endif
+    catch
+    endtry
+    configured_lsp_cache = {path: cfg_path, mtime: mtime, filetypes: fts}
+  endif
+  return has_key(configured_lsp_cache.filetypes, ft)
+enddef
 
 # [filetypes, setlocal 参数]；未命中的 filetype 使用基线缩进。
 const INDENT_RULES = [
@@ -362,7 +406,7 @@ enddef
 
 def SyncLspMappings()
   var enabled = exists('g:loaded_simplecc') && EditingBuffer()
-    && !get(b:, 'vimrc_large_file', 0) && index(LSP_FILETYPES, &filetype) >= 0
+    && !get(b:, 'vimrc_large_file', 0) && ConfiguredLspFiletype(&filetype)
     && !(g:VimrcNativeIde() && &diff)
   if !enabled && !get(b:, 'vimrc_simplecc_maps', false)
     return

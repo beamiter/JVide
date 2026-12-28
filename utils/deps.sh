@@ -4,13 +4,14 @@ IFS=$'\n\t'
 
 required=(vim git)
 build=(cargo rustc cc c++)
-optional=(rg jq wl-copy xclip xsel)
+optional=(rg jq python3 ruff shellcheck wl-copy xclip xsel)
+lsp_servers=(rust-analyzer clangd pyright-langserver ruff gopls typescript-language-server bash-language-server lua-language-server yaml-language-server taplo zls)
 failures=0
 check_build=0
 
 usage() {
   printf 'Usage: utils/deps.sh [--build]\n'
-  printf '  --build  also require Cargo, Rust and C/C++ compilers for JVide\n'
+  printf '  --build  also require Cargo, Rust (>= 1.88) and C/C++ compilers for JVide\n'
   printf '\nRead-only diagnostics; no packages or plugins are installed.\n'
 }
 
@@ -22,6 +23,17 @@ while (($#)); do
   esac
   shift
 done
+
+version_ge() {
+  local got_major="$1" got_minor="$2" req_major="$3" req_minor="$4"
+  if ((got_major > req_major)); then
+    return 0
+  fi
+  if ((got_major == req_major && got_minor >= req_minor)); then
+    return 0
+  fi
+  return 1
+}
 
 check_group() {
   local title="$1"
@@ -78,7 +90,21 @@ fi
 for tool in "${build[@]}"; do
   if command -v "$tool" >/dev/null 2>&1; then
     if tool_version="$("$tool" --version 2>&1)"; then
-      printf '\n%s\n' "${tool_version%%$'\n'*}"
+      first_line="${tool_version%%$'\n'*}"
+      printf '\n%s\n' "$first_line"
+      if [[ "$tool" == "rustc" ]]; then
+        if [[ "$first_line" =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+          if version_ge "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" 1 88; then
+            printf '  [OK]   Rust >= 1.88 (MSRV)\n'
+          else
+            printf '  [MISS] Rust >= 1.88 required (found %s.%s.%s)\n' \
+              "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+            if ((check_build)); then
+              failures=$((failures + 1))
+            fi
+          fi
+        fi
+      fi
     else
       printf '\n  [MISS] %s is installed but cannot run\n' "$tool"
       if ((check_build)); then
@@ -87,6 +113,34 @@ for tool in "${build[@]}"; do
     fi
   fi
 done
+
+if command -v python3 >/dev/null 2>&1; then
+  if py_version="$(python3 --version 2>&1)"; then
+    first_py="${py_version%%$'\n'*}"
+    printf '\n%s\n' "$first_py"
+    if [[ "$first_py" =~ ([0-9]+)\.([0-9]+) ]]; then
+      if version_ge "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" 3 10; then
+        printf '  [OK]   Python 3.10+ (for utils/jvide launcher)\n'
+      else
+        printf '  [WARN] Python 3.10+ recommended for utils/jvide (found %s.%s)\n' \
+          "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+      fi
+    fi
+  fi
+fi
+
+found_lsp=()
+for srv in "${lsp_servers[@]}"; do
+  if command -v "$srv" >/dev/null 2>&1; then
+    found_lsp+=("$srv")
+  fi
+done
+printf '\nLanguage servers on PATH (%d/%d checked)\n' "${#found_lsp[@]}" "${#lsp_servers[@]}"
+if ((${#found_lsp[@]} > 0)); then
+  (IFS=' '; printf '  [OK]   %s\n' "${found_lsp[*]}")
+else
+  printf '  [INFO] none found on PATH (optional; use :SimpleCCInstall in Vim)\n'
+fi
 
 printf '\nThis script is read-only and never installs packages.\n'
 if ((check_build == 0)); then

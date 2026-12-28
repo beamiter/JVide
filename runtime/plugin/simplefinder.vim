@@ -169,11 +169,65 @@ def TrackEdit()
   endif
 enddef
 
+def TrackRecent()
+  if exists('*simplefinder#TrackRecentFile')
+    simplefinder#TrackRecentFile()
+    return
+  endif
+  var f = expand('%:p')
+  if empty(f) || &buftype !=# '' || f =~# '^remote://' || !filereadable(f)
+    return
+  endif
+  var pending: list<string> = type(get(g:, '_simplefinder_pending_recent', 0)) == v:t_list
+    ? g:_simplefinder_pending_recent : []
+  filter(pending, (_, v) => v !=# f)
+  insert(pending, f, 0)
+  var mx = type(get(g:, 'simplefinder_recent_files_max', 100)) == v:t_number
+    ? g:simplefinder_recent_files_max : 100
+  if mx > 0 && len(pending) > mx
+    pending = pending[: mx - 1]
+  endif
+  g:_simplefinder_pending_recent = pending
+enddef
+
+def SafeStop()
+  if exists('*simplefinder#Stop')
+    try
+      simplefinder#Stop()
+    catch
+    endtry
+  endif
+enddef
+
+def SafeReflow()
+  if exists('*simplefinder#Reflow')
+    simplefinder#Reflow()
+  endif
+enddef
+
+def OnRemoteWorkspace()
+  if exists('*simplefinder#OnRemoteWorkspace')
+    simplefinder#OnRemoteWorkspace()
+  endif
+enddef
+
+def OnTreeMutation(event: string)
+  if exists('*simplefinder#OnTreeMutation')
+    simplefinder#OnTreeMutation(event)
+  endif
+enddef
+
+def CancelRemoteResultJump()
+  if exists('*simplefinder#CancelRemoteResultJump')
+    simplefinder#CancelRemoteResultJump()
+  endif
+enddef
+
 augroup SimpleFinder
   autocmd!
-  autocmd VimLeavePre * try | simplefinder#Stop() | catch | endtry
-  autocmd BufEnter * simplefinder#TrackRecentFile()
-  autocmd VimResized * simplefinder#Reflow()
+  autocmd VimLeavePre * SafeStop()
+  autocmd BufEnter * TrackRecent()
+  autocmd VimResized * SafeReflow()
   autocmd TextChanged,TextChangedI,TextChangedP * TrackEdit()
   autocmd TextChanged,TextChangedI SimpleFinder simplefinder#OnPanelTextChanged()
   autocmd BufLeave,WinLeave SimpleFinder simplefinder#CancelPendingOpen()
@@ -182,9 +236,9 @@ augroup SimpleFinder
   # workspace switch (Connecting) from a disconnect.
   autocmd User SimpleRemoteConnecting,SimpleRemoteConnected,
     \SimpleRemoteWorkspaceChanged,SimpleRemoteTreeRootChanged,
-    \SimpleRemoteDisconnected simplefinder#OnRemoteWorkspace()
+    \SimpleRemoteDisconnected OnRemoteWorkspace()
   autocmd User SimpleRemoteBufferRead simplefinder#OnRemoteBufferRead()
-  autocmd BufLeave,WinLeave remote://* simplefinder#CancelRemoteResultJump()
+  autocmd BufLeave,WinLeave remote://* CancelRemoteResultJump()
   autocmd User SimpleTreeFileCreated,SimpleTreeFileRenamed,SimpleTreeFileDeleted,SimpleTreePathsChanged
-    \ simplefinder#OnTreeMutation(expand('<amatch>'))
+    \ OnTreeMutation(expand('<amatch>'))
 augroup END

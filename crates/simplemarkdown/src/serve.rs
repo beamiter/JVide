@@ -29,7 +29,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+
+/// Cap simultaneous HTTP/SSE connections so a LAN peer cannot exhaust file
+/// descriptors or memory inside the shared JVide daemon.
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const ASSET_STREAM_CHUNK: usize = 64 * 1024;
 
 /// A request head larger than this is not a browser asking for a preview, and
 /// reading it to the end is how a single connection eats the daemon's memory.
@@ -686,12 +691,26 @@ async fn stopped(shutdown: &mut watch::Receiver<bool>) {
 
 async fn accept(listener: TcpListener, state: Arc<State>) {
     let mut shutdown = state.shutdown.subscribe();
+    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
         tokio::select! {
             _ = stopped(&mut shutdown) => break,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    tokio::spawn(connection(stream, state.clone()));
+                Ok((mut stream, _)) => {
+                    match limiter.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let state = state.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                connection(stream, state).await;
+                            });
+                        }
+                        Err(_) => {
+                            tokio::spawn(async move {
+                                let _ = respond_text(&mut stream, "503 Service Unavailable", "too many connections").await;
+                            });
+                        }
+                    }
                 }
                 // A failed accept is about one connection — a peer that
                 // vanished, a file-descriptor limit — and tearing the server
@@ -844,15 +863,9 @@ async fn cursor(
 async fn asset(stream: &mut TcpStream, state: &State, path: &str) -> io::Result<()> {
     let roots = state.roots.clone();
     let path = path.to_string();
-    // On the blocking pool for the same reason a render is: this thread is also
-    // driving the event streams of every other browser looking at the document.
-    let read = tokio::task::spawn_blocking(move || -> io::Result<(PathBuf, Vec<u8>)> {
-        // Each root is a tree served at `/`, tried in turn, and a file has to
-        // be inside the one it was joined to.  A browser resolves
-        // `../assets/logo.png` against the page's URL and clamps it at the
-        // root, so what arrives is `/assets/logo.png` — which only means
-        // anything if some root has an `assets` in it.  The document's own
-        // directory is first, so a name it holds always wins.
+    // Resolve, validate, and open the asset on the blocking pool, then stream
+    // it in 64 KiB chunks instead of allocating up to 64 MiB whole in RAM.
+    let opened = tokio::task::spawn_blocking(move || -> io::Result<(PathBuf, std::fs::File, u64)> {
         let mut found = None;
         for root in &roots {
             let Some(candidate) = safe_join(root, &path) else {
@@ -874,16 +887,17 @@ async fn asset(stream: &mut TcpStream, state: &State, path: &str) -> io::Result<
             }
         }
         let real = found.ok_or_else(|| io::Error::other("outside the directories being served"))?;
-        if real.metadata()?.len() > MAX_FILE {
+        let file = std::fs::File::open(&real)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_FILE {
             return Err(io::Error::other("too large to serve"));
         }
-        let bytes = std::fs::read(&real)?;
-        Ok((real, bytes))
+        Ok((real, file, meta.len()))
     })
     .await;
 
-    match read {
-        Ok(Ok((real, bytes))) => respond(stream, OK, content_type(&real), &bytes).await,
+    match opened {
+        Ok(Ok((real, file, len))) => respond_file(stream, OK, content_type(&real), file, len).await,
         // A file that is missing, a directory, one that is too big and one that
         // is outside the root all answer the same 404.  This port may be
         // reachable from the network, and a preview server has no business
@@ -1159,6 +1173,47 @@ async fn respond(
     );
     write_bounded(stream, head.as_bytes()).await?;
     write_bounded(stream, body).await?;
+    stream.flush().await
+}
+
+async fn respond_file(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    mut file: std::fs::File,
+    len: u64,
+) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {len}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Frame-Options: DENY\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    write_bounded(stream, head.as_bytes()).await?;
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = remaining.min(ASSET_STREAM_CHUNK as u64) as usize;
+        let (returned_file, chunk) = tokio::task::spawn_blocking(move || -> io::Result<(std::fs::File, Vec<u8>)> {
+            use std::io::Read;
+            let mut buf = vec![0u8; to_read];
+            let n = file.read(&mut buf)?;
+            buf.truncate(n);
+            Ok((file, buf))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        file = returned_file;
+        if chunk.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(chunk.len() as u64);
+        write_bounded(stream, &chunk).await?;
+    }
     stream.flush().await
 }
 

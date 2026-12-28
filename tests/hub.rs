@@ -70,6 +70,23 @@ fn late_requests_and_closes_cannot_cross_a_restart() {
 }
 
 #[test]
+fn hub_status_reports_active_services_and_counters() {
+    let output = run("+\t7\tsimpleminimap\nsimpleminimap\t7\tP\t1\n?\t42\tstatus\n-\t7\tsimpleminimap\n");
+    let line = output
+        .lines()
+        .find_map(|line| line.strip_prefix("?\t42\t"))
+        .expect(&output);
+    let status: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["active_sessions"], 1);
+    let services = status["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0]["name"], "simpleminimap");
+    assert_eq!(services[0]["id"], 7);
+    assert_eq!(services[0]["frames_in"], 1);
+}
+
+#[test]
 fn all_service_commands_are_linked() {
     for entry in std::fs::read_dir("crates").unwrap() {
         let name = entry.unwrap().file_name();

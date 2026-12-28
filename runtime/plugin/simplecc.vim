@@ -312,10 +312,19 @@ highlight default SimpleCCSemanticDefaultLibrary gui=italic cterm=italic
 highlight default SimpleCCSemanticDeclaration gui=bold cterm=bold
 
 # ─── Autocmds ─────────────────────────────────────────────
+def SafeStop()
+  if exists('*simplecc#Stop')
+    try
+      simplecc#Stop()
+    catch
+    endtry
+  endif
+enddef
+
 augroup simplecc
   autocmd!
   autocmd VimEnter * if g:simplecc_auto_start | simplecc#Start() | endif
-  autocmd VimLeavePre * simplecc#Stop()
+  autocmd VimLeavePre * SafeStop()
   autocmd BufNewFile,BufReadPost * simplecc#OnBufOpen()
   autocmd FileType * simplecc#OnBufOpen()
   autocmd BufEnter * simplecc#OnBufEnter()

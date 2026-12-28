@@ -64,7 +64,9 @@ assert_equal(1, len(popup_list()))
 # A cursor immediately below the first chip must remain visible. In a
 # wide viewport the popup can shift a few cells to the right of it.
 cursor(2, 18)
-winrestview({topline: 1})
+if winsaveview().topline != 1
+  winrestview({topline: 1})
+endif
 Check(SOURCE, 1)
 cursor(21, 1)
 redraw!

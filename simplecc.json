@@ -131,6 +131,78 @@
           }
         }
       }
+    },
+    "ruff": {
+      "command": "ruff",
+      "args": ["server"],
+      "filetypes": ["python"],
+      "rootPatterns": ["pyproject.toml", "ruff.toml", ".ruff.toml", ".git"],
+      "priority": 50,
+      "initializationOptions": {},
+      "settings": {}
+    },
+    "bash-language-server": {
+      "command": "bash-language-server",
+      "args": ["start"],
+      "filetypes": ["sh", "bash"],
+      "rootPatterns": [".git"],
+      "priority": 100,
+      "initializationOptions": {},
+      "settings": {}
+    },
+    "yaml-language-server": {
+      "command": "yaml-language-server",
+      "args": ["--stdio"],
+      "filetypes": ["yaml"],
+      "rootPatterns": [".git"],
+      "priority": 100,
+      "initializationOptions": {},
+      "settings": {}
+    },
+    "vscode-json-language-server": {
+      "command": "vscode-json-language-server",
+      "args": ["--stdio"],
+      "filetypes": ["json", "jsonc"],
+      "rootPatterns": [".git"],
+      "priority": 100,
+      "initializationOptions": {},
+      "settings": {}
+    },
+    "taplo": {
+      "command": "taplo",
+      "args": ["lsp", "stdio"],
+      "filetypes": ["toml"],
+      "rootPatterns": ["Cargo.toml", "pyproject.toml", ".git"],
+      "priority": 100,
+      "initializationOptions": {},
+      "settings": {}
+    },
+    "neocmakelsp": {
+      "command": "neocmakelsp",
+      "args": ["--stdio"],
+      "filetypes": ["cmake"],
+      "rootPatterns": ["CMakeLists.txt", ".git"],
+      "priority": 100,
+      "initializationOptions": {},
+      "settings": {}
+    },
+    "dockerfile-language-server": {
+      "command": "docker-langserver",
+      "args": ["--stdio"],
+      "filetypes": ["dockerfile"],
+      "rootPatterns": [".git"],
+      "priority": 100,
+      "initializationOptions": {},
+      "settings": {}
+    },
+    "zls": {
+      "command": "zls",
+      "args": [],
+      "filetypes": ["zig"],
+      "rootPatterns": ["build.zig", ".git"],
+      "priority": 100,
+      "initializationOptions": {},
+      "settings": {}
     }
   }
 }

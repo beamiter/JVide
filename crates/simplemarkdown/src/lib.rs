@@ -21,17 +21,14 @@ mod serve;
 mod source_delta;
 mod table;
 
-use jvide_io::{EventWriter, read_request_line};
+use jvide_io::{EventTx, EventWriter, read_request_line};
 use protocol::{
     Event, HtmlRequest, Line, PROTOCOL_VERSION, PageOptions, Patch, RenderResult, Request,
     ServeRequest, SrcPatch,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::BufReader;
 use tokio::sync::{Mutex, mpsc};
@@ -266,25 +263,6 @@ type Previews = Arc<Mutex<HashMap<String, Preview>>>;
 /// A function rather than the block it used to be so that the second check can
 /// be held by a test: a cancel timed to land mid-parse over a channel nobody
 /// has to read from a pipe.
-#[derive(Clone)]
-struct EventTx {
-    sender: mpsc::Sender<String>,
-    stalled: Arc<AtomicBool>,
-}
-
-impl EventTx {
-    fn new(sender: mpsc::Sender<String>) -> Self {
-        Self {
-            sender,
-            stalled: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn is_stalled(&self) -> bool {
-        self.stalled.load(Ordering::Acquire)
-    }
-}
-
 async fn walk_outline(id: u64, lines: Vec<String>, tasks: bool, cancelled: Cancelled, tx: EventTx) {
     if cancelled.lock().await.remove(&id) {
         return;
@@ -525,8 +503,15 @@ pub async fn serve(
         if out_tx.is_stalled() {
             break;
         }
-        let Some(line) = read_request_line(&mut stdin, MAX_REQUEST_LINE_BYTES).await? else {
-            break;
+        let line = tokio::select! {
+            biased;
+            () = out_tx.wait_stalled() => break,
+            line = read_request_line(&mut stdin, MAX_REQUEST_LINE_BYTES) => {
+                let Some(line) = line? else {
+                    break;
+                };
+                line
+            }
         };
         let line = match line {
             Ok(line) => line,
@@ -1278,12 +1263,7 @@ async fn send(tx: &EventTx, event: Event) {
     }
     match serde_json::to_string(&event) {
         Ok(line) => {
-            match tokio::time::timeout(std::time::Duration::from_secs(2), tx.sender.send(line))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => tx.stalled.store(true, Ordering::Release),
-            }
+            let _ = tx.send(line).await;
         }
         // Serialisation cannot fail for these types, but a silent drop here
         // would look exactly like a hung daemon from Vim's side.

@@ -188,6 +188,27 @@ assert_equal([], results, 'a stale callback was delivered twice')
 assert_equal(QF, getqflist({id: 0, changedtick: 0}))
 assert_equal(LOC, getloclist(0, {id: 0, changedtick: 0}))
 
+# Regex, capture-group expansion, case-insensitive, word-boundary, and glob filtering.
+writefile(['foo_123 bar', 'FOO_456 baz', 'foobar_789'], PROJECT .. '/regex_case.py')
+writefile(['foo_999 keep'], PROJECT .. '/regex_case.txt')
+g:VimrcScanReplacements(PROJECT, 'foo_(\d+)', 'val_$1', Done, {regex: true, ignore_case: true, glob: '*.py'})
+var rx = Wait()
+assert_equal('done', rx.phase, rx.reason)
+assert_equal(2, len(rx.rows), string(rx.rows))
+assert_equal('val_123 bar', rx.rows[0].after)
+assert_equal('val_456 baz', rx.rows[1].after)
+# Capture expansion must stay safe (no \= expression evaluation).
+g:VimrcScanReplacements(PROJECT, 'foo_(\d+)', '\=1+1 $1', Done, {regex: true, glob: '*.py'})
+var safe_rx = Wait()
+assert_equal('done', safe_rx.phase, safe_rx.reason)
+assert_equal('\=1+1 123 bar', safe_rx.rows[0].after)
+# Word boundary skips foobar_789.
+g:VimrcScanReplacements(PROJECT, 'foo_123', 'REPL', Done, {word: true, glob: '*.py'})
+var wb = Wait()
+assert_equal('done', wb.phase, wb.reason)
+assert_equal(1, len(wb.rows), string(wb.rows))
+assert_equal('REPL bar', wb.rows[0].after)
+
 delete(TMP, 'rf')
 if !empty(v:errors)
   writefile(v:errors, '/dev/stderr')

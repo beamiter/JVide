@@ -2855,6 +2855,43 @@ autocmd VimEnter * call writefile([json_encode([expand('%:p'), line('.'), col('.
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(json.loads(result.read_text()), [*expected, 0, 0, 0])
 
+    def test_version_completion_doctor_json_and_sessions(self):
+        ver = self.tty("--version").decode()
+        self.assertIn("jvide ", ver)
+        self.assertIn(str(self.checkout), ver)
+        self.invoke("--version", self.source.name, ok=False)
+
+        for shell, token in (("bash", "_jvide_complete"), ("zsh", "#compdef jvide"), ("fish", "complete -c jvide")):
+            out = self.tty("--completion", shell).decode()
+            self.assertIn(token, out)
+        self.invoke("--completion", "bash", self.source.name, ok=False)
+
+        self.invoke("--json", ok=False)
+        doc_json = json.loads(self.tty("--doctor", "--json").decode())
+        self.assertEqual(doc_json["root"], str(self.checkout))
+        self.assertIn("tools", doc_json)
+        self.assertIn("lsp", doc_json)
+        self.assertIn("hosts", doc_json)
+
+        state_home = self.cwd / "xdg-state"
+        sess_dir = state_home / "vim" / "session"
+        sess_dir.mkdir(parents=True)
+        old_sess = sess_dir / "alpha.vim"
+        new_sess = sess_dir / "beta.vim"
+        old_sess.write_text("let g:loaded_sess = 'alpha'\n")
+        new_sess.write_text("let g:loaded_sess = 'beta'\n")
+        os.utime(old_sess, (1000, 1000))
+        os.utime(new_sess, (2000, 2000))
+        self.env["XDG_STATE_HOME"] = str(state_home)
+        argv, _, _ = self.invoke("--session", "alpha")
+        self.assertEqual(argv[1:], ["-N", "-u", str(self.profile), "-S", str(old_sess.resolve())])
+        argv, _, _ = self.invoke("--last-session")
+        self.assertEqual(argv[1:], ["-N", "-u", str(self.profile), "-S", str(new_sess.resolve())])
+        self.invoke("--session", "../escape", ok=False)
+        self.invoke("--session", "missing", ok=False)
+        self.invoke("--session", "alpha", self.source.name, ok=False)
+        self.invoke("--session", "alpha", "--last-session", ok=False)
+
 
 if __name__ == "__main__":
     unittest.main()

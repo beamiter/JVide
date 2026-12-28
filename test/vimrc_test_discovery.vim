@@ -120,6 +120,33 @@ try
 finally
   delete(dir, 'rf')
 endtry
+
+# Cargo workspace member crates resolve `-p <package>` and drop the crate prefix.
+var ws = tempname()
+mkdir(ws .. '/crates/core/src/net', 'p')
+try
+  writefile(['[workspace]', 'members = ["crates/*"]'], ws .. '/Cargo.toml')
+  writefile(['[package]', 'name = "jvide-core"', 'version = "0.1.0"'], ws .. '/crates/core/Cargo.toml')
+  writefile(['#[cfg(test)]', 'mod tests {', '  #[test] fn ping() {}', '}'], ws .. '/crates/core/src/net/mod.rs')
+  execute 'edit! ' .. fnameescape(ws .. '/crates/core/src/net/mod.rs')
+  cursor(3, 1)
+  var rel = 'crates/core/src/net/mod.rs'
+  assert_equal(['-p', 'jvide-core', '--lib', '--', '--exact', 'net::tests::ping'],
+    get(Tests.Discover('cargo', rel, 'nearest'), 'args', []))
+  assert_equal(['-p', 'jvide-core', '--lib', '--', '--exact', 'net::tests::ping'],
+    get(Tests.Discover('cargo', rel, 'file'), 'args', []))
+  assert_equal(['-p', 'jvide-core', '--lib', '--', 'net::tests::ping'],
+    get(Tests.Discover('nextest', rel, 'nearest'), 'args', []))
+finally
+  enew!
+  delete(ws, 'rf')
+endtry
+
+# Python unittest discovery builds dotted module paths.
+Source('tests/test_math.py', ['class TestCalc:', '    def test_add(self):', '        pass'], 3)
+Check('unittest', 'nearest', ['tests.test_math.TestCalc.test_add'])
+Check('unittest', 'file', ['tests.test_math'])
+
 if !empty(v:errors)
   writefile(v:errors, '/dev/stderr')
   cquit 1

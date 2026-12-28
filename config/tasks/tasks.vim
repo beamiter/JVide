@@ -14,19 +14,142 @@ var current: dict<any> = {phase: 'idle', root: '', name: '', argv: [], exit_code
 var logbuf = -1
 var repaint = -1
 
+var session_tasks: dict<dict<list<string>>> = {}
+
 def Tasks(root: string): dict<any>
   var all: any = get(g:, 'vimrc_tasks', {})
-  if root !~# '^/' || type(all) != v:t_dict
-    return {}
+  var merged: dict<any> = {}
+  if root =~# '^/' && has_key(session_tasks, root)
+    extend(merged, session_tasks[root])
   endif
-  var configured: any = get(all, root, {})
-  if type(configured) != v:t_dict
-    return {}
+  if root =~# '^/' && type(all) == v:t_dict && type(get(all, root, 0)) == v:t_dict
+    extend(merged, all[root])
   endif
-  return filter(copy(configured), (name, argv) =>
+  return filter(merged, (name, argv) =>
     name =~# '^[a-zA-Z0-9._:-]\{1,48}$' && type(argv) == v:t_list
     && !empty(argv) && !empty(argv[0])
     && indexof(argv, (_, arg) => type(arg) != v:t_string) < 0)
+enddef
+
+# Read-only discovery of well-known project task templates. Nothing is ever
+# executed until the user explicitly confirms one for the current session.
+def DiscoverTaskCandidates(root: string): list<dict<any>>
+  var items: list<dict<any>> = []
+  if filereadable(root .. '/Cargo.toml')
+    extend(items, [
+      {name: 'cargo-check', argv: ['cargo', 'check', '--workspace']},
+      {name: 'cargo-test', argv: ['cargo', 'test', '--workspace']},
+      {name: 'cargo-clippy', argv: ['cargo', 'clippy', '--workspace', '--all-targets']},
+      {name: 'cargo-build', argv: ['cargo', 'build', '--release']},
+    ])
+  endif
+  if filereadable(root .. '/go.mod')
+    extend(items, [
+      {name: 'go-test', argv: ['go', 'test', './...']},
+      {name: 'go-vet', argv: ['go', 'vet', './...']},
+    ])
+  endif
+  if filereadable(root .. '/pyproject.toml') || filereadable(root .. '/pytest.ini')
+    extend(items, [
+      {name: 'pytest', argv: ['python3', '-m', 'pytest', '-q']},
+      {name: 'ruff-check', argv: ['ruff', 'check', '.']},
+    ])
+  endif
+  if filereadable(root .. '/package.json')
+    try
+      var pkg: any = json_decode(join(readfile(root .. '/package.json', '', 300), "\n"))
+      if type(pkg) == v:t_dict && type(get(pkg, 'scripts', 0)) == v:t_dict
+        for script_name in sort(keys(pkg.scripts))[: 11]
+          if script_name =~# '^[a-zA-Z0-9._:-]\{1,40}$'
+            add(items, {name: 'npm:' .. script_name, argv: ['npm', 'run', script_name]})
+          endif
+        endfor
+      endif
+    catch
+    endtry
+  endif
+  if filereadable(root .. '/Makefile')
+    var seen: dict<bool> = {}
+    for line in readfile(root .. '/Makefile', '', 300)
+      var m = matchlist(line, '^\([a-zA-Z0-9._-]\+\)\s*:[^=]')
+      if !empty(m) && !has_key(seen, m[1]) && m[1][0] !=# '.' && len(seen) < 12
+        seen[m[1]] = true
+        add(items, {name: 'make:' .. m[1], argv: ['make', m[1]]})
+      endif
+    endfor
+  endif
+  if filereadable(root .. '/CMakeLists.txt')
+    extend(items, [
+      {name: 'cmake-build', argv: ['cmake', '--build', 'build']},
+      {name: 'ctest', argv: ['ctest', '--test-dir', 'build', '--output-on-failure']},
+    ])
+  endif
+  return items
+enddef
+
+def TaskSetup(choice: string = ''): bool
+  var root = SourceRoot()
+  if empty(root) || !g:VimrcLocalProjectSource(false)
+    g:VimrcWarn('请在可信的本地项目中配置临时任务')
+    return false
+  endif
+  if choice ==# 'off'
+    if has_key(session_tasks, root)
+      remove(session_tasks, root)
+    endif
+    g:VimrcInfo('已清除本项目的临时任务配置')
+    TaskChanged()
+    return true
+  endif
+  var candidates = DiscoverTaskCandidates(root)
+  if empty(candidates)
+    g:VimrcWarn('当前项目未发现可预设的任务模板（Cargo/Go/Python/npm/Makefile/CMake）')
+    return false
+  endif
+  var picked: dict<any> = {}
+  if !empty(choice)
+    for item in candidates
+      if item.name ==# choice
+        picked = item
+        break
+      endif
+    endfor
+    if empty(picked)
+      g:VimrcWarn('未找到任务模板：' .. choice)
+      return false
+    endif
+  else
+    var prompt = ['只对可信项目启用，本会话有效，0 取消', root]
+    for [i, item] in items(candidates)
+      add(prompt, printf(' %2d.  %-18s  %s', i + 1, item.name, join(item.argv)))
+    endfor
+    add(prompt, printf(' %2d.  全部添加到本会话', len(candidates) + 1))
+    add(prompt, printf(' %2d.  清除本会话临时任务', len(candidates) + 2))
+    var sel = inputlist(prompt)
+    if sel < 1 || sel > len(candidates) + 2
+      return false
+    elseif sel == len(candidates) + 2
+      return TaskSetup('off')
+    elseif sel == len(candidates) + 1
+      if !has_key(session_tasks, root)
+        session_tasks[root] = {}
+      endif
+      for item in candidates
+        session_tasks[root][item.name] = copy(item.argv)
+      endfor
+      g:VimrcInfo(printf('已添加 %d 个临时任务（本会话有效），Space tr 选择运行', len(candidates)))
+      TaskChanged()
+      return true
+    endif
+    picked = candidates[sel - 1]
+  endif
+  if !has_key(session_tasks, root)
+    session_tasks[root] = {}
+  endif
+  session_tasks[root][picked.name] = copy(picked.argv)
+  g:VimrcInfo(printf('已添加临时任务 %s（本会话有效），Space tr 运行', picked.name))
+  TaskChanged()
+  return true
 enddef
 
 # A command's argument boundaries matter. Keep an identity for the exact
@@ -56,7 +179,7 @@ enddef
 
 def g:VimrcTaskState(): dict<any>
   var running = current.phase ==# 'running'
-  var root = (exists('g:vimrc_tasks') || !empty(history) || running) && LocalSource()
+  var root = (exists('g:vimrc_tasks') || !empty(session_tasks) || !empty(history) || running) && LocalSource()
     ? g:VimrcCachedRoot() : ''
   var tasks = Tasks(root)
   return {
@@ -73,7 +196,7 @@ enddef
 # Native snapshots are frequent. Do not fingerprint argv, read logs, or
 # report a job from a different project or a connected remote workspace.
 def g:VimrcTaskSummary(): dict<any>
-  if (current.phase ==# 'idle' && !exists('g:vimrc_tasks')) || !LocalSource()
+  if (current.phase ==# 'idle' && !exists('g:vimrc_tasks') && empty(session_tasks)) || !LocalSource()
     return {}
   endif
   var root = g:VimrcCachedRoot()
@@ -1074,6 +1197,7 @@ def g:VimrcRerunFailedTask(): bool
   return Start('', 'failed')
 enddef
 
+command! -nargs=? VimrcTaskSetup call TaskSetup(<q-args>)
 command! -nargs=? -complete=customlist,Complete VimrcTask call Start(<q-args>)
 command! -nargs=? -complete=customlist,CompleteRerun VimrcTaskRerun call Start(<q-args>, 'rerun')
 command! VimrcTaskRerunFailed call g:VimrcRerunFailedTask()

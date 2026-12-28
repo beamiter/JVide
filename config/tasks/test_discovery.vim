@@ -274,34 +274,94 @@ def Go(relative: string, row: number): dict<any>
     label: nearest ? names[0] : relative}
 enddef
 
+def CargoPackageName(manifest: string): string
+  if !filereadable(manifest)
+    return ''
+  endif
+  var in_package = false
+  for line in readfile(manifest, '', 200)
+    var trimmed = trim(line)
+    if trimmed =~# '^\[package\]\s*\%(#.*\)\?$'
+      in_package = true
+    elseif trimmed =~# '^\['
+      if in_package
+        break
+      endif
+    elseif in_package
+      var m = matchlist(trimmed, '^name\s*=\s*"\([A-Za-z0-9_-]\+\)"')
+      if !empty(m)
+        return m[1]
+      endif
+    endif
+  endfor
+  return ''
+enddef
+
+def CargoMember(relative: string): dict<string>
+  # Detect workspace member crates (e.g. crates/foo/src/lib.rs) by locating
+  # the nearest nested Cargo.toml strictly under the workspace root.
+  var abs = expand('%:p')
+  if empty(abs) || strlen(abs) <= strlen(relative) + 1
+    return {}
+  endif
+  var root = strpart(abs, 0, strlen(abs) - strlen(relative) - 1)
+  var parts = split(fnamemodify(relative, ':h'), '/')
+  while !empty(parts)
+    var rel_dir = join(parts, '/')
+    var manifest = root .. '/' .. rel_dir .. '/Cargo.toml'
+    if filereadable(manifest)
+      var pkg = CargoPackageName(manifest)
+      if !empty(pkg)
+        return {pkg: pkg, sub: strpart(relative, strlen(rel_dir) + 1), dir: root .. '/' .. rel_dir}
+      endif
+      return {}
+    endif
+    remove(parts, -1)
+  endwhile
+  return {}
+enddef
+
 def CargoTarget(relative: string, check_bins: bool): dict<any>
+  var pkg_args: list<string> = []
+  var rel = relative
+  var pkg_dir = ''
+  if relative !~# '^\%(src\|tests\)/'
+    var member = CargoMember(relative)
+    if empty(member)
+      return {error: '无法确定 Cargo 测试目标'}
+    endif
+    pkg_args = ['-p', member.pkg]
+    rel = member.sub
+    pkg_dir = member.dir
+  endif
   var target: list<string> = []
   var prefix = ''
-  var integration = matchlist(relative, '^tests/\(\w[[:alnum:]_-]*\)\%(/main\)\?\.rs$')
-  var bin = matchlist(relative, '^src/bin/\(\w[[:alnum:]_-]*\)\%(/main\)\?\.rs$')
+  var integration = matchlist(rel, '^tests/\(\w[[:alnum:]_-]*\)\%(/main\)\?\.rs$')
+  var bin = matchlist(rel, '^src/bin/\(\w[[:alnum:]_-]*\)\%(/main\)\?\.rs$')
   if !empty(integration)
     target = ['--test', integration[1]]
   elseif !empty(bin)
     target = ['--bin', bin[1]]
-  elseif relative ==# 'src/main.rs'
+  elseif rel ==# 'src/main.rs'
     # --bins is ambiguous in a package with additional binary targets.
-    if check_bins && isdirectory(expand('%:p:h') .. '/bin')
+    var bin_dir = empty(pkg_dir) ? expand('%:p:h') .. '/bin' : pkg_dir .. '/src/bin'
+    if check_bins && isdirectory(bin_dir)
       return {error: '此项目有多个二进制目标，请在 Cargo 中指定 --bin'}
     endif
     target = ['--bins']
-  elseif relative =~# '^src/\%(\w\+/\)*\w\+\.rs$' && relative !~# '^src/bin/'
+  elseif rel =~# '^src/\%(\w\+/\)*\w\+\.rs$' && rel !~# '^src/bin/'
     target = ['--lib']
-    if relative !=# 'src/lib.rs'
-      var module = substitute(relative[4 : -4], '/mod$', '', '')
+    if rel !=# 'src/lib.rs'
+      var module = substitute(rel[4 : -4], '/mod$', '', '')
       prefix = substitute(module, '/', '::', 'g') .. '::'
     endif
   else
     return {error: '无法确定 Cargo 测试目标'}
   endif
-  return {args: target, prefix: prefix}
+  return {args: pkg_args + target, prefix: prefix}
 enddef
 
-def Cargo(relative: string, row: number): dict<any>
+def Cargo(relative: string, row: number, nextest: bool = false): dict<any>
   var target = CargoTarget(relative, true)
   if has_key(target, 'error')
     return target
@@ -310,6 +370,10 @@ def Cargo(relative: string, row: number): dict<any>
   var names = mapnew(Functions(true, row), (_, item) => target.prefix .. item.label)
   if empty(names)
     return {error: nearest ? NOT_FOUND : NO_TESTS}
+  endif
+  if nextest
+    # cargo-nextest accepts -E exact filters or plain test names after `--`.
+    return {args: target.args + ['--'] + names, label: nearest ? names[0] : relative}
   endif
   # libtest accepts several exact names after --. Never send an empty filter.
   return {args: target.args + ['--', '--exact'] + names, label: nearest ? names[0] : relative}
@@ -420,10 +484,23 @@ export def Discover(runner: string, relative: string, scope: string, lnum: numbe
       return {error: NOT_FOUND}
     endif
     result = {args: [relative .. (nearest ? '::' .. node : '')], label: nearest ? node : relative}
+  elseif runner ==# 'unittest' && relative =~# '\.py$'
+    var mod = substitute(substitute(relative, '\.py$', '', ''), '/', '.', 'g')
+    var node = nearest ? substitute(PythonNode(lnum), '::', '.', 'g') : ''
+    if nearest && empty(node)
+      return {error: NOT_FOUND}
+    endif
+    var spec = empty(node) ? mod : mod .. '.' .. node
+    result = {args: [spec], label: nearest ? node : relative}
   elseif runner ==# 'go'
     result = Go(relative, nearest ? lnum : 0)
-  elseif runner ==# 'cargo'
-    result = Cargo(relative, nearest ? lnum : 0)
+  elseif runner ==# 'cargo' || runner ==# 'nextest'
+    result = Cargo(relative, nearest ? lnum : 0, runner ==# 'nextest')
+  elseif runner ==# 'ctest' && relative =~# '\.\(c\|cc\|cpp\|cxx\|h\|hpp\)$'
+    var base = fnamemodify(relative, ':t:r')
+    result = {args: ['-R', escape(base, '\.^$*+?()[]{}|')], label: base}
+  elseif runner ==# 'julia' && relative =~# '\.jl$'
+    result = {args: [], label: relative}
   elseif index(['jest', 'vitest'], runner) >= 0 && relative =~# '\.[cm]\?[jt]sx\?$'
     if runner ==# 'vitest'
       var problem = VitestPathError(resolve(expand('%:p')))

@@ -94,7 +94,17 @@ def Render(id: number, initial: bool, previous: dict<any>, result: dict<any>)
   endif
   panel.phase = result.phase
   panel.rows = result.rows
-  var lines = ['', printf('  %s  →  %s', string(panel.needle), string(panel.replacement)),
+  var flags_note = ''
+  var opts = get(panel, 'options', {})
+  if !empty(opts)
+    var tags: list<string> = []
+    if get(opts, 'regex', false) | add(tags, 'regex') | endif
+    if get(opts, 'ignore_case', false) | add(tags, 'icase') | endif
+    if get(opts, 'word', false) | add(tags, 'word') | endif
+    if !empty(get(opts, 'glob', '')) | add(tags, 'glob=' .. opts.glob) | endif
+    if !empty(tags) | flags_note = '   [' .. join(tags, ', ') .. ']' | endif
+  endif
+  var lines = ['', printf('  %s  →  %s%s', string(panel.needle), string(panel.replacement), flags_note),
     'Space/x 选行  f 文件  A 全选/清空  Enter 查看  e 改词  r 刷新  a 应用  q 取消']
   var last = ''
   for [i, row] in items(panel.rows)
@@ -165,7 +175,7 @@ def Scan(scoped: list<dict<any>> = [])
     setlocal nomodified nomodifiable
   endtry
   g:VimrcScanReplacements(panel.root, panel.needle, panel.replacement,
-    function(Render, [panel.buf, initial, previous]))
+    function(Render, [panel.buf, initial, previous]), get(panel, 'options', {}))
 enddef
 
 def Refresh(edit: bool)
@@ -328,7 +338,8 @@ def Refuse(scope: dict<any>, reason: string): bool
   return false
 enddef
 
-def Open(needle: string, replacement: string, scope: dict<any> = {}): bool
+def Open(needle: string, replacement: string, scope: dict<any> = {}, options: dict<any> = {}): bool
+  var allow_same = !!get(options, 'regex', false) || !!get(options, 'ignore_case', false)
   if g:VimrcRenameActive() || g:VimrcDocumentActive()
     return Refuse(scope, '请先关闭编辑预览')
   elseif !empty(panel)
@@ -339,7 +350,7 @@ def Open(needle: string, replacement: string, scope: dict<any> = {}): bool
     return false
   elseif !g:VimrcLocalSource() || get(b:, 'vimrc_large_file', 0)
     return Refuse(scope, '请从本地普通文件发起替换')
-  elseif empty(needle) || needle ==# replacement || needle =~# '[\r\n]' || replacement =~# '[\r\n]'
+  elseif empty(needle) || (!allow_same && needle ==# replacement) || needle =~# '[\r\n]' || replacement =~# '[\r\n]'
     return Refuse(scope, '请提供不同的单行查找词和替换内容')
   endif
   var root = g:VimrcProjectRoot('', true)
@@ -366,7 +377,7 @@ def Open(needle: string, replacement: string, scope: dict<any> = {}): bool
   setlocal nowrap nonumber norelativenumber nolist signcolumn=no nofoldenable cursorline
   panel = {buf: bufnr(), win: win_getid(), origin: origin, source: source, tick: tick, view: view,
     root: root, needle: needle,
-    replacement: replacement, phase: 'idle', rows: []}
+    replacement: replacement, options: copy(options), phase: 'idle', rows: []}
   if !empty(scope)
     panel.peek = scope.hits
   endif
@@ -394,15 +405,15 @@ def Open(needle: string, replacement: string, scope: dict<any> = {}): bool
   return true
 enddef
 
-def g:VimrcReplace(needle: string, replacement: string): bool
-  return Open(needle, replacement)
+def g:VimrcReplace(needle: string, replacement: string, options: dict<any> = {}): bool
+  return Open(needle, replacement, {}, options)
 enddef
 
 def g:VimrcReplaceFromPeek(root: string, needle: string, replacement: string, rows: list<dict<any>>): bool
   return Open(needle, replacement, {root: root, hits: rows})
 enddef
 
-def g:VimrcReplacePrompt(text: string = ''): bool
+def g:VimrcReplacePrompt(text: string = '', regex_mode: bool = false): bool
   if g:VimrcRenameActive() || g:VimrcDocumentActive()
     g:VimrcWarn('请先关闭编辑预览')
     return false
@@ -414,15 +425,34 @@ def g:VimrcReplacePrompt(text: string = ''): bool
     return false
   endif
   var source = [win_getid(), bufnr()]
-  var needle = empty(text) ? input('项目查找（区分大小写） ') : text
+  var prompt_label = regex_mode ? '项目正则查找 ' : '项目查找（区分大小写） '
+  var needle = empty(text) ? input(prompt_label) : text
   if empty(needle)
     return false
   endif
-  var replacement = inputdialog('替换为（留空删除） ', '', "\n")
+  var replacement = inputdialog(regex_mode ? '正则替换为（支持 $1..\9，留空删除） ' : '替换为（留空删除） ', '', "\n")
   if replacement ==# "\n" || source !=# [win_getid(), bufnr()]
     return false
   endif
-  return g:VimrcReplace(needle, replacement)
+  var options: dict<any> = {regex: regex_mode}
+  if regex_mode
+    var extra = inputdialog('可选参数（i 忽略大小写 / w 全词 / glob:*.rs，留空跳过） ', '', "\n")
+    if extra ==# "\n" || source !=# [win_getid(), bufnr()]
+      return false
+    endif
+    for tok in split(extra)
+      if tok ==# 'i' || tok ==# '-i'
+        options.ignore_case = true
+      elseif tok ==# 'w' || tok ==# '-w'
+        options.word = true
+      elseif stridx(tok, 'glob:') == 0
+        options.glob = strpart(tok, 5)
+      elseif !has_key(options, 'glob')
+        options.glob = tok
+      endif
+    endfor
+  endif
+  return g:VimrcReplace(needle, replacement, options)
 enddef
 
 def g:VimrcReplaceVisual()
@@ -450,7 +480,8 @@ def g:VimrcReplaceVisual()
   endif
 enddef
 
-command! -nargs=* VimrcReplace call g:VimrcReplacePrompt(<q-args>)
+command! -bang -nargs=* VimrcReplace call g:VimrcReplacePrompt(<q-args>, '<bang>' ==# '!')
+command! -nargs=* VimrcReplaceRegex call g:VimrcReplacePrompt(<q-args>, v:true)
 command! VimrcReplaceWord call g:VimrcReplacePrompt(expand('<cword>'))
 command! VimrcReplacePreview call Resume()
 command! VimrcReplaceUndo call Undo()

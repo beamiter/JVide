@@ -32,7 +32,7 @@ def Finish(token: number, status: number)
     g:VimrcWarn(printf('构建失败（退出码 %d），运行 :JVideBuildStatus 查看日志', status))
   else
     phase = 'ready'
-    g:VimrcInfo('构建完成，重启 Vim 以使用新的 jvide-daemon')
+    g:VimrcInfo('构建完成，运行 :JVideDaemonRestart 热切换新二进制（或重启 Vim）')
     silent doautocmd <nomodeline> User JVideBuildComplete
   endif
 enddef
@@ -91,9 +91,56 @@ def g:JVideConfigureBuild()
   augroup END
 enddef
 
+def g:JVideDaemonRestart()
+  if !exists('*jvide#daemon#Restart')
+    g:VimrcWarn('jvide-daemon 运行时未加载')
+    return
+  endif
+  try
+    var info = jvide#daemon#Restart()
+    g:VimrcInfo(printf('jvide-daemon 已热重启 · PID %d · %s（重连 %d 个服务）',
+      info.pid, info.path, info.detached_sessions))
+  catch
+    g:VimrcWarn('热重启失败: ' .. v:exception)
+  endtry
+enddef
+
+def PrintDaemonStatus(data: dict<any>)
+  if !get(data, 'running', false)
+    g:VimrcInfo('jvide-daemon 未运行 · ' .. get(data, 'path', '(not found)'))
+    return
+  endif
+  var up_s = get(data, 'uptime_ms', 0) / 1000.0
+  echomsg printf('[JVide] jvide-daemon %s · PID %d · 运行 %.1fs · 活跃会话 %d（排空 %d）',
+    string(get(data, 'version', '?')), get(data, 'pid', 0), up_s,
+    get(data, 'active_sessions', 0), get(data, 'draining_sessions', 0))
+  echomsg '  binary: ' .. string(get(data, 'path', ''))
+  var svcs = get(data, 'services', [])
+  if type(svcs) == v:t_list
+    for s in svcs
+      if type(s) == v:t_dict
+        echomsg printf('  %-18s id=%-4s in=%-6d out=%-6d restarts=%d up=%.1fs',
+          string(get(s, 'name', '')), string(get(s, 'id', '')),
+          get(s, 'frames_in', 0), get(s, 'frames_out', 0),
+          get(s, 'restarts', 0), get(s, 'uptime_ms', 0) / 1000.0)
+      endif
+    endfor
+  endif
+enddef
+
+def g:JVideDaemonStatus()
+  if !exists('*jvide#daemon#Metrics')
+    g:VimrcWarn('jvide-daemon 运行时未加载')
+    return
+  endif
+  jvide#daemon#Metrics(PrintDaemonStatus)
+enddef
+
 command! JVideBuild call g:JVideBuild()
 command! JVideBuildStatus call Status()
 command! JVideBuildStop call g:JVideStopBuild()
+command! JVideDaemonRestart call g:JVideDaemonRestart()
+command! JVideDaemonStatus call g:JVideDaemonStatus()
 
 # Preserve old mappings to the bootstrap commands.
 command! VimrcBootstrapRetry call g:JVideBuild()

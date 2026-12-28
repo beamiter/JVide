@@ -19,6 +19,7 @@ const ACTIONS = {
 }
 const ROW_ACTIONS = {t: ['run', 'debug', 'failure', 'log'], d: ['fix', 'code'], h: ['diff']}
 var panel: dict<any> = {}
+var collect_cache: dict<any> = {}
 
 def Identity(): list<any>
   return empty(g:VimrcWorkbenchCapabilities(['simple_file_items'])) ? [] : Data.Identity()
@@ -39,6 +40,18 @@ def Item(identity: list<any>, key: string, row: dict<any>): dict<any>
     search: tolower(printf('%s %s %d:%d', label, detail, row.lnum, row.column))}
 enddef
 
+def SameGroups(a: list<list<dict<any>>>, b: list<list<dict<any>>>): bool
+  for i in range(4)
+    if a[i] is b[i] || (empty(a[i]) && empty(b[i]))
+      continue
+    endif
+    if a[i] !=# b[i]
+      return false
+    endif
+  endfor
+  return true
+enddef
+
 def Collect(identity: list<any>): list<dict<any>>
   if empty(identity)
     return []
@@ -46,17 +59,23 @@ def Collect(identity: list<any>): list<dict<any>>
   # Interleave providers so a long list of symbols cannot hide every test.
   var keys = ['d', 't', 'h', 's']
   var groups = mapnew(keys, (_, key) => Data.Section(key).rows)
+  if !empty(collect_cache) && collect_cache.identity ==# identity && SameGroups(collect_cache.groups, groups)
+    return collect_cache.items
+  endif
   var result: list<dict<any>> = []
-  for i in range(max(mapnew(groups, (_, group) => len(group))))
+  var limit = max(mapnew(groups, (_, group) => len(group)))
+  for i in range(limit)
     for [j, key] in items(keys)
       if i < len(groups[j]) && !empty(trim(groups[j][i].label))
         add(result, Item(identity, key, groups[j][i]))
         if len(result) == 128
+          collect_cache = {identity: identity, groups: groups, items: result}
           return result
         endif
       endif
     endfor
   endfor
+  collect_cache = {identity: identity, groups: groups, items: result}
   return result
 enddef
 
@@ -69,17 +88,31 @@ def g:VimrcWorkbenchFileItems(): list<dict<any>>
     return []
   endif
   var items = Collect(Identity())
-  if !empty(items) && get(g:, 'vimrc_native_file_actions', true)
-    # Resolve readiness once per snapshot, even for a file with 128 tests.
-    var available = g:VimrcWorkbenchCapabilities(values(ACTIONS))
-    for item in items
-      var actions = filter(copy(get(ROW_ACTIONS, item.key, [])), (_, op) => Allowed(op, item, available))
-      if !empty(actions)
-        item.public.actions = actions
-      endif
-    endfor
+  if empty(items)
+    return []
   endif
-  return mapnew(items, (_, item) => item.public)
+  var with_actions = !!get(g:, 'vimrc_native_file_actions', true)
+  var available = with_actions ? g:VimrcWorkbenchCapabilities(values(ACTIONS)) : []
+  var output: list<dict<any>> = []
+  for item in items
+    var pub = copy(item.public)
+    if with_actions
+      var row_ops = get(ROW_ACTIONS, item.key, [])
+      if !empty(row_ops)
+        var actions: list<string> = []
+        for op in row_ops
+          if Allowed(op, item, available)
+            add(actions, op)
+          endif
+        endfor
+        if !empty(actions)
+          pub.actions = actions
+        endif
+      endif
+    endif
+    add(output, pub)
+  endfor
+  return output
 enddef
 
 def Closed(id: number, _: any)

@@ -1,14 +1,11 @@
-use jvide_io::{EventWriter, read_request_line};
+use jvide_io::{EventTx, EventWriter, GIT_REPOSITORY_ENV_VARS, read_request_line};
 use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::io::{
@@ -55,16 +52,6 @@ const MAX_WATCH_TREE_DIRS: usize = 4096;
 // build writing into the worktree) from starving the client forever.
 const WATCH_QUIET_WINDOW: Duration = Duration::from_millis(200);
 const WATCH_HARD_DEADLINE: Duration = Duration::from_millis(1000);
-const GIT_REPOSITORY_ENV_VARS: [&str; 8] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-];
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -128,25 +115,6 @@ enum Event<'a> {
     Error { id: u64, message: String },
 }
 
-#[derive(Clone)]
-struct EventTx {
-    sender: tokio::sync::mpsc::Sender<String>,
-    stalled: Arc<AtomicBool>,
-}
-
-impl EventTx {
-    fn new(sender: tokio::sync::mpsc::Sender<String>) -> Self {
-        Self {
-            sender,
-            stalled: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn is_stalled(&self) -> bool {
-        self.stalled.load(Ordering::Acquire)
-    }
-}
-
 /// Features a client may ask for by name rather than infer from a version
 /// number. The supervisor keeps this dictionary and answers `HasCap()` from it,
 /// and `HasCap()` is truthiness-based, so advertising `watch: false` on a
@@ -161,16 +129,7 @@ async fn send_event(out: &EventTx, evt: &Event<'_>) {
         return;
     }
     if let Ok(line) = serde_json::to_string(evt) {
-        match tokio::time::timeout(Duration::from_secs(2), out.sender.send(line)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => {
-                // One ordered sender owns the queue.  If a client stops
-                // reading for longer than the deadline, fail the protocol
-                // session as a whole instead of spawning unordered overflow
-                // tasks or blocking before stdin EOF can be observed.
-                out.stalled.store(true, Ordering::Release);
-            }
-        }
+        let _ = out.send(line).await;
     }
 }
 
@@ -1105,8 +1064,15 @@ where
         if out_tx.is_stalled() {
             break;
         }
-        let Some(line) = read_request_line(&mut input, MAX_REQUEST_LINE_BYTES).await? else {
-            break;
+        let line = tokio::select! {
+            biased;
+            () = out_tx.wait_stalled() => break,
+            line = read_request_line(&mut input, MAX_REQUEST_LINE_BYTES) => {
+                let Some(line) = line? else {
+                    break;
+                };
+                line
+            }
         };
         while let Some(result) = requests.try_join_next() {
             report_request_completion(result, &out_tx).await;
@@ -1232,8 +1198,15 @@ where
         }
     }
 
-    while let Some(result) = requests.join_next().await {
-        report_request_completion(result, &out_tx).await;
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(result) = requests.join_next().await {
+            report_request_completion(result, &out_tx).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        requests.abort_all();
+        while requests.join_next().await.is_some() {}
     }
     // Dropping the service drops the notify callback that owns the raw-event
     // sender, which ends the debounce task, which releases the last clone of
@@ -1966,7 +1939,7 @@ u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 conflict.txt
     async fn ordered_sender_preserves_replies_across_backpressure() {
         let (sender, mut rx) = tokio::sync::mpsc::channel(1);
         let tx = EventTx::new(sender);
-        tx.sender.send("already queued".to_string()).await.unwrap();
+        tx.send("already queued".to_string()).await.unwrap();
         let producer = tokio::spawn(async move {
             send_event(
                 &tx,

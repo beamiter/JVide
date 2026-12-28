@@ -1,15 +1,14 @@
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod selected_line_preview;
 
-use jvide_io::{EventWriter, read_request_line};
+#[cfg(test)]
+use jvide_io::DEFAULT_EVENT_SEND_TIMEOUT as EVENT_SEND_TIMEOUT;
+use jvide_io::{EventTx, EventWriter, GIT_REPOSITORY_ENV_VARS, read_request_line};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::io::{
@@ -20,11 +19,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinSet};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long one event waits for a full stdout queue before the session is
-/// declared stalled and torn down.  See [`EventTx`].
-const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_GIT_REQUESTS: usize = 4;
 const MAX_REQUEST_PATH_BYTES: usize = 4096;
+/// Bound raw stdout/stderr collected from any single git subprocess so a huge
+/// binary blob or massive diff cannot OOM the shared JVide daemon.
+const MAX_GIT_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
 // Live hunk requests carry whole buffer contents.
 const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 // A valid request may expand sixfold when JSON escapes ASCII control bytes.
@@ -49,6 +49,9 @@ const CAP_HUNK_RANGE: &str = "hunk_range";
 const CAP_REPO_WATCH: &str = "repo_watch";
 const CAP_REF_COMPARE: &str = "ref_compare";
 const CAP_CHANGED_SEARCH: &str = "changed_search";
+const CAP_BRANCH_OPS: &str = "branch_ops";
+const CAP_STASH: &str = "stash";
+const CAP_WORKTREES: &str = "worktrees";
 /// Requests may carry an `exec` argv prefix and an explicit `cwd`, so git can
 /// run on another machine (see [`GitTarget`]).  A client gates on this rather
 /// than sending a prefix an older daemon would silently ignore -- which would
@@ -62,16 +65,6 @@ const MAX_CONCURRENT_REMOTE_GIT_REQUESTS: usize = 2;
 /// seconds of timeout per request behind itself.
 const MAX_QUEUED_REMOTE_GIT_REQUESTS: usize = 32;
 const MAX_EXEC_PREFIX_ELEMENTS: usize = 16;
-const GIT_REPOSITORY_ENV_VARS: [&str; 8] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-];
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -285,6 +278,67 @@ enum Request {
         /// JSON boolean rather than rejecting the whole request.
         #[serde(default, deserialize_with = "lenient_bool")]
         amend: bool,
+        #[serde(default)]
+        exec: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// List local branches with head, upstream and latest subject.
+    #[serde(rename = "branches")]
+    Branches {
+        id: u64,
+        path: String,
+        #[serde(default)]
+        exec: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Switch to, create, or delete a local branch.
+    #[serde(rename = "branch_op")]
+    BranchOp {
+        id: u64,
+        path: String,
+        op: String,
+        name: String,
+        #[serde(default, deserialize_with = "lenient_bool")]
+        force: bool,
+        #[serde(default)]
+        exec: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// List git stash entries.
+    #[serde(rename = "stash_list")]
+    StashList {
+        id: u64,
+        path: String,
+        #[serde(default)]
+        exec: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Push, apply, pop, or drop a stash entry.
+    #[serde(rename = "stash_op")]
+    StashOp {
+        id: u64,
+        path: String,
+        op: String,
+        #[serde(default)]
+        target_ref: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default, deserialize_with = "lenient_bool")]
+        include_untracked: bool,
+        #[serde(default)]
+        exec: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// List git worktrees for the repository.
+    #[serde(rename = "worktrees")]
+    Worktrees {
+        id: u64,
+        path: String,
         #[serde(default)]
         exec: Vec<String>,
         #[serde(default)]
@@ -511,65 +565,65 @@ enum Event {
         /// what git reported.
         summary: String,
     },
+    #[serde(rename = "branches")]
+    Branches {
+        id: u64,
+        branches: Vec<BranchEntry>,
+    },
+    #[serde(rename = "branch_op_result")]
+    BranchOpResult {
+        id: u64,
+        ok: bool,
+        op: String,
+        name: String,
+        message: String,
+    },
+    #[serde(rename = "stash_list")]
+    StashList {
+        id: u64,
+        entries: Vec<StashEntry>,
+    },
+    #[serde(rename = "stash_op_result")]
+    StashOpResult {
+        id: u64,
+        ok: bool,
+        op: String,
+        message: String,
+    },
+    #[serde(rename = "worktrees")]
+    Worktrees {
+        id: u64,
+        worktrees: Vec<WorktreeEntry>,
+    },
     #[serde(rename = "error")]
     Error { id: u64, message: String },
 }
 
-/// The stdout queue, plus one fail-closed bit every clone shares.
-///
-/// Sends used to be awaited with no deadline.  A client that stopped reading
-/// therefore parked whichever task was sending -- and, once the 1024-line queue
-/// filled, the read loop behind it -- for as long as it liked, so stdin EOF was
-/// never observed and the daemon outlived the Vim that started it.  Now one
-/// deadline fails the protocol session as a whole; `wait_stalled` is how the
-/// read loop learns of it while blocked on the next request line.
-#[derive(Clone)]
-struct EventTx {
-    sender: tokio::sync::mpsc::Sender<String>,
-    stalled: Arc<AtomicBool>,
-    stalled_notify: Arc<tokio::sync::Notify>,
+#[derive(Debug, Serialize)]
+struct BranchEntry {
+    name: String,
+    current: bool,
+    upstream: String,
+    hash: String,
+    subject: String,
 }
 
-impl EventTx {
-    fn new(sender: tokio::sync::mpsc::Sender<String>) -> Self {
-        Self {
-            sender,
-            stalled: Arc::new(AtomicBool::new(false)),
-            stalled_notify: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
+#[derive(Debug, Serialize)]
+struct StashEntry {
+    #[serde(rename = "ref")]
+    ref_name: String,
+    hash: String,
+    date: String,
+    subject: String,
+}
 
-    fn is_stalled(&self) -> bool {
-        self.stalled.load(Ordering::Acquire)
-    }
-
-    /// Nothing will read another event: the client hung up, or it stopped
-    /// reading for longer than [`EVENT_SEND_TIMEOUT`].
-    fn is_closed(&self) -> bool {
-        self.is_stalled() || self.sender.is_closed()
-    }
-
-    fn mark_stalled(&self) {
-        if !self.stalled.swap(true, Ordering::AcqRel) {
-            // notify_one stores a permit when the read loop has created but not
-            // yet polled its Notified future; notify_waiters would lose that
-            // transition in precisely that window.
-            self.stalled_notify.notify_one();
-        }
-    }
-
-    /// Resolves once the session is stalled, and never otherwise.
-    async fn wait_stalled(&self) {
-        loop {
-            // Register before checking the bit, so a transition between the
-            // check and the await cannot be lost.
-            let notified = self.stalled_notify.notified();
-            if self.is_stalled() {
-                return;
-            }
-            notified.await;
-        }
-    }
+#[derive(Debug, Serialize)]
+struct WorktreeEntry {
+    path: String,
+    head: String,
+    branch: String,
+    bare: bool,
+    detached: bool,
 }
 
 /// Operations that mutate the index, plus hunk undo whose patch must be based
@@ -605,6 +659,21 @@ enum IndexMutation {
         message: String,
         amend: bool,
     },
+    BranchOp {
+        id: u64,
+        target: GitTarget,
+        op: String,
+        name: String,
+        force: bool,
+    },
+    StashOp {
+        id: u64,
+        target: GitTarget,
+        op: String,
+        target_ref: Option<String>,
+        message: Option<String>,
+        include_untracked: bool,
+    },
     #[cfg(test)]
     Probe {
         id: u64,
@@ -619,7 +688,9 @@ impl IndexMutation {
             Self::HunkStage { id, .. }
             | Self::HunkUndo { id, .. }
             | Self::FileOp { id, .. }
-            | Self::Commit { id, .. } => *id,
+            | Self::Commit { id, .. }
+            | Self::BranchOp { id, .. }
+            | Self::StashOp { id, .. } => *id,
             #[cfg(test)]
             Self::Probe { id, .. } => *id,
         }
@@ -636,6 +707,9 @@ fn protocol_capabilities() -> HashMap<&'static str, bool> {
         (CAP_REF_COMPARE, true),
         (CAP_CHANGED_SEARCH, true),
         (CAP_REMOTE_EXEC, true),
+        (CAP_BRANCH_OPS, true),
+        (CAP_STASH, true),
+        (CAP_WORKTREES, true),
     ])
 }
 
@@ -644,10 +718,7 @@ async fn send_event(out: &EventTx, evt: &Event) {
         return;
     }
     if let Ok(line) = serde_json::to_string(evt) {
-        match tokio::time::timeout(EVENT_SEND_TIMEOUT, out.sender.send(line)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => out.mark_stalled(),
-        }
+        let _ = out.send(line).await;
     }
 }
 
@@ -767,33 +838,84 @@ fn git_command(target: &GitTarget, args: &[&str]) -> tokio::process::Command {
     command
 }
 
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    mut stream: R,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut buf = Vec::new();
+    let mut limited = (&mut stream).take((limit + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|error| format!("failed to read git output: {error}"))?;
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+    }
+    Ok((buf, truncated))
+}
+
 async fn run_git_coded_bytes(
     target: &GitTarget,
     args: &[&str],
     ok_codes: &[i32],
 ) -> Result<Vec<u8>, String> {
-    let output = tokio::time::timeout(GIT_TIMEOUT, git_command(target, args).output())
-        .await
-        .map_err(|_| {
+    let mut command = git_command(target, args);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let run = async {
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("failed to run git: {error}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to open git stdout".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "failed to open git stderr".to_string())?;
+        let (out_res, err_res) = tokio::join!(
+            read_bounded_stream(stdout, MAX_GIT_STDOUT_BYTES),
+            read_bounded_stream(stderr, MAX_GIT_STDERR_BYTES)
+        );
+        let (stdout_bytes, stdout_truncated) = out_res?;
+        let (stderr_bytes, _) = err_res?;
+        if stdout_truncated {
+            let _ = child.kill().await;
+            return Err(format!(
+                "git {} output exceeded {} bytes",
+                args.first().copied().unwrap_or(""),
+                MAX_GIT_STDOUT_BYTES
+            ));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| format!("failed to run git: {error}"))?;
+        Ok((status, stdout_bytes, stderr_bytes))
+    };
+
+    let (status, stdout_bytes, stderr_bytes) =
+        tokio::time::timeout(GIT_TIMEOUT, run).await.map_err(|_| {
             format!(
                 "git {} timed out after {} seconds",
                 args.first().copied().unwrap_or(""),
                 GIT_TIMEOUT.as_secs()
             )
-        })?
-        .map_err(|error| format!("failed to run git: {error}"))?;
+        })??;
 
-    let accepted = output.status.success()
-        || output
-            .status
-            .code()
-            .is_some_and(|code| ok_codes.contains(&code));
+    let accepted = status.success()
+        || status.code().is_some_and(|code| ok_codes.contains(&code));
     if !accepted {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let first = stderr.lines().next().unwrap_or("git command failed");
         return Err(first.to_string());
     }
-    Ok(output.stdout)
+    Ok(stdout_bytes)
 }
 
 async fn run_git_coded(
@@ -823,7 +945,8 @@ async fn run_git_with_input(
     command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     let run = async {
         let mut child = command
             .spawn()
@@ -832,30 +955,59 @@ async fn run_git_with_input(
             .stdin
             .take()
             .ok_or_else(|| "failed to open git stdin".to_string())?;
-        stdin
-            .write_all(input.as_bytes())
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to open git stdout".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "failed to open git stderr".to_string())?;
+        let write_fut = async {
+            stdin
+                .write_all(input.as_bytes())
+                .await
+                .map_err(|error| format!("failed to write git stdin: {error}"))?;
+            drop(stdin);
+            Ok::<(), String>(())
+        };
+        let (write_res, out_res, err_res) = tokio::join!(
+            write_fut,
+            read_bounded_stream(stdout, MAX_GIT_STDOUT_BYTES),
+            read_bounded_stream(stderr, MAX_GIT_STDERR_BYTES)
+        );
+        write_res?;
+        let (stdout_bytes, stdout_truncated) = out_res?;
+        let (stderr_bytes, _) = err_res?;
+        if stdout_truncated {
+            let _ = child.kill().await;
+            return Err(format!(
+                "git {} output exceeded {} bytes",
+                args.first().copied().unwrap_or(""),
+                MAX_GIT_STDOUT_BYTES
+            ));
+        }
+        let status = child
+            .wait()
             .await
-            .map_err(|error| format!("failed to write git stdin: {error}"))?;
-        drop(stdin);
-        child
-            .wait_with_output()
-            .await
-            .map_err(|error| format!("failed to run git: {error}"))
+            .map_err(|error| format!("failed to run git: {error}"))?;
+        Ok((status, stdout_bytes, stderr_bytes))
     };
-    let output = tokio::time::timeout(GIT_TIMEOUT, run).await.map_err(|_| {
-        format!(
-            "git {} timed out after {} seconds",
-            args.first().copied().unwrap_or(""),
-            GIT_TIMEOUT.as_secs()
-        )
-    })??;
+    let (status, stdout_bytes, stderr_bytes) =
+        tokio::time::timeout(GIT_TIMEOUT, run).await.map_err(|_| {
+            format!(
+                "git {} timed out after {} seconds",
+                args.first().copied().unwrap_or(""),
+                GIT_TIMEOUT.as_secs()
+            )
+        })??;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let first = stderr.lines().next().unwrap_or("git command failed");
         return Err(first.to_string());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 fn capped_lines(text: &str) -> Vec<String> {
@@ -2575,6 +2727,35 @@ async fn run_index_mutations(
             } => {
                 handle_commit(id, path, target, message, amend, tx.clone(), permit).await;
             }
+            IndexMutation::BranchOp {
+                id,
+                target,
+                op,
+                name,
+                force,
+            } => {
+                handle_branch_op(id, target, op, name, force, tx.clone(), permit).await;
+            }
+            IndexMutation::StashOp {
+                id,
+                target,
+                op,
+                target_ref,
+                message,
+                include_untracked,
+            } => {
+                handle_stash_op(
+                    id,
+                    target,
+                    op,
+                    target_ref,
+                    message,
+                    include_untracked,
+                    tx.clone(),
+                    permit,
+                )
+                .await;
+            }
             #[cfg(test)]
             IndexMutation::Probe {
                 id,
@@ -2722,6 +2903,284 @@ fn request_id_and_path(req: &Request) -> (u64, Option<Located<'_>>) {
             cwd,
             ..
         } => target!(id, path, exec, cwd),
+        Request::Branches {
+            id,
+            path,
+            exec,
+            cwd,
+        }
+        | Request::BranchOp {
+            id,
+            path,
+            exec,
+            cwd,
+            ..
+        }
+        | Request::StashList {
+            id,
+            path,
+            exec,
+            cwd,
+        }
+        | Request::StashOp {
+            id,
+            path,
+            exec,
+            cwd,
+            ..
+        }
+        | Request::Worktrees {
+            id,
+            path,
+            exec,
+            cwd,
+        } => target!(id, path, exec, cwd),
+    }
+}
+
+fn validate_git_ref_arg(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 256
+        || value.starts_with('-')
+        || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid {label}"));
+    }
+    Ok(())
+}
+
+async fn handle_branches(
+    id: u64,
+    target: GitTarget,
+    tx: EventTx,
+    _permit: OwnedSemaphorePermit,
+) {
+    let args = [
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(HEAD)%09%(refname:short)%09%(upstream:short)%09%(objectname:short)%09%(subject)",
+        "refs/heads",
+    ];
+    match run_git(&target, &args).await {
+        Ok(out) => {
+            let branches = out
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(5, '\t');
+                    let head = parts.next()?;
+                    let name = parts.next()?.to_string();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let upstream = parts.next().unwrap_or("").to_string();
+                    let hash = parts.next().unwrap_or("").to_string();
+                    let subject = parts.next().unwrap_or("").to_string();
+                    Some(BranchEntry {
+                        name,
+                        current: head.trim() == "*",
+                        upstream,
+                        hash,
+                        subject,
+                    })
+                })
+                .collect();
+            send_event(&tx, &Event::Branches { id, branches }).await;
+        }
+        Err(message) => send_event(&tx, &Event::Error { id, message }).await,
+    }
+}
+
+async fn handle_branch_op(
+    id: u64,
+    target: GitTarget,
+    op: String,
+    name: String,
+    force: bool,
+    tx: EventTx,
+    _permit: OwnedSemaphorePermit,
+) {
+    if let Err(message) = validate_git_ref_arg(&name, "branch name") {
+        send_event(
+            &tx,
+            &Event::BranchOpResult {
+                id,
+                ok: false,
+                op,
+                name,
+                message,
+            },
+        )
+        .await;
+        return;
+    }
+    let result = match op.as_str() {
+        "switch" => run_git(&target, &["switch", "--", &name]).await,
+        "create" => run_git(&target, &["switch", "-c", &name]).await,
+        "delete" => {
+            let flag = if force { "-D" } else { "-d" };
+            run_git(&target, &["branch", flag, "--", &name]).await
+        }
+        _ => Err(format!("unsupported branch op: {op}")),
+    };
+    let (ok, message) = match result {
+        Ok(out) => (true, out.trim().to_string()),
+        Err(err) => (false, err),
+    };
+    send_event(
+        &tx,
+        &Event::BranchOpResult {
+            id,
+            ok,
+            op,
+            name,
+            message,
+        },
+    )
+    .await;
+}
+
+async fn handle_stash_list(
+    id: u64,
+    target: GitTarget,
+    tx: EventTx,
+    _permit: OwnedSemaphorePermit,
+) {
+    let args = ["stash", "list", "--format=%gd%x09%h%x09%cr%x09%s"];
+    match run_git(&target, &args).await {
+        Ok(out) => {
+            let entries = out
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.splitn(4, '\t');
+                    let ref_name = parts.next()?.to_string();
+                    if ref_name.is_empty() {
+                        return None;
+                    }
+                    let hash = parts.next().unwrap_or("").to_string();
+                    let date = parts.next().unwrap_or("").to_string();
+                    let subject = parts.next().unwrap_or("").to_string();
+                    Some(StashEntry {
+                        ref_name,
+                        hash,
+                        date,
+                        subject,
+                    })
+                })
+                .collect();
+            send_event(&tx, &Event::StashList { id, entries }).await;
+        }
+        Err(message) => send_event(&tx, &Event::Error { id, message }).await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_stash_op(
+    id: u64,
+    target: GitTarget,
+    op: String,
+    target_ref: Option<String>,
+    message: Option<String>,
+    include_untracked: bool,
+    tx: EventTx,
+    _permit: OwnedSemaphorePermit,
+) {
+    let result = match op.as_str() {
+        "push" => {
+            let mut args: Vec<&str> = vec!["stash", "push"];
+            if include_untracked {
+                args.push("--include-untracked");
+            }
+            let msg_owned = message.unwrap_or_default();
+            if !msg_owned.trim().is_empty() {
+                if msg_owned.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    Err("invalid stash message".to_string())
+                } else {
+                    args.push("-m");
+                    args.push(msg_owned.trim());
+                    run_git(&target, &args).await
+                }
+            } else {
+                run_git(&target, &args).await
+            }
+        }
+        "apply" | "pop" | "drop" => {
+            let mut args: Vec<&str> = vec!["stash", op.as_str()];
+            let ref_owned = target_ref.unwrap_or_default();
+            if !ref_owned.is_empty() {
+                if let Err(err) = validate_git_ref_arg(&ref_owned, "stash reference") {
+                    Err(err)
+                } else {
+                    args.push(&ref_owned);
+                    run_git(&target, &args).await
+                }
+            } else {
+                run_git(&target, &args).await
+            }
+        }
+        _ => Err(format!("unsupported stash op: {op}")),
+    };
+    let (ok, msg) = match result {
+        Ok(out) => (true, out.trim().to_string()),
+        Err(err) => (false, err),
+    };
+    send_event(
+        &tx,
+        &Event::StashOpResult {
+            id,
+            ok,
+            op,
+            message: msg,
+        },
+    )
+    .await;
+}
+
+async fn handle_worktrees(
+    id: u64,
+    target: GitTarget,
+    tx: EventTx,
+    _permit: OwnedSemaphorePermit,
+) {
+    match run_git(&target, &["worktree", "list", "--porcelain"]).await {
+        Ok(out) => {
+            let mut worktrees = Vec::new();
+            let mut current: Option<WorktreeEntry> = None;
+            for line in out.lines().chain(std::iter::once("")) {
+                if line.is_empty() {
+                    if let Some(entry) = current.take() {
+                        worktrees.push(entry);
+                    }
+                    continue;
+                }
+                if let Some(path) = line.strip_prefix("worktree ") {
+                    if let Some(entry) = current.take() {
+                        worktrees.push(entry);
+                    }
+                    current = Some(WorktreeEntry {
+                        path: path.to_string(),
+                        head: String::new(),
+                        branch: String::new(),
+                        bare: false,
+                        detached: false,
+                    });
+                } else if let Some(entry) = current.as_mut() {
+                    if let Some(head) = line.strip_prefix("HEAD ") {
+                        entry.head = head.chars().take(12).collect();
+                    } else if let Some(branch) = line.strip_prefix("branch ") {
+                        entry.branch = branch
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(branch)
+                            .to_string();
+                    } else if line == "bare" {
+                        entry.bare = true;
+                    } else if line == "detached" {
+                        entry.detached = true;
+                    }
+                }
+            }
+            send_event(&tx, &Event::Worktrees { id, worktrees }).await;
+        }
+        Err(message) => send_event(&tx, &Event::Error { id, message }).await,
     }
 }
 
@@ -3177,13 +3636,102 @@ where
                     .await;
                 }
             }
+            Request::Branches { id, .. } => {
+                let tx = out_tx.clone();
+                pools
+                    .spawn(&mut requests, id, remote, tx.clone(), move |permit| {
+                        handle_branches(id, target, tx, permit)
+                    })
+                    .await;
+            }
+            Request::BranchOp {
+                id,
+                op,
+                name,
+                force,
+                ..
+            } => {
+                if index_lane
+                    .send(IndexMutation::BranchOp {
+                        id,
+                        target,
+                        op,
+                        name,
+                        force,
+                    })
+                    .await
+                    .is_err()
+                {
+                    send_event(
+                        &out_tx,
+                        &Event::Error {
+                            id,
+                            message: "index mutation queue unavailable".to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            Request::StashList { id, .. } => {
+                let tx = out_tx.clone();
+                pools
+                    .spawn(&mut requests, id, remote, tx.clone(), move |permit| {
+                        handle_stash_list(id, target, tx, permit)
+                    })
+                    .await;
+            }
+            Request::StashOp {
+                id,
+                op,
+                target_ref,
+                message,
+                include_untracked,
+                ..
+            } => {
+                if index_lane
+                    .send(IndexMutation::StashOp {
+                        id,
+                        target,
+                        op,
+                        target_ref,
+                        message,
+                        include_untracked,
+                    })
+                    .await
+                    .is_err()
+                {
+                    send_event(
+                        &out_tx,
+                        &Event::Error {
+                            id,
+                            message: "index mutation queue unavailable".to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            Request::Worktrees { id, .. } => {
+                let tx = out_tx.clone();
+                pools
+                    .spawn(&mut requests, id, remote, tx.clone(), move |permit| {
+                        handle_worktrees(id, target, tx, permit)
+                    })
+                    .await;
+            }
         }
     }
 
     drop(index_tx);
     drop(remote_index_tx);
-    while let Some(result) = requests.join_next().await {
-        report_request_completion(result, &out_tx).await;
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(result) = requests.join_next().await {
+            report_request_completion(result, &out_tx).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        requests.abort_all();
+        while requests.join_next().await.is_some() {}
     }
     // Pollers hold event senders even with the input pipe closed. Cancel them
     // before waiting for the writer, or a retired session would poll forever.

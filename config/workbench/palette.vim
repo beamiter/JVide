@@ -125,11 +125,12 @@ def Presentation(entry: dict<string>): dict<any>
     if entry.command =~# '^Simple'
       add(initials, initials[0][1 :])
     endif
+    var display = trim(printf('  %-28S  %-30S  %s', entry.label, command, hint), ' ', 2)
     saved = {
       id: entry.id, command: tolower(command), fields: fields, initials: initials,
       provider: substitute(tolower(entry.command), '^simple', '', ''),
       hint: hint, search: tolower(join(fields + initials + [hint])),
-      display: trim(printf('  %-28S  %-30S  %s', entry.label, command, hint), ' ', 2),
+      display: display, display_width: strwidth(display),
     }
     presentations[entry.id] = saved
   endif
@@ -241,18 +242,27 @@ def Matches(candidates: list<dict<any>>, raw: string): list<dict<any>>
   var query = tolower(raw)
   var words = split(query)
   var groups: list<list<dict<any>>> = [[], [], [], [], []]
-  for row in candidates
-    var matched = true
-    for word in words
-      if stridx(row.search, word) < 0
-        matched = false
-        break
+  if len(words) == 1
+    var single = words[0]
+    for row in candidates
+      if stridx(row.search, single) >= 0
+        add(groups[ExactScore(row, raw, query)], row)
       endif
     endfor
-    if matched
-      add(groups[ExactScore(row, raw, query)], row)
-    endif
-  endfor
+  else
+    for row in candidates
+      var matched = true
+      for word in words
+        if stridx(row.search, word) < 0
+          matched = false
+          break
+        endif
+      endfor
+      if matched
+        add(groups[ExactScore(row, raw, query)], row)
+      endif
+    endfor
+  endif
   var rows = flattennew(reverse(groups), 1)
   return empty(rows) ? FuzzyMatches(candidates, words) : rows
 enddef
@@ -260,7 +270,7 @@ enddef
 # The cached columns use minimum widths. A long label or command can
 # still push a shortcut past the right edge even on a full-size menu.
 def Row(row: dict<any>, width: number): string
-  if width >= 72 && strwidth(row.display) <= width
+  if width >= 72 && row.display_width <= width
     return row.display
   endif
   var label = strpart(row.display, 0, 2) .. row.fields[1]

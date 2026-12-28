@@ -70,6 +70,7 @@ enddef
 const MARKS = {error: 'E', warning: 'W', info: 'I', hint: 'H'}
 const STYLES = {error: 'VimrcInspectorError', warning: 'WarningMsg', info: 'Type', hint: 'Comment'}
 const PHASES = {setup: '○', stale: '↻', running: '…', done: '✓', failed: '✗', timeout: '!', cancelled: '–'}
+var test_section_cache: dict<any> = {}
 
 # The same projection is used again at dispatch, even when changedtick
 # is identical. Diagnostics and hunk boundaries can change independently.
@@ -90,6 +91,14 @@ export def Section(key: string): dict<any>
   elseif key ==# 't'
     data = g:VimrcTestIndex(true)
     title = '测试 · ' .. (empty(get(data, 'runner', '')) ? '未配置' : data.runner)
+    if get(data, 'plain', false)
+        && get(test_section_cache, 'buf', -1) == bufnr()
+        && get(test_section_cache, 'tick', -1) == b:changedtick
+        && get(test_section_cache, 'revision', -1) == get(data, 'revision', -2)
+        && get(test_section_cache, 'runner', '') ==# get(data, 'runner', '')
+        && get(test_section_cache, 'title', '') ==# title
+      return test_section_cache.group
+    endif
   else
     data = Snapshot('simpletreesitter#SymbolSnapshot', [bufnr(), LIMIT])
     title = '符号'
@@ -137,8 +146,13 @@ export def Section(key: string): dict<any>
     endif
     add(rows, row)
   endfor
-  return Group(key, title, rows, get(data, 'partial', false)
+  var group = Group(key, title, rows, get(data, 'partial', false)
     || max([len(items), get(data, 'total', 0)]) > LIMIT)
+  if key ==# 't' && get(data, 'plain', false)
+    test_section_cache = {buf: bufnr(), tick: b:changedtick, revision: get(data, 'revision', -1),
+      runner: get(data, 'runner', ''), title: title, group: group}
+  endif
+  return group
 enddef
 
 export def Model(): dict<any>

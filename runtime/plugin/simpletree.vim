@@ -468,12 +468,82 @@ if g:simpletree_set_default_mapping && maparg('<leader>e', 'n') ==# ''
 endif
 
 # ---------------- 自动命令 ----------------
+def SafeLeavePre()
+  try
+    g:SimpleTreeCaptureWidth(true)
+  catch
+  endtry
+  if exists('*simpletree#PersistSessionState')
+    try
+      simpletree#PersistSessionState()
+    catch
+    endtry
+  endif
+  if exists('*simpletree#Stop')
+    try
+      simpletree#Stop()
+    catch
+    endtry
+  endif
+enddef
+
+def SafeCaptureWidth()
+  try
+    g:SimpleTreeCaptureWidth()
+  catch
+  endtry
+enddef
+
+def SafeWinLeave()
+  if &filetype ==# 'simpletree'
+    SafeCaptureWidth()
+  endif
+enddef
+
+def SafeOnWindowEnter()
+  if exists('*simpletree#OnWindowEnter')
+    simpletree#OnWindowEnter()
+  endif
+enddef
+
+def SafeClosePath()
+  if &filetype ==# 'simpletree' && exists('*simpletree#ClosePath')
+    simpletree#ClosePath()
+  endif
+enddef
+
+def SafeAutoFollow()
+  if get(g:, 'simpletree_auto_follow', 1) && exists('*simpletree#AutoFollow')
+    try
+      simpletree#AutoFollow()
+    catch
+    endtry
+  endif
+enddef
+
+def SafeUpdateDecorations()
+  if exists('*simpletree#UpdateDecorations')
+    try
+      simpletree#UpdateDecorations()
+    catch
+    endtry
+  endif
+enddef
+
+def SafeMaybeAutoRefresh(trigger: string)
+  if exists('*simpletree#Refresh')
+    try
+      g:SimpleTreeMaybeAutoRefresh(trigger)
+    catch
+    endtry
+  endif
+enddef
+
 augroup SimpleTreeBackend
   autocmd!
   # 展开集合和宽度一样，最后一次机会就在这里：:qa 不走 Close()，所以
   # EndFrontendSession() 的那次保存对"退出 Vim"这条路径是够不着的。
-  autocmd VimLeavePre * try | call g:SimpleTreeCaptureWidth(true)
-        \ | call simpletree#PersistSessionState() | call simpletree#Stop() | catch | endtry
+  autocmd VimLeavePre * SafeLeavePre()
 augroup END
 
 augroup SimpleTreeWidthPersistence
@@ -481,35 +551,31 @@ augroup SimpleTreeWidthPersistence
   autocmd FileType simpletree call g:SimpleTreeInstallWidthMappings()
   autocmd VimResized,TabEnter * call RefitTree()
   if exists('##WinResized')
-    autocmd WinResized * try | call g:SimpleTreeCaptureWidth() | catch | endtry
+    autocmd WinResized * SafeCaptureWidth()
     autocmd WinResized * if exists('*simpletree#ScheduleLayout') | call simpletree#ScheduleLayout() | endif
   endif
   autocmd VimResized,TabEnter * if exists('*simpletree#ScheduleLayout') | call simpletree#ScheduleLayout() | endif
-  autocmd WinLeave * if &filetype ==# 'simpletree' |
-        \ try | call g:SimpleTreeCaptureWidth() | catch | endtry |
-        \ endif
+  autocmd WinLeave * SafeWinLeave()
 augroup END
 
 augroup SimpleTreeAutoFollow
   autocmd!
-  autocmd WinEnter,TabEnter * call simpletree#OnWindowEnter()
-  autocmd WinLeave,BufWinLeave * if &filetype ==# 'simpletree' | call simpletree#ClosePath() | endif
+  autocmd WinEnter,TabEnter * SafeOnWindowEnter()
+  autocmd WinLeave,BufWinLeave * SafeClosePath()
   # 进入任意缓冲区后尝试自动跟随；仅在启用时生效
-  autocmd BufEnter * if get(g:, 'simpletree_auto_follow', 1) |
-        \ try | call simpletree#AutoFollow() | catch | endtry |
-        \ endif
+  autocmd BufEnter * SafeAutoFollow()
 augroup END
 
 augroup SimpleTreeDecorations
   autocmd!
   # 缓冲区脏状态变化时只重绘装饰，不重扫文件系统
-  autocmd TextChanged,TextChangedI,BufWritePost * try | call simpletree#UpdateDecorations() | catch | endtry
+  autocmd TextChanged,TextChangedI,BufWritePost * SafeUpdateDecorations()
 augroup END
 
 augroup SimpleTreeAutoRefresh
   autocmd!
   # 当 Vim 获得焦点时检查外部变化，可独立关闭。
-  autocmd FocusGained * try | call g:SimpleTreeMaybeAutoRefresh('focus') | catch | endtry
+  autocmd FocusGained * SafeMaybeAutoRefresh('focus')
   # CursorHold 只作为触发器，实际最小间隔由 simpletree_auto_refresh_interval 控制。
-  autocmd CursorHold * try | call g:SimpleTreeMaybeAutoRefresh('idle') | catch | endtry
+  autocmd CursorHold * SafeMaybeAutoRefresh('idle')
 augroup END

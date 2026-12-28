@@ -282,6 +282,14 @@ impl Config {
     }
 
     fn load_global() -> Result<Self> {
+        if let Some(path) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("simplecc/simplecc.json"))
+            .filter(|path| path.exists())
+        {
+            return Self::load(&path);
+        }
         if let Some(path) = std::env::var_os("HOME")
             .map(PathBuf::from)
             .map(|home| home.join(".config/simplecc/simplecc.json"))
@@ -418,6 +426,114 @@ impl Default for Config {
                 filetypes: vec!["julia".to_string()],
                 root_patterns: vec!["Project.toml".to_string(), "JuliaProject.toml".to_string()],
                 initialization_options: Some(json!({ "useFormatterConfigDefaults": true })),
+                settings: None,
+                priority: 0,
+            },
+        );
+
+        servers.insert(
+            "ruff".to_string(),
+            ServerConfig {
+                command: "ruff".to_string(),
+                args: vec!["server".to_string()],
+                filetypes: vec!["python".to_string()],
+                root_patterns: vec![
+                    "pyproject.toml".to_string(),
+                    "ruff.toml".to_string(),
+                    ".ruff.toml".to_string(),
+                ],
+                initialization_options: None,
+                settings: None,
+                priority: -10,
+            },
+        );
+
+        servers.insert(
+            "bash-language-server".to_string(),
+            ServerConfig {
+                command: "bash-language-server".to_string(),
+                args: vec!["start".to_string()],
+                filetypes: vec!["sh".to_string(), "bash".to_string()],
+                root_patterns: vec![".git".to_string()],
+                initialization_options: None,
+                settings: None,
+                priority: 0,
+            },
+        );
+
+        servers.insert(
+            "yaml-language-server".to_string(),
+            ServerConfig {
+                command: "yaml-language-server".to_string(),
+                args: vec!["--stdio".to_string()],
+                filetypes: vec!["yaml".to_string()],
+                root_patterns: vec![".git".to_string()],
+                initialization_options: None,
+                settings: None,
+                priority: 0,
+            },
+        );
+
+        servers.insert(
+            "vscode-json-language-server".to_string(),
+            ServerConfig {
+                command: "vscode-json-language-server".to_string(),
+                args: vec!["--stdio".to_string()],
+                filetypes: vec!["json".to_string(), "jsonc".to_string()],
+                root_patterns: vec![".git".to_string()],
+                initialization_options: None,
+                settings: None,
+                priority: 0,
+            },
+        );
+
+        servers.insert(
+            "taplo".to_string(),
+            ServerConfig {
+                command: "taplo".to_string(),
+                args: vec!["lsp".to_string(), "stdio".to_string()],
+                filetypes: vec!["toml".to_string()],
+                root_patterns: vec!["Cargo.toml".to_string(), "pyproject.toml".to_string(), ".git".to_string()],
+                initialization_options: None,
+                settings: None,
+                priority: 0,
+            },
+        );
+
+        servers.insert(
+            "neocmakelsp".to_string(),
+            ServerConfig {
+                command: "neocmakelsp".to_string(),
+                args: vec!["--stdio".to_string()],
+                filetypes: vec!["cmake".to_string()],
+                root_patterns: vec!["CMakeLists.txt".to_string(), ".git".to_string()],
+                initialization_options: None,
+                settings: None,
+                priority: 0,
+            },
+        );
+
+        servers.insert(
+            "dockerfile-language-server".to_string(),
+            ServerConfig {
+                command: "docker-langserver".to_string(),
+                args: vec!["--stdio".to_string()],
+                filetypes: vec!["dockerfile".to_string()],
+                root_patterns: vec![".git".to_string()],
+                initialization_options: None,
+                settings: None,
+                priority: 0,
+            },
+        );
+
+        servers.insert(
+            "zls".to_string(),
+            ServerConfig {
+                command: "zls".to_string(),
+                args: vec![],
+                filetypes: vec!["zig".to_string()],
+                root_patterns: vec!["build.zig".to_string(), ".git".to_string()],
+                initialization_options: None,
                 settings: None,
                 priority: 0,
             },

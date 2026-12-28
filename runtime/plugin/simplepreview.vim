@@ -1,4 +1,4 @@
-vim9script
+vim9script noclear
 if exists('g:loaded_simplepreview')
   finish
 endif
@@ -17,7 +17,15 @@ command! -bang -nargs=? SimplePreviewImage simplepreview_media#Preview('image', 
 command! -bang -nargs=? SimplePreviewVideo simplepreview_media#Preview('video', <q-args>, <bang>0 ? true : false)
 command! SimplePreviewMediaStatus echo simplepreview_media#Status()
 command! SimplePreviewMediaStop simplepreview_media#Stop()
+def SafeStop()
+  if exists('*simplepreview#Stop')
+    simplepreview#Stop()
+  endif
+  if exists('*simplepreview_media#Stop')
+    simplepreview_media#Stop()
+  endif
+enddef
 augroup SimplePreview
   autocmd!
-  autocmd VimLeavePre * simplepreview#Stop() | simplepreview_media#Stop()
+  autocmd VimLeavePre * SafeStop()
 augroup END

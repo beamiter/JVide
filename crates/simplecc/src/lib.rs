@@ -1170,17 +1170,31 @@ async fn handle_request(
             // Track filetype
             uri_ft.lock().await.insert(uri.clone(), language_id.clone());
 
-            let clients = {
-                let mut registry = registry.write().await;
-                if let Some(ref mut registry) = *registry {
-                    match registry.ensure_server(&language_id, &uri).await {
-                        Ok(Some(_name)) => registry.clients_for_filetype(&language_id),
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
+            let (mut any_running, missing) = {
+                let mut guard = registry.write().await;
+                match guard.as_mut() {
+                    Some(reg) => reg.prepare_missing_servers(&language_id, &uri),
+                    None => (false, Vec::new()),
                 }
             };
+            // Spawn and initialize any missing servers WITHOUT holding the
+            // registry write lock so other languages stay responsive during
+            // slow cold starts (e.g. julia-lsp or rust-analyzer).
+            for plan in missing {
+                let emit_not_found = plan.primary || !any_running;
+                if let Ok(Some(started)) =
+                    registry::launch_prepared_server(plan, emit_not_found).await
+                {
+                    let mut guard = registry.write().await;
+                    if let Some(reg) = guard.as_mut() {
+                        any_running = true;
+                        reg.commit_started_server(started).await;
+                    } else {
+                        let _ = started.client.shutdown().await;
+                    }
+                }
+            }
+            let clients = filetype_clients(&registry, &language_id).await;
             for client in clients {
                 let _ = client.did_open(&uri, &language_id, version, &text).await;
             }
@@ -2198,7 +2212,7 @@ async fn handle_request(
                                 json!({
                                     "name": i.name,
                                     "kind": types::symbol_kind_label(i.kind),
-                                    "uri": i.uri.to_string(),
+                                    "uri": types::decode_uri(i.uri.as_str()),
                                     "line": i.selection_range.start.line,
                                     "character": i.selection_range.start.character,
                                     "detail": i.detail,

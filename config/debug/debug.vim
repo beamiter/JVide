@@ -14,6 +14,7 @@ const ACTIVE = ['starting', 'running', 'paused', 'stopping']
 var serial = 0
 var epoch = 0
 var state: dict<any> = {}
+var watches: list<string> = []
 var repaint = -1
 var deadline = -1
 
@@ -22,7 +23,9 @@ def Reset()
   state = {id: serial, phase: 'idle', root: '', file: '', name: '', note: '',
     epoch: epoch, waiting: false, frames: [], frame: 0, variables: [], trail: [],
     thread: 0, pending: {}, output: [], partial: '', reason: '', exit: -1, reveal: [],
-    points: {}, revisions: {}, temporary: 0, configured: false, adapter: [], pins: {}, before: {}}
+    points: {}, revisions: {}, temporary: 0, temporary_file: '', configured: false,
+    adapter: [], adapter_id: 'python', pins: {}, before: {},
+    watches: copy(watches), watch_values: {}}
 enddef
 
 def Active(): bool
@@ -60,6 +63,7 @@ def View(tab: string = '', open: bool = false)
   var model = {phase: state.phase, name: empty(state.name) ? expand('%:t') : state.name,
     epoch: state.epoch, note: state.note, reason: state.reason, frames: state.frames, frame: state.frame,
     variables: state.variables, trail: state.trail, pins: state.pins, waiting: state.waiting,
+    watches: state.watches, watch_values: state.watch_values,
     output: empty(state.partial) ? state.output : state.output + [state.partial]}
   Panel.Render(model, tab, open)
 enddef
@@ -163,26 +167,35 @@ def SetBreakpoints(path: string)
   var wanted = copy(get(state.points, path, []))
   var revision = get(state.revisions, path, 0) + 1
   state.revisions[path] = revision
-  Request('setBreakpoints', {source: {path: path}, sourceModified: false,
-    breakpoints: mapnew(wanted, (_, line) => ({line: line}))},
+  var specs: list<dict<any>> = []
+  for line in wanted
+    var item: dict<any> = {line: line}
+    var cond = Marks.Condition(path, line)
+    if !empty(cond)
+      item.condition = cond
+    endif
+    add(specs, item)
+  endfor
+  Request('setBreakpoints', {source: {path: path}, sourceModified: false, breakpoints: specs},
     {path: path, revision: revision, lines: wanted})
 enddef
 
-def SyncBreakpoints()
+def SyncBreakpoints(force_path: string = '')
   if !Active() || state.phase ==# 'stopping'
     return
   endif
   var updated = Marks.All(state.root)
   if state.temporary > 0
-    var values = get(updated, state.file, [])
-    updated[state.file] = uniq(sort(values + [state.temporary], 'n'))
+    var tfile = empty(state.temporary_file) ? state.file : state.temporary_file
+    var values = get(updated, tfile, [])
+    updated[tfile] = uniq(sort(values + [state.temporary], 'n'))
   endif
   var paths = uniq(sort(keys(state.points) + keys(updated)))
   var prior = state.points
   state.points = updated
   if state.configured
     for path in paths
-      if get(updated, path, []) !=# get(prior, path, [])
+      if path ==# force_path || get(updated, path, []) !=# get(prior, path, [])
         SetBreakpoints(path)
       endif
     endfor
@@ -211,6 +224,15 @@ def Variables(ref: number)
   endif
 enddef
 
+def EvalWatches(frame_id: number)
+  state.watches = copy(watches)
+  state.watch_values = {}
+  for expr in state.watches
+    Request('evaluate', {expression: expr, frameId: frame_id, context: 'watch'},
+      {watch: expr})
+  endfor
+enddef
+
 def LoadFrame(pos: number)
   var frame = get(state.frames, pos, {})
   if empty(frame)
@@ -222,6 +244,9 @@ def LoadFrame(pos: number)
   state.variables = []
   state.waiting = true
   Request('scopes', {frameId: frame.id})
+  if !empty(watches)
+    EvalWatches(frame.id)
+  endif
 enddef
 
 def CanFollow(): bool
@@ -316,9 +341,11 @@ def Trace(body: dict<any>)
   state.frames = frames
   # A one-shot test stop must not turn into a persistent breakpoint in
   # a loop. Preserve any explicit user breakpoint at the same location.
-  if state.temporary > 0 && !empty(frames) && frames[0].file ==# state.file
+  var tfile = empty(state.temporary_file) ? state.file : state.temporary_file
+  if state.temporary > 0 && !empty(frames) && frames[0].file ==# tfile
       && frames[0].line == state.temporary
     state.temporary = 0
+    state.temporary_file = ''
     SyncBreakpoints()
   endif
   if empty(frames)
@@ -384,7 +411,7 @@ def Reply(packet: dict<any>)
     throw 'JVide: mismatched debug response'
   endif
   var detail = pending.context
-  if index(['stackTrace', 'scopes', 'variables', 'threads'], cmd) >= 0 && pending.epoch != state.epoch
+  if index(['stackTrace', 'scopes', 'variables', 'threads', 'evaluate'], cmd) >= 0 && pending.epoch != state.epoch
     return
   endif
   if cmd ==# 'setBreakpoints' && get(state.revisions, detail.path, -1) != detail.revision
@@ -393,6 +420,16 @@ def Reply(packet: dict<any>)
   var success: any = get(packet, 'success', false)
   if type(success) != v:t_bool || !success
     var note = Text(get(packet, 'message', 'Debug request failed'))
+    if cmd ==# 'evaluate'
+      if has_key(detail, 'watch')
+        state.watch_values[detail.watch] = {error: note}
+        View()
+      else
+        Log(printf('eval %s => error: %s' .. "\n", get(detail, 'expr', ''), note))
+        g:VimrcWarn('求值失败  ' .. note)
+      endif
+      return
+    endif
     if index(['variables', 'scopes', 'stackTrace', 'pause', 'threads', 'setExceptionBreakpoints'], cmd) >= 0
       state.waiting = false
       state.note = note
@@ -424,6 +461,19 @@ def Reply(packet: dict<any>)
     Scopes(body)
   elseif cmd ==# 'variables'
     Values(body)
+  elseif cmd ==# 'evaluate'
+    var val = Text(get(body, 'result', ''), 1024)
+    var kind = Text(get(body, 'type', ''), 48)
+    var ref = Num(get(body, 'variablesReference', 0))
+    if has_key(detail, 'watch')
+      state.watch_values[detail.watch] = {value: val, type: kind, ref: ref}
+      View()
+    else
+      var expr = get(detail, 'expr', '')
+      var summary = empty(kind) ? printf('%s = %s', expr, val) : printf('%s = %s (%s)', expr, val, kind)
+      Log(summary .. "\n")
+      g:VimrcInfo(summary)
+    endif
   elseif cmd ==# 'threads'
     var thread = get(get(body, 'threads', []), 0, {})
     if Num(get(thread, 'id', -1), -1) >= 0
@@ -519,7 +569,8 @@ def Start(kind: string, row: dict<any>)
   state.reveal = Source()
   try
     Wire.Start(target.adapter, (packet) => Message(token, packet), (code, error) => Ended(token, code, error))
-    Request('initialize', {clientID: 'jvide', clientName: 'JVide', adapterID: 'python',
+    Request('initialize', {clientID: 'jvide', clientName: 'JVide',
+      adapterID: get(target, 'adapter_id', 'python'),
       locale: 'en-US', linesStartAt1: true, columnsStartAt1: true, pathFormat: 'path',
       supportsVariableType: true, supportsVariablePaging: true,
       supportsRunInTerminalRequest: false, supportsStartDebuggingRequest: false})
@@ -630,24 +681,153 @@ def g:JVideDebugSummary(): dict<any>
   return !Active() && Plan.Local() ? {phase: 'idle', epoch: state.epoch} : {}
 enddef
 
+def CondBreakpoint(expr_arg: string)
+  var source = Plan.Context()
+  if Active() && (state.root !=# source.root || &modified)
+    throw 'JVide: 请在当前调试项目中保存文件后再改动断点'
+  endif
+  var expr = expr_arg
+  if empty(expr)
+    var current = Marks.Condition(source.file, line('.'))
+    expr = input('条件断点表达式（留空清除条件）: ', current)
+  endif
+  var has_cond = Marks.SetCondition(source.root, source.file, line('.'), expr)
+  g:VimrcInfo((has_cond ? '条件断点 [' .. trim(expr) .. ']  ' : '已清除条件  ')
+    .. expand('%:t') .. ':' .. line('.'))
+  SyncBreakpoints(source.file)
+  Changed()
+enddef
+
+def ListBreakpoints()
+  var root = Active() ? state.root : g:VimrcProjectRoot('', true)
+  if empty(root)
+    throw 'JVide: 请先在本地项目中打开文件'
+  endif
+  var rows = Marks.List(root)
+  if empty(rows)
+    g:VimrcInfo('当前项目没有断点')
+    return
+  endif
+  var prefix = root ==# '/' ? '/' : root .. '/'
+  var lines: list<string> = []
+  for item in rows
+    var rel = stridx(item.path, prefix) == 0 ? strpart(item.path, strlen(prefix)) : item.path
+    var tag = empty(item.condition) ? '' : '  if ' .. item.condition
+    add(lines, printf('%s:%d%s', rel, item.line, tag))
+  endfor
+  echomsg '[JVide] 断点 (' .. len(lines) .. '): ' .. join(lines, ' | ')
+enddef
+
+def RunUntil()
+  if state.phase !=# 'paused' || state.thread < 0 || !SameProject()
+    throw 'JVide: 请在暂停状态下使用运行到光标'
+  endif
+  var source = Plan.Context()
+  if source.root !=# state.root || &modified
+    throw 'JVide: 请在当前调试项目中保存文件后再运行到光标'
+  endif
+  var target_line = line('.')
+  if index(get(Marks.All(state.root), source.file, []), target_line) < 0
+    state.temporary_file = source.file
+    state.temporary = target_line
+    SyncBreakpoints(source.file)
+  endif
+  Control('continue')
+enddef
+
+def EvalExpression(expr_arg: string)
+  if state.phase !=# 'paused' || empty(state.frames) || !SameProject()
+    throw 'JVide: 请在暂停状态下求值'
+  endif
+  var expr = trim(expr_arg)
+  if empty(expr)
+    var default_expr = expand('<cword>')
+    expr = trim(input('求值表达式: ', default_expr))
+  endif
+  if empty(expr)
+    return
+  endif
+  if strlen(expr) > 256 || expr =~# '[[:cntrl:]]'
+    throw 'JVide: 表达式格式无效或过长'
+  endif
+  var frame = get(state.frames, state.frame, {})
+  if empty(frame)
+    throw 'JVide: 当前没有可用的栈帧'
+  endif
+  Request('evaluate', {expression: expr, frameId: frame.id, context: 'repl'}, {expr: expr})
+enddef
+
+def WatchOp(remove_mode: bool, expr_arg: string)
+  var expr = trim(expr_arg)
+  if remove_mode
+    if empty(expr)
+      watches = []
+      state.watches = []
+      state.watch_values = {}
+      g:VimrcInfo('已清空所有监视表达式')
+    else
+      filter(watches, (_, item) => item !=# expr)
+      state.watches = copy(watches)
+      if has_key(state.watch_values, expr)
+        remove(state.watch_values, expr)
+      endif
+      g:VimrcInfo('已移除监视  ' .. expr)
+    endif
+    View()
+    return
+  endif
+  if empty(expr)
+    expr = trim(input('监视表达式: ', expand('<cword>')))
+  endif
+  if empty(expr)
+    return
+  endif
+  if strlen(expr) > 256 || expr =~# '[[:cntrl:]]'
+    throw 'JVide: 监视表达式无效或过长'
+  endif
+  if index(watches, expr) < 0
+    if len(watches) >= 16
+      throw 'JVide: 最多添加 16 个监视表达式'
+    endif
+    add(watches, expr)
+  endif
+  state.watches = copy(watches)
+  g:VimrcInfo('已添加监视  ' .. expr)
+  if state.phase ==# 'paused' && !empty(state.frames)
+    var frame = get(state.frames, state.frame, {})
+    if !empty(frame)
+      Request('evaluate', {expression: expr, frameId: frame.id, context: 'watch'}, {watch: expr})
+    endif
+  endif
+  View()
+enddef
+
 def g:JVideDebugActions(): dict<bool>
   var local = Plan.Local()
   var same = SameProject()
   var active = Active()
   var can_start = local && !active && !&modified && !g:VimrcTaskState().running
   var paused = same && state.phase ==# 'paused' && state.thread >= 0
-  return {file: can_start, test: can_start && Tests.CanDebug(g:VimrcCachedRoot()),
+  return {file: can_start, test: can_start && Plan.Language() ==# 'python' && Tests.CanDebug(g:VimrcCachedRoot()),
     breakpoint: local && (!active || (same && !&modified)),
+    cond: local && (!active || (same && !&modified)),
+    breakpoints: local || same,
     clear: local && (!active || (same && !&modified)),
-    continue: paused, next: paused, into: paused, out: paused,
+    continue: paused, until: paused && local && !&modified,
+    next: paused, into: paused, out: paused,
     pause: same && state.phase ==# 'running', stop: same && active && state.phase !=# 'stopping',
     locals: paused, stack: paused, pin: paused && !state.waiting && empty(state.trail),
+    eval: paused && !empty(state.frames),
+    watch: local || same, unwatch: !empty(watches),
     output: same && (!empty(state.output) || !empty(state.partial) || active),
     panel: (local && !active) || (same && active)}
 enddef
 
 def g:JVideDebug(command: string = '', row: dict<any> = {}): bool
-  var cmd = empty(command) ? 'panel' : command
+  var raw = trim(command)
+  var space = stridx(raw, ' ')
+  var cmd = empty(raw) ? 'panel' : space >= 0 ? strpart(raw, 0, space) : raw
+  var arg = space >= 0 ? trim(strpart(raw, space + 1)) : ''
   try
     var actions = g:JVideDebugActions()
     if !has_key(actions, cmd)
@@ -661,6 +841,16 @@ def g:JVideDebug(command: string = '', row: dict<any> = {}): bool
     endif
     if cmd ==# 'breakpoint' || cmd ==# 'clear'
       Breakpoint(cmd ==# 'clear')
+    elseif cmd ==# 'cond'
+      CondBreakpoint(arg)
+    elseif cmd ==# 'breakpoints'
+      ListBreakpoints()
+    elseif cmd ==# 'until'
+      RunUntil()
+    elseif cmd ==# 'eval'
+      EvalExpression(arg)
+    elseif cmd ==# 'watch' || cmd ==# 'unwatch'
+      WatchOp(cmd ==# 'unwatch', arg)
     elseif cmd ==# 'file' || cmd ==# 'test'
       Start(cmd, row)
     elseif cmd ==# 'pin'
@@ -689,7 +879,10 @@ def g:JVideDebug(command: string = '', row: dict<any> = {}): bool
   return true
 enddef
 
-def Complete(prefix: string, _: string, _: number): list<string>
+def Complete(prefix: string, cmdline: string, _: number): list<string>
+  if stridx(trim(cmdline), ' ') >= 0 && cmdline =~# '\s\S\+\s'
+    return []
+  endif
   return filter(sort(keys(g:JVideDebugActions())), (_, key) => stridx(key, prefix) == 0)
 enddef
 
@@ -717,5 +910,5 @@ def g:JVideConfigureDebug()
 enddef
 
 Reset()
-command! -nargs=? -complete=customlist,Complete JVideDebug call g:JVideDebug(<q-args>)
+command! -nargs=* -complete=customlist,Complete JVideDebug call g:JVideDebug(<q-args>)
 g:JVideConfigureDebug()

@@ -25,6 +25,14 @@ symlinks, reads ~/.vimrc.before, loads the modules in config/, then reads
 :JVideBuildStatus       Show status and the tail of the build log.
                                                         *:JVideBuildStop*
 :JVideBuildStop         Cancel the build.
+                                                      *:JVideDaemonRestart*
+:JVideDaemonRestart     Hot-restart the shared jvide-daemon process to pick
+                        up a newly built binary without restarting Vim.
+                        Active plugin sessions automatically reconnect.
+                                                       *:JVideDaemonStatus*
+:JVideDaemonStatus      Query the live hub status (version, PID, uptime,
+                        active/draining sessions, and per-service frame
+                        counters and restarts).
 
 Live colors                                              *jvide-colors*
 
@@ -1111,10 +1119,20 @@ failed line in the current buffer.  CTRL-E opens the run log if no location
 is available.  If the source or provider changed, reopen the picker.
 
                                                     *:VimrcTestSetup*
-:VimrcTestSetup [name]  Choose pytest, go, cargo, jest, vitest or off.
-                        Confirmation never runs a command.  Only enable a
-                        runner in a trusted checkout.  Personal settings in
-                        g:vimrc_tests take precedence over session presets.
+:VimrcTestSetup [name]  Choose cargo, go, jest, pytest, vitest, nextest,
+                        unittest, ctest, julia or off. Confirmation never
+                        runs a command. Only enable a runner in a trusted
+                        checkout. Personal settings in g:vimrc_tests take
+                        precedence over session presets.
+                                                    *:VimrcTaskSetup*
+:VimrcTaskSetup [name]  Read-only project probe (Cargo, Go, Python, npm,
+                        Make, CMake) to register an opt-in session task
+                        without executing anything or writing project files.
+                                                  *:VimrcReplaceRegex*
+:VimrcReplaceRegex      Open the project replacement preview in regex mode
+                        (safe $1..$9 / \1..\9 capture-group expansion; no
+                        \= expression evaluation). :VimrcReplace! also
+                        opens in regex mode.
 
 Settings for ~/.vimrc.before (optional) ~
   g:vimrc_discover_tests = 0        Skip discovery without a runner
@@ -1163,17 +1181,23 @@ The debugger accepts the same python -m pytest argument list as |:VimrcTestSetup
 
   :JVideDebug                 Space dd    Show the debugger
   :JVideDebug breakpoint      Space db    Toggle a session breakpoint
+  :JVideDebug cond [expr]                 Set or clear a conditional breakpoint
+  :JVideDebug breakpoints                 List project breakpoints
   :JVideDebug clear                       Clear this project's breakpoints
-  :JVideDebug file            Space df    Launch the saved Python file
+  :JVideDebug file            Space df    Launch the saved source file
   :JVideDebug test            Space dt    Launch the nearest pytest case
   :JVideDebug continue        Space dc    Resume the paused thread
+  :JVideDebug until                       Run to cursor (one-shot breakpoint)
   :JVideDebug next            Space dn    Step over
   :JVideDebug into            Space di    Step in
   :JVideDebug out             Space do    Step out
   :JVideDebug pause           Space dp    Pause the running program
   :JVideDebug stop            Space dx    End the session
-  :JVideDebug locals          Space dv    Inspect locals
+  :JVideDebug locals          Space dv    Inspect locals and watch expressions
   :JVideDebug pin             Space dw    Pin the local under the cursor
+  :JVideDebug eval [expr]                 Evaluate expression in current frame
+  :JVideDebug watch [expr]                Add an expression to the watch list
+  :JVideDebug unwatch [expr]              Remove one or all watch expressions
   :JVideDebug stack           Space ds    Show the call stack
   :JVideDebug output          Space dl    Inspect recent output
 
@@ -1193,15 +1217,21 @@ to 1,024 characters per value.  No expression is evaluated to refresh a pin.
 
 Set g:jvide_debug_adapter_python to a Python executable with debugpy installed.
 Set g:jvide_debug_python for file launches.  Tests use their configured runner.
+For Go, install Delve (dlv) or set g:jvide_debug_go_adapter. For Rust/C/C++,
+set g:jvide_debug_native_program (and optionally g:jvide_debug_lldb_adapter
+for lldb-dap/codelldb) to launch an explicit user-selected binary.
 Set g:jvide_debug_auto_panel to 0 to show only the stop marker automatically.
 
 Shared Rust backend                                      *jvide-daemon*
 
 Set |g:jvide_daemon_path| before startup to use a different build. Use >
     :echo jvide#daemon#Status()
-<to inspect the process and its active sessions. A service restart closes
-only its logical session. A new session gets a fresh id. Late replies for
-the retired id are ignored.
+    :JVideDaemonStatus
+    :JVideDaemonRestart
+<to inspect the process, query live hub metrics (?<Tab>id<Tab>status), or
+hot-restart the daemon after |:JVideBuild| without restarting Vim. A service
+restart closes only its logical session. A new session gets a fresh id. Late
+replies for the retired id are ignored.
 
 The stdio command is "jvide-daemon serve". Open a logical session with
 +<Tab>id<Tab>service, send service<Tab>id<Tab>payload, close it with

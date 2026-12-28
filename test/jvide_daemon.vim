@@ -84,6 +84,29 @@ if !empty(owned)
   assert_equal(1, count(host.services, 'simplefinder'))
   assert_equal(1, count(host.services, 'simplemarkdown'))
 endif
+
+# Verify hub ? status metrics and hot restart without restarting Vim.
+var metrics_reply: dict<any> = {}
+def CaptureMetrics(data: dict<any>)
+  metrics_reply = data
+enddef
+assert_true(jvide#daemon#Metrics(CaptureMetrics))
+WaitFor(() => !empty(metrics_reply), 'Hub status metrics reply')
+assert_true(get(metrics_reply, 'running', false))
+assert_equal(host.pid, get(metrics_reply, 'pid', 0))
+assert_true(get(metrics_reply, 'active_sessions', 0) >= 2)
+assert_true(type(get(metrics_reply, 'services', [])) == v:t_list)
+
+var before_restart_pid = host.pid
+var restart_info = jvide#daemon#Restart()
+assert_true(restart_info.restarted)
+assert_notequal(before_restart_pid, restart_info.pid)
+WaitFor(() => jvide#daemon#Status().pid == restart_info.pid
+  && simplefinder#core#Negotiated() && simplemarkdown#core#Negotiated(),
+  'Hot daemon restart recovery')
+host = jvide#daemon#Status()
+assert_equal(restart_info.pid, host.pid)
+
 simplefinder#Stop()
 assert_equal(0, count(jvide#daemon#Status().services, 'simplefinder'))
 assert_equal(host.pid, jvide#daemon#Status().pid)

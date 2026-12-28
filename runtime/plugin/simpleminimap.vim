@@ -1,4 +1,4 @@
-vim9script
+vim9script noclear
 
 if exists('g:loaded_simpleminimap')
   finish
@@ -152,52 +152,105 @@ if g:simpleminimap_set_default_mapping && maparg('<leader>mm', 'n') ==# ''
   nmap <silent> <leader>mm <Plug>(simpleminimap-toggle)
 endif
 
-simpleminimap#SetupHighlights()
+def DefineDefaultHighlights()
+  highlight default link SimpleMinimapNormal Comment
+  highlight default link SimpleMinimapViewport Visual
+  highlight default link SimpleMinimapCursor Search
+  highlight default link SimpleMinimapSearch IncSearch
+  highlight default link SimpleMinimapSelection VisualNOS
+  highlight default link SimpleMinimapSign WarningMsg
+  highlight default link SimpleMinimapSignError ErrorMsg
+  highlight default link SimpleMinimapSignWarning WarningMsg
+  highlight default link SimpleMinimapSignInfo MoreMsg
+  highlight default link SimpleMinimapSignAdd DiffAdd
+  highlight default link SimpleMinimapSignChange DiffChange
+  highlight default link SimpleMinimapSignDelete DiffDelete
+  highlight default link SimpleMinimapMark Identifier
+  highlight default link SimpleMinimapShadeLow NonText
+  highlight default link SimpleMinimapShadeMid Comment
+  highlight default link SimpleMinimapShadeHigh Normal
+  highlight default link SimpleMinimapSynComment Comment
+  highlight default link SimpleMinimapSynString String
+  highlight default link SimpleMinimapSynKeyword Statement
+  highlight default link SimpleMinimapSynType Type
+  highlight default link SimpleMinimapTitle Title
+enddef
+
+DefineDefaultHighlights()
+
+def CallLoaded(fn: string, args: list<any> = [])
+  if exists('*' .. fn)
+    try
+      call(fn, args)
+    catch
+    endtry
+  endif
+enddef
+
+def SafeMaybeAutoOpen()
+  if get(g:, 'simpleminimap_auto_open', 0) || exists('*simpleminimap#MaybeAutoOpen')
+    try
+      simpleminimap#MaybeAutoOpen()
+    catch
+    endtry
+  endif
+enddef
+
+def SafeColorScheme()
+  if exists('*simpleminimap#OnColorScheme')
+    try
+      simpleminimap#OnColorScheme()
+    catch
+    endtry
+  else
+    DefineDefaultHighlights()
+  endif
+enddef
 
 augroup SimpleMinimap
   autocmd!
-  autocmd BufEnter,WinEnter * try | call simpleminimap#OnContextChanged() | catch | endtry
+  autocmd BufEnter,WinEnter * CallLoaded('simpleminimap#OnContextChanged')
   # A popup does not move with the window it floats over, so it has to be put
   # back after anything that can change the layout.
-  autocmd WinEnter,WinNew,WinClosed,TabEnter,VimResized * try | call simpleminimap#RepositionSurfaces() | catch | endtry
+  autocmd WinEnter,WinNew,WinClosed,TabEnter,VimResized * CallLoaded('simpleminimap#RepositionSurfaces')
   # Runs after every other plugin's WinEnter handler has had its turn, so a
   # statusline manager that rewrites &l:statusline cannot blank the minimap.
-  autocmd BufWinEnter,WinEnter * try | call simpleminimap#ReassertWindow(win_getid()) | catch | endtry
-  autocmd TextChanged,TextChangedI,BufWritePost * try | call simpleminimap#OnTextChanged(str2nr(expand('<abuf>'))) | catch | endtry
+  autocmd BufWinEnter,WinEnter * CallLoaded('simpleminimap#ReassertWindow', [win_getid()])
+  autocmd TextChanged,TextChangedI,BufWritePost * CallLoaded('simpleminimap#OnTextChanged', [str2nr(expand('<abuf>'))])
   # SimpleRemote fills a virtual remote:// buffer with setbufline() from a
   # channel callback, which fires no TextChanged; it announces the fill with
   # this User event and names the buffer in g:simpleremote_event.bufnr.
   # Inert without SimpleRemote: nothing else fires the event.
-  autocmd User SimpleRemoteBufferRead try | call simpleminimap#OnTextChanged(get(get(g:, 'simpleremote_event', {}), 'bufnr', 0)) | catch | endtry
-  autocmd CursorMoved,CursorMovedI * try | call simpleminimap#OnCursorMoved(win_getid()) | catch | endtry
-  autocmd TabEnter * try | call simpleminimap#OnContextChanged() | catch | endtry
-  autocmd TabEnter * try | call simpleminimap#MaybeAutoOpen() | catch | endtry
-  autocmd VimEnter * try | call simpleminimap#MaybeAutoOpen() | catch | endtry
-  autocmd CursorHold,CursorHoldI * try | call simpleminimap#OnSignsChanged(str2nr(expand('<abuf>'))) | catch | endtry
+  autocmd User SimpleRemoteBufferRead CallLoaded('simpleminimap#OnTextChanged', [get(get(g:, 'simpleremote_event', {}), 'bufnr', 0)])
+  autocmd CursorMoved,CursorMovedI * CallLoaded('simpleminimap#OnCursorMoved', [win_getid()])
+  autocmd TabEnter * CallLoaded('simpleminimap#OnContextChanged')
+  autocmd TabEnter * SafeMaybeAutoOpen()
+  autocmd VimEnter * SafeMaybeAutoOpen()
+  autocmd CursorHold,CursorHoldI * CallLoaded('simpleminimap#OnSignsChanged', [str2nr(expand('<abuf>'))])
   # :grep / :make / :lvimgrep replace a whole overlay source at once; waiting
   # for the next CursorHold would leave the previous result set on screen for
   # up to 'updatetime'.
-  autocmd QuickFixCmdPost * try | call simpleminimap#OnOverlaysChanged() | catch | endtry
-  autocmd User SimpleResultsChanged call simpleminimap#OnResultsChanged()
-  autocmd User SimpleMultiChanged call simpleminimap#QueueOverlay('selections', bufnr())
-  autocmd User SimpleCCDiagnosticsChanged call simpleminimap#QueueOverlay('signs', 0)
-  autocmd WinClosed * try | call simpleminimap#OnWinClosed(str2nr(expand('<amatch>'))) | catch | endtry
-  autocmd BufWipeout * try | call simpleminimap#OnBufferWipeout(str2nr(expand('<abuf>'))) | catch | endtry
-  autocmd ColorScheme * try | call simpleminimap#OnColorScheme() | catch | endtry
-  autocmd VimLeavePre * try | call simpleminimap#Stop() | catch | endtry
+  autocmd QuickFixCmdPost * CallLoaded('simpleminimap#OnOverlaysChanged')
+  autocmd User SimpleResultsChanged CallLoaded('simpleminimap#OnResultsChanged')
+  autocmd User SimpleMultiChanged CallLoaded('simpleminimap#QueueOverlay', ['selections', bufnr()])
+  autocmd User SimpleCCDiagnosticsChanged CallLoaded('simpleminimap#QueueOverlay', ['signs', 0])
+  autocmd WinClosed * CallLoaded('simpleminimap#OnWinClosed', [str2nr(expand('<amatch>'))])
+  autocmd BufWipeout * CallLoaded('simpleminimap#OnBufferWipeout', [str2nr(expand('<abuf>'))])
+  autocmd ColorScheme * SafeColorScheme()
+  autocmd VimLeavePre * CallLoaded('simpleminimap#Stop')
   if exists('##WinScrolled')
-    autocmd WinScrolled * try | call simpleminimap#OnWinScrolled(str2nr(expand('<amatch>'))) | catch | endtry
+    autocmd WinScrolled * CallLoaded('simpleminimap#OnWinScrolled', [str2nr(expand('<amatch>'))])
   endif
   if exists('##WinResized')
-    autocmd WinResized * try | call simpleminimap#OnResized() | catch | endtry
+    autocmd WinResized * CallLoaded('simpleminimap#OnResized')
   endif
   if exists('##TabNewEntered')
-    autocmd TabNewEntered * try | call simpleminimap#MaybeAutoOpen() | catch | endtry
+    autocmd TabNewEntered * SafeMaybeAutoOpen()
   endif
   if exists('##OptionSet')
-    autocmd OptionSet tabstop try | call simpleminimap#OnTextChanged(bufnr()) | catch | endtry
-    autocmd OptionSet ambiwidth,emoji,display try | call simpleminimap#OnResized() | catch | endtry
-    autocmd OptionSet filetype,buftype try | call simpleminimap#OnContextChanged() | catch | endtry
-    autocmd OptionSet ignorecase,smartcase,casemap,encoding,regexpengine try | call simpleminimap#OnSearchOptionsChanged() | catch | endtry
+    autocmd OptionSet tabstop CallLoaded('simpleminimap#OnTextChanged', [bufnr()])
+    autocmd OptionSet ambiwidth,emoji,display CallLoaded('simpleminimap#OnResized')
+    autocmd OptionSet filetype,buftype CallLoaded('simpleminimap#OnContextChanged')
+    autocmd OptionSet ignorecase,smartcase,casemap,encoding,regexpengine CallLoaded('simpleminimap#OnSearchOptionsChanged')
   endif
 augroup END

@@ -2128,14 +2128,14 @@ impl LspClient {
         if result.is_null() {
             return Ok(Some(vec![]));
         }
-        if let Ok(infos) = serde_json::from_value::<Vec<lsp_types::SymbolInformation>>(result) {
-            return Ok(Some(
-                infos
-                    .iter()
+        if let Ok(response) = serde_json::from_value::<lsp_types::WorkspaceSymbolResponse>(result) {
+            let converted = match response {
+                lsp_types::WorkspaceSymbolResponse::Flat(infos) => infos
+                    .into_iter()
                     .map(|i| types::DocumentSymbolItem {
-                        name: i.name.clone(),
+                        name: i.name,
                         kind: types::symbol_kind_label(i.kind).to_string(),
-                        detail: Some(i.location.uri.to_string()),
+                        detail: Some(types::decode_uri(i.location.uri.as_str())),
                         line: i.location.range.start.line,
                         character: i.location.range.start.character,
                         end_line: i.location.range.end.line,
@@ -2143,7 +2143,31 @@ impl LspClient {
                         children: vec![],
                     })
                     .collect(),
-            ));
+                lsp_types::WorkspaceSymbolResponse::Nested(symbols) => symbols
+                    .into_iter()
+                    .map(|s| {
+                        let (uri, range) = match s.location {
+                            lsp_types::OneOf::Left(loc) => (loc.uri, Some(loc.range)),
+                            lsp_types::OneOf::Right(wloc) => (wloc.uri, None),
+                        };
+                        let (line, character, end_line, end_character) = match range {
+                            Some(r) => (r.start.line, r.start.character, r.end.line, r.end.character),
+                            None => (0, 0, 0, 0),
+                        };
+                        types::DocumentSymbolItem {
+                            name: s.name,
+                            kind: types::symbol_kind_label(s.kind).to_string(),
+                            detail: Some(types::decode_uri(uri.as_str())),
+                            line,
+                            character,
+                            end_line,
+                            end_character,
+                            children: vec![],
+                        }
+                    })
+                    .collect(),
+            };
+            return Ok(Some(converted));
         }
         Ok(Some(vec![]))
     }
@@ -2842,11 +2866,11 @@ impl LspClient {
             .map(|i| types::CallHierarchyItem {
                 name: i.name.clone(),
                 kind: types::symbol_kind_label(i.kind).to_string(),
-                uri: i.uri.to_string(),
+                uri: types::decode_uri(i.uri.as_str()),
                 line: i.selection_range.start.line,
                 character: i.selection_range.start.character,
                 detail: i.detail.clone(),
-                raw: None,
+                raw: serde_json::to_value(i).ok(),
             })
             .collect())
     }
@@ -2872,11 +2896,11 @@ impl LspClient {
             .map(|i| types::CallHierarchyItem {
                 name: i.name.clone(),
                 kind: types::symbol_kind_label(i.kind).to_string(),
-                uri: i.uri.to_string(),
+                uri: types::decode_uri(i.uri.as_str()),
                 line: i.selection_range.start.line,
                 character: i.selection_range.start.character,
                 detail: i.detail.clone(),
-                raw: None,
+                raw: serde_json::to_value(i).ok(),
             })
             .collect())
     }
@@ -3324,7 +3348,7 @@ fn convert_call_hierarchy_item(item: lsp_types::CallHierarchyItem) -> types::Cal
         line: item.selection_range.start.line,
         character: item.selection_range.start.character,
         detail: item.detail.clone(),
-        raw: Some(item),
+        raw: serde_json::to_value(item).ok(),
     }
 }
 
@@ -3782,8 +3806,10 @@ while True:
             .call_hierarchy_prepare("file:///tmp/a.py", 0, 4)
             .await
             .unwrap();
+        let root_item: lsp_types::CallHierarchyItem =
+            serde_json::from_value(root[0].raw.clone().unwrap()).unwrap();
         let callers = client
-            .call_hierarchy_incoming(root[0].raw.as_ref().unwrap())
+            .call_hierarchy_incoming(&root_item)
             .await
             .unwrap();
         let calls = json!(&callers);
@@ -4424,9 +4450,16 @@ fn client_capabilities() -> ClientCapabilities {
             completion: Some(CompletionClientCapabilities {
                 completion_item: Some(CompletionItemCapability {
                     snippet_support: Some(true),
+                    commit_characters_support: Some(true),
+                    insert_replace_support: Some(true),
+                    preselect_support: Some(true),
                     documentation_format: Some(vec![MarkupKind::PlainText, MarkupKind::Markdown]),
                     resolve_support: Some(CompletionItemCapabilityResolveSupport {
-                        properties: vec!["documentation".to_string(), "detail".to_string()],
+                        properties: vec![
+                            "documentation".to_string(),
+                            "detail".to_string(),
+                            "additionalTextEdits".to_string(),
+                        ],
                     }),
                     ..Default::default()
                 }),
@@ -4570,6 +4603,16 @@ fn client_capabilities() -> ClientCapabilities {
             }),
             linked_editing_range: Some(LinkedEditingRangeClientCapabilities {
                 ..Default::default()
+            }),
+            range_formatting: Some(DynamicRegistrationClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            code_lens: Some(DynamicRegistrationClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            diagnostic: Some(DiagnosticClientCapabilities {
+                dynamic_registration: Some(false),
+                related_document_support: Some(false),
             }),
             ..Default::default()
         }),

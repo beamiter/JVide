@@ -22,11 +22,15 @@ vim
   +persistent_undo= 的 Vim。构建需要 Rust 1.88+、Cargo、C/C++ 编译器和链接器。
   Cargo 首次构建可能需要联网取得依赖及锁定版本的 Vim9 语法库。
 - 安装器把 =~/.vimrc= 链接到检出目录，备份已有文件，失败时回滚链接。
-  =--dry-run= 预览操作。=--profile full= 额外把 =simplecc.json= 链接到
-  =${XDG_CONFIG_HOME:-$HOME/.config}/simplecc/simplecc.json=。
+  =--dry-run= 预览操作，=--uninstall= 撤销本检出目录的链接并恢复最新备份。
+  =--profile full= 额外把 =simplecc.json= 链接到
+  =${XDG_CONFIG_HOME:-$HOME/.config}/simplecc/simplecc.json=，=--profile all=
+  同时安装 =~/.vimrc=、=simplecc.json= 与 =~/.local/bin/jvide=。
 - 只运行 =./utils/install.sh= 时完全离线，直接加载内置的 Vim9 组件。
-  随时可在仓库根目录执行 =./utils/build.sh= 或在 Vim 内执行 =:JVideBuild=。
-  编译完成后重启 Vim。临时试用可直接执行 =vim -Nu "$PWD/.vimrc"=。
+  随时可在仓库根目录执行 =./utils/build.sh=（支持 =--debug=、=--offline=、
+  =--jobs N=）或在 Vim 内执行 =:JVideBuild=。编译完成后可执行 =:JVideDaemonRestart=
+  热切换新二进制（或重启 Vim），用 =:JVideDaemonStatus= 查看实时后端统计。
+  临时试用可直接执行 =vim -Nu "$PWD/.vimrc"=。
 - =rg= 支持项目搜索与替换，=ruff= 和 =shellcheck= 支持快速修复，Nerd Font
   提供界面图标。各语言服务器按需安装。用 =:JVideHealth!= 查看本机状态。
 
@@ -37,7 +41,12 @@ vim
 
 #+begin_src sh
 ./utils/install.sh --profile launcher
+jvide --version
 jvide --doctor
+jvide --doctor --json
+jvide --completion bash
+jvide --last-session
+jvide --session mywork
 jvide --host anvil --terminal .
 jvide --tui src/app.py:42:8
 jvide --tui src/app.py:42:8 tests/test_app.py:15

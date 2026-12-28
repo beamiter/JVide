@@ -1,4 +1,4 @@
-vim9script
+vim9script noclear
 
 if exists('g:loaded_simplemarkdown')
   finish
@@ -119,31 +119,35 @@ endif
 
 simplemarkdown#SetupHighlights()
 
+def SafeCall(fn: string, args: list<any> = [])
+  try
+    call(fn, args)
+  catch
+  endtry
+enddef
+
 augroup SimpleMarkdown
   autocmd!
-  autocmd TextChanged,TextChangedI,BufWritePost *
-    \ try | call simplemarkdown#OnTextChanged(str2nr(expand('<abuf>'))) | catch | endtry
-  autocmd BufWritePost * try | call simplemarkdown#OnWritten(str2nr(expand('<abuf>'))) | catch | endtry
-  autocmd CursorMoved,CursorMovedI *
-    \ try | call simplemarkdown#OnCursorMoved(win_getid()) | catch | endtry
-  autocmd BufEnter,WinEnter * try | call simplemarkdown#OnContextChanged() | catch | endtry
-  autocmd WinClosed * try | call simplemarkdown#OnWinClosed(str2nr(expand('<amatch>'))) | catch | endtry
-  autocmd BufWipeout * try | call simplemarkdown#OnBufferWipeout(str2nr(expand('<abuf>'))) | catch | endtry
-  autocmd ColorScheme * try | call simplemarkdown#SetupHighlights() | catch | endtry
-  autocmd VimLeavePre * try | call simplemarkdown#Stop() | catch | endtry
-  autocmd FileType * try | call simplemarkdown#MaybeAutoOpen() | catch | endtry
-  autocmd FileType * try | call simplemarkdown#SetupFolding() | catch | endtry
-  autocmd VimEnter * try | call simplemarkdown#MaybeAutoOpen() | catch | endtry
+  autocmd TextChanged,TextChangedI,BufWritePost * SafeCall('simplemarkdown#OnTextChanged', [str2nr(expand('<abuf>'))])
+  autocmd BufWritePost * SafeCall('simplemarkdown#OnWritten', [str2nr(expand('<abuf>'))])
+  autocmd CursorMoved,CursorMovedI * SafeCall('simplemarkdown#OnCursorMoved', [win_getid()])
+  autocmd BufEnter,WinEnter * SafeCall('simplemarkdown#OnContextChanged')
+  autocmd WinClosed * SafeCall('simplemarkdown#OnWinClosed', [str2nr(expand('<amatch>'))])
+  autocmd BufWipeout * SafeCall('simplemarkdown#OnBufferWipeout', [str2nr(expand('<abuf>'))])
+  autocmd ColorScheme * SafeCall('simplemarkdown#SetupHighlights')
+  autocmd VimLeavePre * SafeCall('simplemarkdown#Stop')
+  autocmd FileType * SafeCall('simplemarkdown#MaybeAutoOpen')
+  autocmd FileType * SafeCall('simplemarkdown#SetupFolding')
+  autocmd VimEnter * SafeCall('simplemarkdown#MaybeAutoOpen')
   if exists('##WinResized')
-    autocmd WinResized * try | call simplemarkdown#OnResized() | catch | endtry
+    autocmd WinResized * SafeCall('simplemarkdown#OnResized')
   endif
   if exists('##OptionSet')
-    autocmd OptionSet filetype,buftype try | call simplemarkdown#OnContextChanged() | catch | endtry
+    autocmd OptionSet filetype,buftype SafeCall('simplemarkdown#OnContextChanged')
   endif
   # SimpleRemote fills a remote:// buffer from a channel callback and says so
   # with this event; it is not a TextChanged, and FileType does not fire again
   # for a re-read.  Registered whether or not SimpleRemote is installed: an
   # event nothing fires costs nothing.
-  autocmd User SimpleRemoteBufferRead
-    \ try | call simplemarkdown#OnRemoteBufferRead(get(get(g:, 'simpleremote_event', {}), 'bufnr', 0)) | catch | endtry
+  autocmd User SimpleRemoteBufferRead SafeCall('simplemarkdown#OnRemoteBufferRead', [get(get(g:, 'simpleremote_event', {}), 'bufnr', 0)])
 augroup END

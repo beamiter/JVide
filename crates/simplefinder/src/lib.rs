@@ -1,7 +1,7 @@
 use grep_matcher::Matcher;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
 use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
-use jvide_io::{EventWriter, read_request_line};
+use jvide_io::{EventTx, EventWriter, read_request_line};
 use nucleo_matcher::{
     Config, Matcher as NucleoMatcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
@@ -538,7 +538,10 @@ impl PathBatch<'_> {
 
     fn flush(&mut self) {
         if !self.pending.is_empty() {
-            self.paths.lock().unwrap().append(&mut self.pending);
+            self.paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(&mut self.pending);
         }
     }
 }
@@ -861,7 +864,7 @@ fn score_range<'a>(
     max: usize,
     token: &CancellationToken,
 ) -> Option<FilePage<'a>> {
-    let mut matcher = NucleoMatcher::new(Config::DEFAULT);
+    let mut matcher = NucleoMatcher::new(Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let mut page = FilePage::default();
     for (offset, index) in candidates.enumerate() {
@@ -914,7 +917,10 @@ fn fuzzy_filter(
     let remember = files.len() >= FUZZY_CHUNK_MIN && query.len() <= MAX_REFINEMENT_QUERY;
     let track = remember && FileRefinement::eligible(query);
     let saved = if remember {
-        refinement.lock().unwrap().lookup(files, query, max, track)
+        refinement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(files, query, max, track)
     } else {
         None
     };
@@ -962,7 +968,7 @@ fn fuzzy_filter(
     };
 
     // Only the surviving page is materialized and needs highlight positions.
-    let mut matcher = NucleoMatcher::new(Config::DEFAULT);
+    let mut matcher = NucleoMatcher::new(Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let mut idx_buf: Vec<u32> = Vec::new();
     let mut items: Vec<FileItem> = Vec::with_capacity(page.best.len());
@@ -1019,7 +1025,10 @@ fn fuzzy_filter(
             rows: rows.into_boxed_slice(),
             highlights: highlights.into_boxed_slice(),
         };
-        refinement.lock().unwrap().remember(saved);
+        refinement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(saved);
     }
     Some((items, page.total))
 }
@@ -1214,7 +1223,7 @@ impl GrepScan {
         if self.total.load(Ordering::Relaxed) < self.max_results {
             return true;
         }
-        let heap = self.best.lock().unwrap();
+        let heap = self.best.lock().unwrap_or_else(|e| e.into_inner());
         heap.len() < self.max_results || heap.peek().is_some_and(|last| rel <= last.path.as_str())
     }
 
@@ -1230,9 +1239,9 @@ impl GrepScan {
         path: &std::path::Path,
         rel: &str,
         token: &CancellationToken,
-    ) {
+    ) -> bool {
         let Ok(file) = std::fs::File::open(path) else {
-            return;
+            return false;
         };
         // search_path uses this same streaming decoder for our non-mmap,
         // single-line searcher. Keep BOM, binary and line handling there.
@@ -1305,7 +1314,7 @@ impl GrepScan {
         }
 
         if local_total == 0 || token.is_cancelled() {
-            return;
+            return false;
         }
         let seen = self.total.fetch_add(local_total, Ordering::Relaxed) + local_total;
         if seen >= self.ceiling {
@@ -1313,7 +1322,7 @@ impl GrepScan {
         }
 
         if !local_items.is_empty() {
-            let mut heap = self.best.lock().unwrap();
+            let mut heap = self.best.lock().unwrap_or_else(|e| e.into_inner());
             for item in local_items {
                 if heap.len() < self.max_results {
                     heap.push(item);
@@ -1333,22 +1342,28 @@ impl GrepScan {
         // `best` here and never the other way round, so the two locks cannot
         // deadlock against each other.
         let Some(sink) = &self.stream else {
-            return;
+            return true;
         };
         let snapshot = {
-            let mut last = self.last_flush.lock().unwrap();
+            let mut last = self.last_flush.lock().unwrap_or_else(|e| e.into_inner());
             if last.elapsed() < STREAM_INTERVAL {
                 None
             } else {
                 *last = Instant::now();
-                Some(self.best.lock().unwrap().clone().into_sorted_vec())
+                Some(
+                    self.best
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                        .into_sorted_vec(),
+                )
             }
         };
         if let Some(mut items) = snapshot {
             let mut long_rows = 0;
             for item in &mut items {
                 if token.is_cancelled() {
-                    return;
+                    return true;
                 }
                 item.fill_spans(matcher, &mut long_rows);
             }
@@ -1358,6 +1373,7 @@ impl GrepScan {
                 !self.ceiling_hit.load(Ordering::Relaxed),
             );
         }
+        true
     }
 
     /// Skip sorting and span generation for a superseded query. Its
@@ -1366,7 +1382,7 @@ impl GrepScan {
         if token.is_cancelled() {
             return GrepOutcome::default();
         }
-        let heap = std::mem::take(&mut *self.best.lock().unwrap());
+        let heap = std::mem::take(&mut *self.best.lock().unwrap_or_else(|e| e.into_inner()));
         // Only enumerate matches on retained rows, outside the heap lock.
         // Counting a broad query across a large tree stays one hit per line.
         let mut items = heap.into_sorted_vec();
@@ -1393,29 +1409,133 @@ impl GrepScan {
 /// directory — before it could read a single file.  When the shared cache
 /// still holds a list built with these exact walk options, the tree is already
 /// known and only the reading is left.
+/// Incremental file-set refinement for interactive literal grep.
+///
+/// Typing `f` -> `fo` -> `foo` over the exact same cached file snapshot only
+/// needs to search files that matched the shorter exact query. Bound the
+/// cache to a small recent window and tie every entry to the file list's
+/// `Weak` pointer so invalidation drops stale subsets automatically.
+const MAX_GREP_REFINEMENT_ENTRIES: usize = 8;
+
+struct GrepRefinementEntry {
+    files: Weak<Vec<String>>,
+    ignore_case: bool,
+    query: String,
+    matched_indices: Arc<Vec<usize>>,
+}
+
+#[derive(Default)]
+struct GrepRefinement {
+    recent: Vec<GrepRefinementEntry>,
+}
+
+impl GrepRefinement {
+    fn lookup(
+        &mut self,
+        files: &Arc<Vec<String>>,
+        query: &str,
+        ignore_case: bool,
+    ) -> Option<Arc<Vec<usize>>> {
+        self.recent.retain(|e| e.files.strong_count() > 0);
+        let needle = if ignore_case {
+            query.to_lowercase()
+        } else {
+            query.to_string()
+        };
+        self.recent
+            .iter()
+            .filter(|e| {
+                e.ignore_case == ignore_case
+                    && Weak::ptr_eq(&e.files, &Arc::downgrade(files))
+                    && !e.query.is_empty()
+                    && needle.contains(&e.query)
+            })
+            .min_by_key(|e| e.matched_indices.len())
+            .map(|e| Arc::clone(&e.matched_indices))
+    }
+
+    fn remember(
+        &mut self,
+        files: &Arc<Vec<String>>,
+        query: &str,
+        ignore_case: bool,
+        mut matched_indices: Vec<usize>,
+    ) {
+        if query.is_empty() {
+            return;
+        }
+        matched_indices.sort_unstable();
+        let stored_query = if ignore_case {
+            query.to_lowercase()
+        } else {
+            query.to_string()
+        };
+        let weak = Arc::downgrade(files);
+        self.recent.retain(|e| {
+            e.files.strong_count() > 0
+                && !(e.ignore_case == ignore_case
+                    && Weak::ptr_eq(&e.files, &weak)
+                    && e.query == stored_query)
+        });
+        if self.recent.len() >= MAX_GREP_REFINEMENT_ENTRIES {
+            self.recent.remove(0);
+        }
+        self.recent.push(GrepRefinementEntry {
+            files: weak,
+            ignore_case,
+            query: stored_query,
+            matched_indices: Arc::new(matched_indices),
+        });
+    }
+}
+
 fn grep_by_list(
     scan: &GrepScan,
     root_path: &std::path::Path,
     files: &[String],
+    subset: Option<&[usize]>,
+    collect_matched: bool,
     threads: usize,
     token: &CancellationToken,
-) {
-    let workers = worker_threads(threads).min(files.len()).max(1);
-    let chunk = files.len().div_ceil(workers).max(1);
+) -> Option<Vec<usize>> {
+    let count = subset.map_or(files.len(), <[usize]>::len);
+    if count == 0 {
+        return collect_matched.then(Vec::new);
+    }
+    let workers = worker_threads(threads).min(count).max(1);
+    let chunk = count.div_ceil(workers).max(1);
+    let matched = collect_matched.then(|| Mutex::new(Vec::<usize>::new()));
     std::thread::scope(|scope| {
-        for part in files.chunks(chunk) {
+        for start in (0..count).step_by(chunk) {
+            let end = (start + chunk).min(count);
+            let matched = matched.as_ref();
             scope.spawn(move || {
                 let matcher = scan.matcher_for_worker();
                 let mut searcher = new_searcher();
-                for rel in part {
+                let mut local_matched = Vec::new();
+                for offset in start..end {
                     if !scan.running(token) {
                         return;
                     }
-                    scan.visit(&mut searcher, &matcher, &root_path.join(rel), rel, token);
+                    let idx = subset.map_or(offset, |s| s[offset]);
+                    let rel = &files[idx];
+                    if scan.visit(&mut searcher, &matcher, &root_path.join(rel), rel, token)
+                        && collect_matched
+                    {
+                        local_matched.push(idx);
+                    }
+                }
+                if let Some(m) = matched
+                    && !local_matched.is_empty()
+                {
+                    m.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local_matched);
                 }
             });
         }
     });
+    matched.map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Replay a ceiling-tripped query over the canonical path order.  The fast
@@ -1464,6 +1584,7 @@ fn handle_grep_sync(
         pattern,
         options,
         cached,
+        None,
         stream,
         token,
     )
@@ -1474,6 +1595,7 @@ fn handle_grep_at(
     pattern: &str,
     options: GrepOptions,
     cached: Option<Arc<Vec<String>>>,
+    refinement: Option<&Mutex<GrepRefinement>>,
     stream: Option<GrepSink>,
     token: &CancellationToken,
 ) -> Result<GrepOutcome, String> {
@@ -1515,7 +1637,34 @@ fn handle_grep_at(
     );
 
     let mut walked = if let Some(files) = &cached {
-        grep_by_list(&scan, root_path, files, options.threads, token);
+        let can_refine = !options.is_regex && !options.word_regexp && !pattern.is_empty();
+        let subset = if can_refine {
+            refinement.and_then(|r| {
+                r.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lookup(files, pattern, options.ignore_case)
+            })
+        } else {
+            None
+        };
+        let matched = grep_by_list(
+            &scan,
+            root_path,
+            files,
+            subset.as_deref().map(Vec::as_slice),
+            can_refine && refinement.is_some(),
+            options.threads,
+            token,
+        );
+        if let (Some(matched), Some(refinement)) = (matched, refinement)
+            && !scan.hit_ceiling()
+            && !token.is_cancelled()
+        {
+            refinement
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remember(files, pattern, options.ignore_case, matched);
+        }
         None
     } else {
         let builder = WalkOptions {
@@ -1586,34 +1735,12 @@ fn handle_grep_at(
 
 // ─────────────────── stdout writer ───────────────────
 
-#[derive(Clone)]
-struct EventTx {
-    sender: tokio::sync::mpsc::Sender<String>,
-    stalled: Arc<AtomicBool>,
-}
-
-impl EventTx {
-    fn new(sender: tokio::sync::mpsc::Sender<String>) -> Self {
-        Self {
-            sender,
-            stalled: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn is_stalled(&self) -> bool {
-        self.stalled.load(Ordering::Acquire)
-    }
-}
-
 async fn send_event(tx: &EventTx, evt: &Event) {
     if tx.is_stalled() {
         return;
     }
     if let Ok(line) = serde_json::to_string(evt) {
-        match tokio::time::timeout(Duration::from_secs(2), tx.sender.send(line)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => tx.stalled.store(true, Ordering::Release),
-        }
+        let _ = tx.send(line).await;
     }
 }
 
@@ -1632,14 +1759,13 @@ async fn send_search_event(
     let Ok(line) = serde_json::to_string(event) else {
         return;
     };
-    let permit = tokio::time::timeout(Duration::from_secs(2), tx.sender.reserve()).await;
+    let permit = tx.reserve().await;
     let _state = cache.read().await;
     if !root.epoch.is_current() || token.is_cancelled() {
         return;
     }
-    match permit {
-        Ok(Ok(permit)) => permit.send(line),
-        Ok(Err(_)) | Err(_) => tx.stalled.store(true, Ordering::Release),
+    if let Ok(permit) = permit {
+        permit.send(line);
     }
 }
 
@@ -1792,13 +1918,21 @@ where
 
     let file_cache: FileCache = Arc::new(RwLock::new(CacheState::default()));
     let refinement = Arc::new(Mutex::new(FileRefinement::default()));
+    let grep_refinement = Arc::new(Mutex::new(GrepRefinement::default()));
 
     loop {
         if out_tx.is_stalled() {
             break;
         }
-        let Some(line) = read_request_line(&mut input, MAX_REQUEST_LINE_BYTES).await? else {
-            break;
+        let line = tokio::select! {
+            biased;
+            () = out_tx.wait_stalled() => break,
+            line = read_request_line(&mut input, MAX_REQUEST_LINE_BYTES) => {
+                let Some(line) = line? else {
+                    break;
+                };
+                line
+            }
         };
         while let Some(result) = request_tasks.try_join_next() {
             if let Err(error) = result {
@@ -2003,6 +2137,7 @@ where
                 let tx = out_tx.clone();
                 let cancels = cancels.clone();
                 let cache = file_cache.clone();
+                let grep_ref = grep_refinement.clone();
                 let token = register_request(&cancels, id).await;
 
                 request_tasks.spawn(async move {
@@ -2043,7 +2178,7 @@ where
                                     && stream_epoch.is_current()
                                     && !stream_token.is_cancelled()
                                 {
-                                    let _ = tx.sender.try_send(line);
+                                    let _ = tx.try_send(line);
                                 }
                             },
                         ) as GrepSink
@@ -2091,6 +2226,7 @@ where
                                 threads,
                             },
                             cached,
+                            Some(&grep_ref),
                             sink,
                             &token_clone,
                         )
@@ -2876,6 +3012,7 @@ mod tests {
                 },
                 None,
                 None,
+                None,
                 &CancellationToken::new(),
             )
             .unwrap()
@@ -3510,6 +3647,7 @@ mod tests {
                 grep_options(2),
                 cached,
                 None,
+                None,
                 &token,
             )
             .unwrap();
@@ -3525,7 +3663,7 @@ mod tests {
         fs::write(root.join("z"), "needle\n".repeat(GREP_SCAN_CEILING_MIN)).unwrap();
         let mut grep = grep_options(2);
         grep.file_cache = false;
-        let result = handle_grep_at(&tracked.path, "needle", grep, None, None, &token).unwrap();
+        let result = handle_grep_at(&tracked.path, "needle", grep, None, None, None, &token).unwrap();
         assert!(!result.total_exact);
         assert_eq!(result.items[0].path, valid);
         assert_eq!(result.items[1].path, "z");

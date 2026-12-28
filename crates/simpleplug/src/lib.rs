@@ -1,4 +1,4 @@
-use jvide_io::{EventWriter, read_request_line};
+use jvide_io::{EventTx, EventWriter, GIT_REPOSITORY_ENV_VARS, read_request_line};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -22,21 +22,6 @@ const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// megabytes, and every byte of it would otherwise be buffered whole and then
 /// serialised into a single `hook_done` JSON line for Vim to read.
 const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
-
-/// Cleared before every `git` this daemon starts.  Vim inherits whatever the
-/// shell that started it exported, so a stray `GIT_DIR` — from a git hook, or
-/// from `git rebase --exec vim` — would otherwise redirect every plugin's git
-/// at that repository instead of at the plugin directory.
-const GIT_REPOSITORY_ENV_VARS: [&str; 8] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-];
 
 fn default_jobs() -> usize {
     DEFAULT_JOBS
@@ -241,9 +226,10 @@ struct PluginStatus {
 
 // ─────────────────── stdout writer ───────────────────
 
-type EventTx = tokio::sync::mpsc::Sender<String>;
-
 async fn send_event(tx: &EventTx, evt: &Event) {
+    if tx.is_stalled() {
+        return;
+    }
     if let Ok(line) = serde_json::to_string(evt) {
         let _ = tx.send(line).await;
     }
@@ -264,31 +250,40 @@ Options:
                    announces this build's protocol version, then exit
 ";
 
-/// Cheap coherence check for the installer.
-///
-/// The request loop lives inside `main` and cannot be driven in-process
-/// without restructuring it, so this stops short of a full round trip: it
-/// builds the handshake reply the Vim side gates its features on and confirms
-/// it serialises to the announced protocol version.  That catches a mismatched
-/// or half-linked binary, which is what the installer is actually asking about.
-fn self_test() -> Result<(), String> {
-    let pong = Event::Pong {
-        id: 0,
-        protocol_version: PROTOCOL_VERSION,
-        version: env!("CARGO_PKG_VERSION"),
-        capabilities: capabilities(),
-    };
-    let encoded =
-        serde_json::to_string(&pong).map_err(|error| format!("handshake reply: {error}"))?;
+/// Drive the real `serve()` request loop over an in-memory duplex pipe and
+/// assert that the handshake announces this build's protocol version.
+async fn self_test() -> Result<(), String> {
+    let (mut req_tx, req_rx) = tokio::io::duplex(4096);
+    let (resp_tx, mut resp_rx) = tokio::io::duplex(8192);
+    let runner = tokio::spawn(serve(req_rx, resp_tx));
+
+    tokio::io::AsyncWriteExt::write_all(&mut req_tx, b"{\"type\":\"ping\",\"id\":1}\n")
+        .await
+        .map_err(|error| format!("write ping: {error}"))?;
+    drop(req_tx);
+
+    let mut reply = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut resp_rx, &mut reply)
+        .await
+        .map_err(|error| format!("read pong: {error}"))?;
+    runner
+        .await
+        .map_err(|error| format!("daemon task: {error}"))?
+        .map_err(|error| format!("daemon loop: {error}"))?;
+
+    let first = reply
+        .lines()
+        .next()
+        .ok_or_else(|| "handshake produced no reply".to_string())?;
     let parsed: serde_json::Value =
-        serde_json::from_str(&encoded).map_err(|error| format!("handshake reply: {error}"))?;
+        serde_json::from_str(first).map_err(|error| format!("handshake reply: {error}"))?;
 
     match parsed.get("protocol_version").and_then(|v| v.as_u64()) {
         Some(version) if version == u64::from(PROTOCOL_VERSION) => Ok(()),
         Some(version) => Err(format!(
             "handshake announced protocol {version}, this build is {PROTOCOL_VERSION}"
         )),
-        None => Err(format!("handshake carried no protocol version: {encoded}")),
+        None => Err(format!("handshake carried no protocol version: {first}")),
     }
 }
 
@@ -314,7 +309,7 @@ async fn run_cli() -> std::process::ExitCode {
             println!("simpleplug-daemon {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
             std::process::ExitCode::SUCCESS
         }
-        Some("--self-test") => match self_test() {
+        Some("--self-test") => match self_test().await {
             Ok(()) => {
                 println!("ok");
                 std::process::ExitCode::SUCCESS
@@ -335,7 +330,8 @@ pub async fn serve(
     input: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     output: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
 ) -> std::io::Result<()> {
-    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<String>(4096);
+    let (sender, out_rx) = tokio::sync::mpsc::channel::<String>(4096);
+    let out_tx = EventTx::new(sender);
     let writer = EventWriter::start(output, out_rx);
 
     let result = process_requests(input, out_tx.clone()).await;
@@ -360,8 +356,18 @@ where
     let mut tasks = tokio::task::JoinSet::new();
 
     loop {
-        let Some(line) = read_request_line(&mut input, MAX_REQUEST_LINE_BYTES).await? else {
+        if out_tx.is_stalled() {
             break;
+        }
+        let line = tokio::select! {
+            biased;
+            () = out_tx.wait_stalled() => break,
+            line = read_request_line(&mut input, MAX_REQUEST_LINE_BYTES) => {
+                let Some(line) = line? else {
+                    break;
+                };
+                line
+            }
         };
         let line = match line {
             Ok(line) => line,
@@ -428,8 +434,15 @@ where
         });
     }
 
-    // stdin EOF：等所有进行中的请求收尾，调用者随后关闭事件通道。
-    while tasks.join_next().await.is_some() {}
+    // stdin EOF：有界等待进行中的请求收尾，防止挂起钩子无限拖住关闭。
+    let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
     Ok(())
 }
 
@@ -2495,7 +2508,8 @@ mod tests {
         plugin.tag = "v1".into();
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(11, vec![plugin], 1, &tx, &locks).await;
 
         let events = drain_events(&mut rx).await;
@@ -2520,7 +2534,8 @@ mod tests {
         );
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(12, vec![base.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
         assert_eq!(git_out(&dest, &["rev-parse", "HEAD"]), second);
@@ -2558,7 +2573,8 @@ mod tests {
         );
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(15, vec![base.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
 
@@ -2590,7 +2606,8 @@ mod tests {
         );
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(17, vec![plugin.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
         assert_eq!(
@@ -2630,7 +2647,8 @@ mod tests {
         );
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(19, vec![plugin.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
         git(&dest, &["checkout", "-q", "--detach", "HEAD"]);
@@ -2701,7 +2719,8 @@ mod tests {
         let plugin = spec("graft-plugin", &url, dest.to_str().unwrap());
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(21, vec![plugin.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
         assert_eq!(
@@ -2738,7 +2757,8 @@ mod tests {
         std::fs::create_dir_all(temp.0.join("notes")).unwrap();
         std::fs::write(temp.0.join("notes/readme.txt"), "user data").unwrap();
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let tx = EventTx::new(raw_tx);
         handle_clean(9, temp.0.to_str().unwrap(), &["keep".into()], &tx).await;
         let event: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
 
@@ -2765,7 +2785,8 @@ mod tests {
         );
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(40, vec![base.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
 
@@ -2858,7 +2879,8 @@ mod tests {
         );
 
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(50, vec![base.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
         let installed_at = git_out(&dest, &["rev-parse", "HEAD"]);
@@ -2978,7 +3000,8 @@ mod tests {
             frozen: false,
         };
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let tx = EventTx::new(raw_tx);
         handle_update(10, vec![plugin], 1, &tx, &locks).await;
 
         let mut saw_dirty = false;
@@ -3014,7 +3037,8 @@ mod tests {
         ));
 
         let plugin = spec("interrupted-status", "unused", dest.to_str().unwrap());
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let tx = EventTx::new(raw_tx);
         handle_status(22, vec![plugin], 1, &tx).await;
         let events = drain_events(&mut rx).await;
         let items = events
@@ -3045,7 +3069,8 @@ mod tests {
             dest.to_str().unwrap(),
         );
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(21, vec![plugin], 1, &tx, &locks).await;
 
         let events = drain_events(&mut rx).await;
@@ -3073,7 +3098,8 @@ mod tests {
             dest.to_str().unwrap(),
         );
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_update(22, vec![plugin], 1, &tx, &locks).await;
 
         let events = drain_events(&mut rx).await;
@@ -3104,7 +3130,8 @@ mod tests {
             dest.to_str().unwrap(),
         );
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_install(23, vec![plugin.clone()], 1, &tx, &locks).await;
         assert!(
             drain_events(&mut rx)
@@ -3179,7 +3206,8 @@ mod tests {
             dest.to_str().unwrap(),
         );
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_update(25, vec![plugin.clone()], 1, &tx, &locks).await;
         let events = drain_events(&mut rx).await;
         assert!(
@@ -3225,7 +3253,8 @@ mod tests {
             dest.to_str().unwrap(),
         );
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
         handle_update(27, vec![plugin.clone()], 1, &tx, &locks).await;
         let events = drain_events(&mut rx).await;
         assert!(
@@ -3267,7 +3296,8 @@ mod tests {
             dest.to_str().unwrap(),
         );
         let locks = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tx = EventTx::new(raw_tx);
 
         handle_install(29, vec![plugin.clone()], 1, &tx, &locks).await;
         drain_events(&mut rx).await;
@@ -3338,7 +3368,8 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_request_is_refused_and_the_next_one_is_served() {
         let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let tx = EventTx::new(raw_tx);
         let served = tokio::spawn(process_requests(reader, tx));
 
         // A producer that loses its newline: this used to grow one String
@@ -3402,7 +3433,8 @@ mod tests {
     #[tokio::test]
     async fn a_chatty_hook_does_not_become_one_unbounded_event() {
         let dir = TestDir::new("hook-output");
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (raw_tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let tx = EventTx::new(raw_tx);
         let script = r#"i=0; while [ "$i" -lt 10000 ]; do printf '0123456789abcdef0123456789abcdef\n'; i=$((i + 1)); done"#;
         handle_post_hook(9, "chatty", dir.0.to_str().unwrap(), script, &tx).await;
 

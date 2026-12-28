@@ -50,7 +50,9 @@ var host: job = null_job
 var host_path = ''
 var last_error = ''
 var next_id = 0
+var next_query = 0
 var sessions: dict<any> = {}
+var status_callbacks: dict<any> = {}
 
 def IsLive(): bool
   return host != null_job && job_status(host) ==# 'run'
@@ -93,12 +95,34 @@ def Receive(ch: channel, line: string)
     return
   endif
   var id = strpart(line, first + 1, second - first - 1)
+  var service = strpart(line, 0, first)
+  var data = strpart(line, second + 1)
+  if service ==# '?' && host != null_job && job_getchannel(host) == ch
+    if has_key(status_callbacks, id)
+      var Cb = remove(status_callbacks, id)
+      var parsed: any = {}
+      try
+        parsed = json_decode(data)
+      catch
+        parsed = {running: IsLive(), error: 'malformed status reply', raw: data}
+      endtry
+      if type(parsed) != v:t_dict
+        parsed = {running: IsLive(), raw: parsed}
+      endif
+      parsed.running = true
+      parsed.path = host_path
+      try
+        call(Cb, [parsed])
+      catch
+        last_error = 'status: ' .. v:exception
+      endtry
+    endif
+    return
+  endif
   var session = get(sessions, id, {})
   if empty(session) || job_getchannel(session.job) != ch
     return
   endif
-  var service = strpart(line, 0, first)
-  var data = strpart(line, second + 1)
   if service ==# '-' && data ==# session.service
     Finish(session, 1)
   elseif service ==# session.service
@@ -109,6 +133,14 @@ enddef
 def Exited(dead: job, status: number)
   if host == dead
     host = null_job
+    var pending = status_callbacks
+    status_callbacks = {}
+    for Cb in values(pending)
+      try
+        call(Cb, [{running: false, path: Path(), error: 'daemon exited'}])
+      catch
+      endtry
+    endfor
     if status != 0
       last_error = printf('jvide-daemon exited (%d)', status)
     endif
@@ -131,7 +163,7 @@ enddef
 def Ensure(path: string)
   if IsLive()
     if host_path !=# path
-      throw 'JVide daemon path changed; restart Vim to use the new binary'
+      throw 'JVide daemon path changed; run :JVideDaemonRestart to use the new binary'
     endif
     return
   endif
@@ -201,4 +233,63 @@ export def Stop(session: dict<any>, force: bool = false)
       Finish(session, force ? 1 : 0)
     endtry
   endif
+enddef
+
+export def Metrics(Callback: func(dict<any>)): bool
+  if !IsLive()
+    var snapshot = Status()
+    timer_start(0, (_) => Callback(snapshot))
+    return false
+  endif
+  next_query += 1
+  var qid = string(next_query)
+  status_callbacks[qid] = Callback
+  try
+    ch_sendraw(host, "?\t" .. qid .. "\tstatus\n")
+  catch
+    remove(status_callbacks, qid)
+    var snapshot = Status()
+    snapshot.error = v:exception
+    timer_start(0, (_) => Callback(snapshot))
+    return false
+  endtry
+  return true
+enddef
+
+export def Restart(): dict<any>
+  var target = Path()
+  if empty(target)
+    throw 'JVide daemon binary not found; run :JVideBuild'
+  endif
+  var old_host = host
+  var active = filter(values(sessions), (_, s) => s.job == old_host)
+  var detached = len(active)
+  if IsLive()
+    for session in active
+      try
+        ch_sendraw(old_host, "-\t" .. session.id .. "\t" .. session.service .. "\n")
+      catch
+      endtry
+    endfor
+    host = null_job
+    host_path = ''
+    status_callbacks = {}
+    job_stop(old_host, 'term')
+  else
+    host = null_job
+    host_path = ''
+    status_callbacks = {}
+  endif
+  # Start the fresh daemon before firing exit callbacks so reconnecting
+  # plugin supervisors immediately bind to the new binary without restarting Vim.
+  Ensure(target)
+  for session in active
+    Finish(session, 1)
+  endfor
+  return {
+    restarted: true,
+    path: host_path,
+    pid: IsLive() ? job_info(host).process : 0,
+    detached_sessions: detached,
+  }
 enddef

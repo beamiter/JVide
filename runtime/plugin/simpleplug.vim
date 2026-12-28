@@ -1,4 +1,4 @@
-vim9script
+vim9script noclear
 
 if exists('g:loaded_simpleplug')
   finish
@@ -112,8 +112,23 @@ command! PlugRestart  simpleplug#Restart()
 command! PlugLog      simpleplug#ShowLog()
 
 # =============== 自动命令 ===============
+def OnVimEnter()
+  if get(g:, 'simpleplug_auto_install', 1) && exists('*simpleplug#AutoInstallMissing')
+    simpleplug#AutoInstallMissing()
+  endif
+enddef
+
+def SafeStop()
+  if exists('*simpleplug#Stop')
+    try
+      simpleplug#Stop()
+    catch
+    endtry
+  endif
+enddef
+
 augroup SimplePlug
   autocmd!
-  autocmd VimEnter * call simpleplug#AutoInstallMissing()
-  autocmd VimLeavePre * try | simpleplug#Stop() | catch | endtry
+  autocmd VimEnter * OnVimEnter()
+  autocmd VimLeavePre * SafeStop()
 augroup END

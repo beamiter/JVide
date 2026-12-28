@@ -79,6 +79,42 @@ JVideDebug clear
 assert_equal([], Points())
 assert_equal('idle', g:JVideDebugState().phase)
 
+# Conditional breakpoints follow edits and clear cleanly.
+cursor(3, 1)
+assert_true(g:JVideDebug('cond total > 3'))
+assert_equal([3], Points())
+assert_equal('total > 3', Marks.Condition(SOURCE, 3))
+assert_equal([{path: SOURCE, line: 3, condition: 'total > 3'}], Marks.List(ROOT))
+append(1, '    # shifted')
+assert_equal([4], Points())
+assert_equal('total > 3', Marks.Condition(SOURCE, 4), 'condition follows sign across edits')
+normal! u
+assert_equal('total > 3', Marks.Condition(SOURCE, 3))
+assert_true(g:JVideDebug('breakpoints'))
+assert_true(g:JVideDebug('watch total + 1'))
+assert_true(g:JVideDebug('watch len(items)'))
+assert_true(g:JVideDebug('unwatch total + 1'))
+assert_true(g:JVideDebug('unwatch'))
+assert_false(g:JVideDebug('unwatch'))
+JVideDebug clear
+assert_equal([], Marks.List(ROOT))
+
+# Multi-language native LLDB adapter only activates when user explicitly names program + adapter.
+const RS = ROOT .. '/main.rs'
+writefile(['fn main() {}'], RS)
+execute 'edit ' .. fnameescape(RS)
+assert_false(Plan.Local(), 'Rust file stays inactive without explicit native program')
+g:jvide_debug_lldb_adapter = '/bin/true'
+g:jvide_debug_native_program = '/bin/false'
+assert_true(Plan.Local())
+var lldb_spec = Plan.Build('file', {})
+assert_equal(['/bin/true'], lldb_spec.adapter)
+assert_equal('lldb', lldb_spec.adapter_id)
+assert_equal('/bin/false', lldb_spec.launch.program)
+unlet g:jvide_debug_lldb_adapter g:jvide_debug_native_program
+execute 'buffer ' .. BUF
+cursor(4, 5)
+
 # A frame ID is valid only until resume. Compare display values after a
 # step over, even if the adapter issued new IDs. A different caller or
 # thread must never inherit the old values.

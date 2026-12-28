@@ -220,4 +220,22 @@ if PATH="$deps_bin" "$repo_root/utils/deps.sh" --build >/dev/null 2>&1; then
   exit 1
 fi
 
+# Verify --profile all and --uninstall restore backups cleanly.
+all_home="$tmp/all-home"
+all_cfg="$tmp/all-config"
+mkdir -p "$all_home"
+printf 'original-vimrc\n' >"$all_home/.vimrc"
+HOME="$all_home" XDG_CONFIG_HOME="$all_cfg" "$installer" --profile all >/dev/null
+[[ -L "$all_home/.vimrc" && "$all_home/.vimrc" -ef "$repo_root/.vimrc" ]]
+[[ -L "$all_cfg/simplecc/simplecc.json" && "$all_cfg/simplecc/simplecc.json" -ef "$repo_root/simplecc.json" ]]
+[[ -L "$all_home/.local/bin/jvide" && "$all_home/.local/bin/jvide" -ef "$repo_root/utils/jvide" ]]
+HOME="$all_home" XDG_CONFIG_HOME="$all_cfg" "$installer" --profile all --uninstall >/dev/null
+[[ -f "$all_home/.vimrc" && ! -L "$all_home/.vimrc" ]]
+[[ "$(cat "$all_home/.vimrc")" == "original-vimrc" ]]
+[[ ! -e "$all_cfg/simplecc/simplecc.json" && ! -L "$all_cfg/simplecc/simplecc.json" ]]
+[[ ! -e "$all_home/.local/bin/jvide" && ! -L "$all_home/.local/bin/jvide" ]]
+
+# Verify utils/build.sh option parsing without invoking real cargo.
+"$repo_root/utils/build.sh" --help >/dev/null
+
 printf 'installer smoke: OK\n'

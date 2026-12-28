@@ -1,93 +1,13 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::config::{Config, ProjectApproval, RemoteConfig};
+pub use jvide_io::EventTx;
+
+use super::config::{Config, ProjectApproval, RemoteConfig, ServerConfig};
 use super::lsp::client::{LspClient, ServerEvent};
-
-const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Debug)]
-pub struct EventSendError;
-
-/// Shared, ordered path from every daemon producer to Vim's stdout writer.
-///
-/// Registry and LSP forwarding code used to hold the raw bounded sender and
-/// could wait on it forever. In particular, didOpen runs inline to preserve
-/// document order, so one full stdout queue prevented the stdin loop from ever
-/// observing EOF. Every reliable send now has the same deadline and trips one
-/// shared fail-closed bit; the request loop notices that bit and shuts down.
-#[derive(Clone)]
-pub struct EventTx {
-    sender: tokio::sync::mpsc::Sender<String>,
-    stalled: Arc<AtomicBool>,
-    stalled_notify: Arc<tokio::sync::Notify>,
-}
-
-impl EventTx {
-    pub fn new(sender: tokio::sync::mpsc::Sender<String>) -> Self {
-        Self {
-            sender,
-            stalled: Arc::new(AtomicBool::new(false)),
-            stalled_notify: Arc::new(tokio::sync::Notify::new()),
-        }
-    }
-
-    pub fn is_stalled(&self) -> bool {
-        self.stalled.load(Ordering::Acquire)
-    }
-
-    pub fn mark_stalled(&self) {
-        if !self.stalled.swap(true, Ordering::AcqRel) {
-            // notify_one stores a permit when the stdin waiter has created but
-            // not yet polled its Notified future; notify_waiters would lose
-            // that transition in precisely that window.
-            self.stalled_notify.notify_one();
-        }
-    }
-
-    pub async fn wait_stalled(&self) {
-        loop {
-            // Register before checking the bit so a transition between the
-            // check and await cannot be lost.
-            let notified = self.stalled_notify.notified();
-            if self.is_stalled() {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    pub async fn send(&self, line: String) -> Result<(), EventSendError> {
-        if self.is_stalled() {
-            return Err(EventSendError);
-        }
-        match tokio::time::timeout(EVENT_SEND_TIMEOUT, self.sender.send(line)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => {
-                self.mark_stalled();
-                Err(EventSendError)
-            }
-        }
-    }
-
-    /// Immediate best-effort path used for supersedable progress and by the
-    /// daemon before it hands a temporary full queue to the reliable send path.
-    pub fn try_send(
-        &self,
-        line: String,
-    ) -> Result<(), tokio::sync::mpsc::error::TrySendError<String>> {
-        if self.is_stalled() {
-            return Err(tokio::sync::mpsc::error::TrySendError::Closed(line));
-        }
-        self.sender.try_send(line)
-    }
-}
 
 /// Manages multiple LSP server instances.
 pub struct Registry {
@@ -99,6 +19,142 @@ pub struct Registry {
     root_dir: String,
     remote: Option<RemoteConfig>,
     event_tx: EventTx,
+}
+
+/// Launch specification prepared under a short registry lock so the slow
+/// subprocess spawn + LSP `initialize` handshake can run without holding
+/// `registry.write().await` and starving unrelated languages.
+pub struct PreparedServer {
+    pub name: String,
+    pub cfg: ServerConfig,
+    pub filetype: String,
+    pub primary: bool,
+    pub root_dir: String,
+    pub document_uri: String,
+    pub remote: Option<RemoteConfig>,
+    pub event_tx: EventTx,
+}
+
+pub struct StartedServer {
+    pub name: String,
+    pub cfg: ServerConfig,
+    pub filetype: String,
+    pub client: Arc<LspClient>,
+    pub event_rx: tokio::sync::mpsc::Receiver<ServerEvent>,
+}
+
+/// Start one prepared language server without holding any registry lock.
+pub async fn launch_prepared_server(
+    plan: PreparedServer,
+    emit_not_found: bool,
+) -> Result<Option<StartedServer>> {
+    let resolved_cmd = match &plan.remote {
+        Some(_) => plan.cfg.command.clone(),
+        None => match resolve_command(&plan.name, &plan.cfg.command).await {
+            Some(cmd) => cmd,
+            None => {
+                eprintln!("[simplecc] command not found: {}", plan.cfg.command);
+                if emit_not_found {
+                    let installable = super::installer::is_known_server(&plan.name);
+                    let event = serde_json::json!({
+                        "type": "serverStatus",
+                        "server": plan.name,
+                        "status": "notFound",
+                        "message": format!("command not found: {}", plan.cfg.command),
+                        "installable": installable,
+                    });
+                    let _ = plan
+                        .event_tx
+                        .send(serde_json::to_string(&event).unwrap())
+                        .await;
+                }
+                return Ok(None);
+            }
+        },
+    };
+
+    if plan.remote.is_none()
+        && plan.name == "julia-lsp"
+        && !super::installer::is_julia_lsp_installed()
+    {
+        eprintln!("[simplecc] julia-lsp: LanguageServer.jl not found in @simplecc environment");
+        if emit_not_found {
+            let event = serde_json::json!({
+                "type": "serverStatus",
+                "server": plan.name,
+                "status": "notFound",
+                "message": "LanguageServer.jl is not installed in the @simplecc environment",
+                "installable": true,
+            });
+            let _ = plan
+                .event_tx
+                .send(serde_json::to_string(&event).unwrap())
+                .await;
+        }
+        return Ok(None);
+    }
+
+    let server_root = if plan.remote.is_some() {
+        PathBuf::from(&plan.root_dir)
+    } else {
+        server_root_path(&plan.root_dir, &plan.document_uri, &plan.cfg.root_patterns)
+    };
+    let root_uri = directory_uri(&server_root)?;
+    let root_path = server_root.to_string_lossy().into_owned();
+    let (launch_cmd, launch_args, launch_cwd) = match &plan.remote {
+        Some(remote) => remote_command(remote, &resolved_cmd, &plan.cfg.args)?,
+        None => (resolved_cmd, plan.cfg.args.clone(), Some(root_path.as_str())),
+    };
+
+    let status_event = serde_json::json!({
+        "type": "serverStatus",
+        "server": &plan.name,
+        "status": "starting",
+    });
+    if plan
+        .event_tx
+        .send(serde_json::to_string(&status_event).unwrap())
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+
+    match LspClient::start(
+        &plan.name,
+        &launch_cmd,
+        &launch_args,
+        &root_uri,
+        &root_path,
+        launch_cwd,
+        plan.cfg.effective_initialization_options(&plan.name),
+        plan.cfg.effective_settings(&plan.name),
+        plan.remote.is_none().then_some(std::process::id()),
+    )
+    .await
+    {
+        Ok((client, event_rx)) => Ok(Some(StartedServer {
+            name: plan.name,
+            cfg: plan.cfg,
+            filetype: plan.filetype,
+            client: Arc::new(client),
+            event_rx,
+        })),
+        Err(e) => {
+            eprintln!("[simplecc] failed to start {}: {e}", plan.name);
+            let status_event = serde_json::json!({
+                "type": "serverStatus",
+                "server": &plan.name,
+                "status": "error",
+                "message": e.to_string(),
+            });
+            let _ = plan
+                .event_tx
+                .send(serde_json::to_string(&status_event).unwrap())
+                .await;
+            Ok(None)
+        }
+    }
 }
 
 impl Registry {
@@ -118,193 +174,125 @@ impl Registry {
         }
     }
 
-    /// Ensure the server for a given filetype is started. Returns server name if available.
+    /// Ensure existing live servers are linked to `filetype` in priority order
+    /// and return launch plans for any configured servers not yet running.
+    pub fn prepare_missing_servers(
+        &mut self,
+        filetype: &str,
+        document_uri: &str,
+    ) -> (bool, Vec<PreparedServer>) {
+        self.prune_dead_clients();
+        let configured: Vec<(String, ServerConfig)> = self
+            .config
+            .servers_for_filetype(filetype)
+            .into_iter()
+            .map(|(n, c)| (n.to_string(), c.clone()))
+            .collect();
+        let mut any_running = false;
+        let mut missing = Vec::new();
+        for (idx, (name, cfg)) in configured.into_iter().enumerate() {
+            if self.clients.contains_key(&name) {
+                any_running = true;
+                self.register_filetype_server(filetype, &name);
+            } else {
+                missing.push(PreparedServer {
+                    name,
+                    cfg,
+                    filetype: filetype.to_string(),
+                    primary: idx == 0,
+                    root_dir: self.root_dir.clone(),
+                    document_uri: document_uri.to_string(),
+                    remote: self.remote.clone(),
+                    event_tx: self.event_tx.clone(),
+                });
+            }
+        }
+        (any_running, missing)
+    }
+
+    fn register_filetype_server(&mut self, filetype: &str, name: &str) {
+        let order: Vec<String> = self
+            .config
+            .servers_for_filetype(filetype)
+            .into_iter()
+            .map(|(n, _)| n.to_string())
+            .collect();
+        let names = self.ft_map.entry(filetype.to_string()).or_default();
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+        names.sort_by_key(|n| {
+            order
+                .iter()
+                .position(|configured| configured == n)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    /// Commit a server started outside the registry write lock.
+    pub async fn commit_started_server(&mut self, started: StartedServer) {
+        let StartedServer {
+            name,
+            cfg,
+            filetype,
+            client,
+            event_rx,
+        } = started;
+        if self.clients.contains_key(&name) {
+            let _ = client.shutdown().await;
+            self.register_filetype_server(&filetype, &name);
+            return;
+        }
+        self.clients.insert(name.clone(), client.clone());
+        self.register_filetype_server(&filetype, &name);
+
+        let server_name = name.clone();
+        let server_filetypes = cfg.filetypes.clone();
+        let event_tx2 = self.event_tx.clone();
+        tokio::spawn(async move {
+            forward_server_events(event_rx, &server_name, &server_filetypes, event_tx2).await;
+        });
+
+        let primary_filetypes: Vec<_> = cfg
+            .filetypes
+            .iter()
+            .filter(|ft| {
+                self.config
+                    .server_for_filetype(ft)
+                    .is_some_and(|(primary, _)| primary == name)
+            })
+            .collect();
+        let status_event = serde_json::json!({
+            "type": "serverStatus",
+            "server": &name,
+            "status": "running",
+            "filetypes": &cfg.filetypes,
+            "primary_filetypes": primary_filetypes,
+            "capabilities": client.editor_capabilities().await,
+        });
+        let _ = self
+            .event_tx
+            .send(serde_json::to_string(&status_event).unwrap())
+            .await;
+    }
+
+    /// Ensure all configured servers for a given filetype are started.
+    /// Returns the primary server name if any server is available.
+    #[cfg(test)]
     pub async fn ensure_server(
         &mut self,
         filetype: &str,
         document_uri: &str,
     ) -> Result<Option<String>> {
-        self.prune_dead_clients();
-
-        // Already mapped and running?
-        if let Some(names) = self.ft_map.get(filetype)
-            && let Some(name) = names.first()
-            && self.clients.contains_key(name)
-        {
-            return Ok(Some(name.clone()));
-        }
-
-        // Find server config
-        let (name, cfg) = match self.config.server_for_filetype(filetype) {
-            Some((n, c)) => (n.to_string(), c.clone()),
-            None => return Ok(None),
-        };
-
-        // Already started?
-        if self.clients.contains_key(&name) {
-            let names = self.ft_map.entry(filetype.to_string()).or_default();
-            if !names.contains(&name) {
-                names.push(name.clone());
-            }
-            return Ok(Some(name));
-        }
-
-        // Resolve command: PATH -> absolute path -> managed install
-        let resolved_cmd = match &self.remote {
-            Some(_) => cfg.command.clone(),
-            None => match resolve_command(&name, &cfg.command).await {
-                Some(cmd) => cmd,
-                None => {
-                    eprintln!("[simplecc] command not found: {}", cfg.command);
-                    let installable = super::installer::is_known_server(&name);
-                    let event = serde_json::json!({
-                        "type": "serverStatus",
-                        "server": name,
-                        "status": "notFound",
-                        "message": format!("command not found: {}", cfg.command),
-                        "installable": installable,
-                    });
-                    let _ = self
-                        .event_tx
-                        .send(serde_json::to_string(&event).unwrap())
-                        .await;
-                    return Ok(None);
-                }
-            },
-        };
-
-        // Server-specific readiness check: julia-lsp needs LanguageServer.jl in
-        // the dedicated @simplecc environment. The `julia` binary resolves fine,
-        // so without this check we'd spawn a process that immediately dies.
-        if self.remote.is_none()
-            && name == "julia-lsp"
-            && !super::installer::is_julia_lsp_installed()
-        {
-            eprintln!("[simplecc] julia-lsp: LanguageServer.jl not found in @simplecc environment");
-            let event = serde_json::json!({
-                "type": "serverStatus",
-                "server": name,
-                "status": "notFound",
-                "message": "LanguageServer.jl is not installed in the @simplecc environment",
-                "installable": true,
-            });
-            let _ = self
-                .event_tx
-                .send(serde_json::to_string(&event).unwrap())
-                .await;
-            return Ok(None);
-        }
-
-        // Start server
-        let server_root = if self.remote.is_some() {
-            PathBuf::from(&self.root_dir)
-        } else {
-            server_root_path(&self.root_dir, document_uri, &cfg.root_patterns)
-        };
-        let root_uri = directory_uri(&server_root)?;
-        let root_path = server_root.to_string_lossy().into_owned();
-        let (launch_cmd, launch_args, launch_cwd) = match &self.remote {
-            Some(remote) => remote_command(remote, &resolved_cmd, &cfg.args)?,
-            None => (resolved_cmd, cfg.args.clone(), Some(root_path.as_str())),
-        };
-        let event_tx = self.event_tx.clone();
-
-        // Notify starting
-        let status_event = serde_json::json!({
-            "type": "serverStatus",
-            "server": &name,
-            "status": "starting",
-        });
-        if event_tx
-            .send(serde_json::to_string(&status_event).unwrap())
-            .await
-            .is_err()
-        {
-            return Ok(None);
-        }
-
-        match LspClient::start(
-            &name,
-            &launch_cmd,
-            &launch_args,
-            &root_uri,
-            &root_path,
-            launch_cwd,
-            cfg.effective_initialization_options(&name),
-            cfg.effective_settings(&name),
-            self.remote.is_none().then_some(std::process::id()),
-        )
-        .await
-        {
-            Ok((client, event_rx)) => {
-                let client = Arc::new(client);
-                self.clients.insert(name.clone(), client.clone());
-                let names = self.ft_map.entry(filetype.to_string()).or_default();
-                if !names.contains(&name) {
-                    names.push(name.clone());
-                }
-
-                // Spawn event forwarder with the receiver directly (no client lock needed)
-                let server_name = name.clone();
-                let server_filetypes = cfg.filetypes.clone();
-                let event_tx2 = self.event_tx.clone();
-                tokio::spawn(async move {
-                    forward_server_events(event_rx, &server_name, &server_filetypes, event_tx2)
-                        .await;
-                });
-
-                // Notify running.  The capabilities travel with it because the
-                // editor has to know, before it issues a request, whether this
-                // server can answer at all: 'formatexpr' hands `gq` back to
-                // Vim when there is no range formatting, and :SimpleCCHealth
-                // reports what the server actually provides.
-                //
-                // The filetypes travel with it for the same reason one level
-                // up.  "Can this server answer" is only half the question, and
-                // the half the editor cannot work out for itself is "does any
-                // server serve *this buffer* at all": without it the editor
-                // claimed `gq` in a markdown buffer on the strength of a
-                // running rust-analyzer, and then had nowhere to send the
-                // range.  'stopped' has carried this list all along.
-                // workspace/symbol goes only to the primary server. A server
-                // started for another filetype may overlap without owning it.
-                let primary_filetypes: Vec<_> = cfg
-                    .filetypes
-                    .iter()
-                    .filter(|ft| {
-                        self.config
-                            .server_for_filetype(ft)
-                            .is_some_and(|(primary, _)| primary == name)
-                    })
-                    .collect();
-                let status_event = serde_json::json!({
-                    "type": "serverStatus",
-                    "server": &name,
-                    "status": "running",
-                    "filetypes": &cfg.filetypes,
-                    "primary_filetypes": primary_filetypes,
-                    "capabilities": client.editor_capabilities().await,
-                });
-                let _ = event_tx
-                    .send(serde_json::to_string(&status_event).unwrap())
-                    .await;
-
-                Ok(Some(name))
-            }
-            Err(e) => {
-                eprintln!("[simplecc] failed to start {name}: {e}");
-                let status_event = serde_json::json!({
-                    "type": "serverStatus",
-                    "server": &name,
-                    "status": "error",
-                    "message": e.to_string(),
-                });
-                let _ = event_tx
-                    .send(serde_json::to_string(&status_event).unwrap())
-                    .await;
-                Ok(None)
+        let (mut any_running, missing) = self.prepare_missing_servers(filetype, document_uri);
+        for plan in missing {
+            let emit_not_found = plan.primary || !any_running;
+            if let Some(started) = launch_prepared_server(plan, emit_not_found).await? {
+                any_running = true;
+                self.commit_started_server(started).await;
             }
         }
+        Ok(self.primary_server_name(filetype))
     }
 
     /// Get the primary client for a filetype, if started.

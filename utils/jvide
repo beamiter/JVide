@@ -1983,7 +1983,166 @@ def setup_debug():
     print(f"Installed debugpy {version} at {DEBUG_PYTHON}")
 
 
-def doctor(host, mode):
+JVIDE_VERSION = "0.5.0"
+LSP_PROBE_SERVERS = (
+    "rust-analyzer", "clangd", "pyright-langserver", "ruff", "gopls",
+    "typescript-language-server", "bash-language-server", "lua-language-server",
+    "yaml-language-server", "taplo", "zls",
+)
+COMPLETION_FLAGS = (
+    "-H", "--host", "--here", "--tui", "--terminal", "--workspace",
+    "--vsplit", "--split", "--tabs", "--literal", "--at",
+    "--session", "--last-session",
+    "--files-from", "--locations-from", "--review-from", "--rg-json", "--grep", "--git-changes",
+    "--changed-lines", "--changed-files", "--change-context",
+    "--fixed-strings", "--ignore-case", "--word-regexp", "--multiline", "--hidden",
+    "--type", "--type-not", "--glob", "--exclude-glob", "--max-depth",
+    "--unstaged", "--staged", "--include-untracked", "--base", "--merge-base",
+    "--path", "--exclude-path", "--paths-from", "--exclude-paths-from", "-0", "--null",
+    "--items", "--exclude-items", "--review-op", "--compare-by",
+    "--repeated-by", "--single-by", "--unique-items", "--unique-by", "--keep-last",
+    "--sort-review", "--slice", "--exclude-slice", "--slice-by",
+    "--lines", "--exclude-lines", "--skip-per-file", "--limit-per-file",
+    "--print-paths", "--print-locations", "--print-review", "--print-summary",
+    "--doctor", "--json", "--setup-debug", "--completion", "--version", "-h", "--help",
+)
+
+
+def session_directory(env):
+    state = env.get("XDG_STATE_HOME")
+    if state and os.path.isabs(state):
+        base = Path(state)
+    else:
+        home = env.get("HOME")
+        if not home or not os.path.isabs(home):
+            raise ValueError("HOME is required to locate JVide sessions")
+        base = Path(home) / ".local" / "state"
+    return base / "vim" / "session"
+
+
+def resolve_session_file(name, env):
+    directory = session_directory(env)
+    if not directory.is_dir() or directory.is_symlink():
+        raise ValueError(f"No JVide session directory found at {directory}")
+    root = directory.resolve(strict=True)
+    if name is None:
+        candidates = []
+        for entry in root.iterdir():
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            try:
+                candidates.append((entry.stat().st_mtime, entry))
+            except OSError:
+                continue
+        if not candidates:
+            raise ValueError(f"No saved sessions in {root}")
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return candidates[0][1]
+    if (not name or "/" in name or "\\" in name or name in (".", "..")
+            or ".." in name or not name.isprintable()):
+        raise ValueError("Invalid session name")
+    for candidate_name in (name, name + ".vim"):
+        target = root / candidate_name
+        if target.exists() or target.is_symlink():
+            if target.is_symlink() or not target.is_file():
+                raise ValueError(f"Session is not a regular file: {candidate_name}")
+            resolved = target.resolve(strict=True)
+            if resolved.parent != root:
+                raise ValueError("Session path escaped the session directory")
+            return resolved
+    raise ValueError(f"Session not found in {root}: {name}")
+
+
+def open_session(session_file, env):
+    vim = shutil.which("vim")
+    if not vim:
+        raise ValueError("Install Vim 9.1 or newer")
+    vim = os.path.abspath(vim)
+    terminal_environment(env)
+    env.pop("JVIDE_OPEN_AT", None)
+    os.execve(vim, [vim, "-N", "-u", str(VIMRC), "-S", str(session_file)], env)
+
+
+def emit_completion(shell):
+    words = " ".join(COMPLETION_FLAGS)
+    hosts = " ".join(HOSTS)
+    if shell == "bash":
+        print(f"""# jvide bash completion — eval "$(jvide --completion bash)"
+_jvide_complete() {{
+  local cur prev
+  cur="${{COMP_WORDS[COMP_CWORD]}}"
+  prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+  case "$prev" in
+    -H|--host) COMPREPLY=( $(compgen -W "{hosts}" -- "$cur") ); return ;;
+    --completion) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ); return ;;
+    --review-op) COMPREPLY=( $(compgen -W "intersect subtract xor" -- "$cur") ); return ;;
+    --sort-review) COMPREPLY=( $(compgen -W "asc desc" -- "$cur") ); return ;;
+  esac
+  if [[ "$cur" == -* ]]; then
+    COMPREPLY=( $(compgen -W "{words}" -- "$cur") )
+  else
+    COMPREPLY=( $(compgen -f -- "$cur") )
+  fi
+}}
+complete -F _jvide_complete jvide""")
+    elif shell == "zsh":
+        print(f"""#compdef jvide
+# jvide zsh completion — eval "$(jvide --completion zsh)"
+_jvide() {{
+  local -a opts
+  opts=({words})
+  if [[ "$words[CURRENT-1]" == (-H|--host) ]]; then
+    compadd {hosts}
+  elif [[ "$words[CURRENT-1]" == --completion ]]; then
+    compadd bash zsh fish
+  elif [[ "$words[CURRENT]" == -* ]]; then
+    compadd -a opts
+  else
+    _files
+  fi
+}}
+compdef _jvide jvide""")
+    elif shell == "fish":
+        lines = ["# jvide fish completion — jvide --completion fish | source"]
+        for flag in COMPLETION_FLAGS:
+            if flag.startswith("--"):
+                lines.append(f"complete -c jvide -l {flag[2:]}")
+            elif flag.startswith("-") and len(flag) == 2:
+                lines.append(f"complete -c jvide -s {flag[1:]}")
+        lines.append(f"complete -c jvide -s H -l host -xa '{hosts}'")
+        lines.append("complete -c jvide -l completion -xa 'bash zsh fish'")
+        print("\n".join(lines))
+
+
+def doctor(host, mode, as_json=False):
+    hinted = os.environ.get("TERM_PROGRAM", "").lower().removesuffix("-kitty")
+    vim_path = shutil.which("vim")
+    daemon = next((p for profile in ("release", "debug")
+                   if executable(p := ROOT / "target" / profile / "jvide-daemon")), None)
+    backend = str(daemon) if daemon else shutil.which("jvide-daemon")
+    adapter = DEBUG_PYTHON if executable(DEBUG_PYTHON) else shutil.which("python3")
+    debug_ver = adapter_version(adapter)
+    tools = {name: shutil.which(name) for name in ("git", "rg", "cargo", "rustc", "python3")}
+    lsp_found = [srv for srv in LSP_PROBE_SERVERS if shutil.which(srv)]
+    hosts_info = {}
+    for name in HOSTS:
+        program, source = binary(name)
+        hosts_info[name] = {"selected": name == host, "source": source, "program": program}
+    if as_json:
+        payload = {
+            "version": JVIDE_VERSION,
+            "root": str(ROOT),
+            "mode": mode,
+            "host": host,
+            "vim": vim_path,
+            "backend": backend,
+            "debug": {"version": debug_ver, "adapter": str(adapter) if debug_ver and adapter else None},
+            "tools": tools,
+            "lsp": {"found": lsp_found, "checked": len(LSP_PROBE_SERVERS)},
+            "hosts": hosts_info,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
     print("JVide", ROOT)
     print("Launch", {
         "tui": "--tui · Vim in this terminal, automatic GUI off",
@@ -1992,30 +2151,30 @@ def doctor(host, mode):
         "workspace": f"--workspace · {host} workspace",
         "ide": f"--host {host} · dedicated editor window",
     }[mode])
-    hinted = os.environ.get("TERM_PROGRAM", "").lower().removesuffix("-kitty")
     if hinted in HOSTS:
         capability = "title-v1" if local_tui(os.environ, hinted) else "no direct title offer"
         print("Current shell", hinted, "·", capability)
         background = os.environ.get("JTERM_JVIDE_BACKGROUND")
         if local_tui(os.environ, hinted) and background in ("light", "dark"):
             print("Shell background", background)
-    print("Vim", shutil.which("vim") or "missing")
-    daemon = next((p for profile in ("release", "debug")
-                   if executable(p := ROOT / "target" / profile / "jvide-daemon")), None)
-    print("Backend", daemon or shutil.which("jvide-daemon") or "not built")
-    adapter = DEBUG_PYTHON if executable(DEBUG_PYTHON) else shutil.which("python3")
-    version = adapter_version(adapter)
-    print("Debug", f"debugpy {version} · {adapter}" if version else "optional · jvide --setup-debug")
+    print("Vim", vim_path or "missing")
+    print("Backend", backend or "not built")
+    print("Debug", f"debugpy {debug_ver} · {adapter}" if debug_ver else "optional · jvide --setup-debug")
+    tool_summary = "  ".join(f"{k}={'ok' if v else 'missing'}" for k, v in tools.items())
+    print("Tools", tool_summary)
+    print("LSP", f"{len(lsp_found)}/{len(LSP_PROBE_SERVERS)} on PATH"
+          + (f" ({', '.join(lsp_found)})" if lsp_found else ""))
     for name in HOSTS:
-        program, source = binary(name)
-        print("*" if name == host else " ", name.ljust(7), source.ljust(7), program or "")
+        info = hosts_info[name]
+        print("*" if info["selected"] else " ", name.ljust(7), info["source"].ljust(7), info["program"] or "")
     print("Check the live connection with :VimrcWorkbench in the editor.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("-H", "--host", choices=HOSTS, help="select a host for a new window")
-    target = parser.add_mutually_exclusive_group()
+    opening = parser.add_argument_group("Opening & Layout")
+    opening.add_argument("-H", "--host", choices=HOSTS, help="select a host for a new window")
+    target = opening.add_mutually_exclusive_group()
     target.add_argument("--here", dest="mode", action="store_const", const="here",
                         help="use Vim on PATH including managed shell routing")
     target.add_argument("--tui", dest="mode", action="store_const", const="tui",
@@ -2024,62 +2183,33 @@ def main():
                         help="open a fresh plain shell window in a directory")
     target.add_argument("--workspace", dest="mode", action="store_const", const="workspace",
                         help="open a terminal workspace in a directory")
-    layout = parser.add_mutually_exclusive_group()
+    layout = opening.add_mutually_exclusive_group()
     for name, flag, where in (("vsplit", "-O", "side by side"), ("split", "-o", "one above another"),
                               ("tabs", "-p", "in separate tabs")):
         layout.add_argument("--" + name, dest="layout", action="store_const", const=flag,
                             help=f"open two or more files {where} in this terminal (implies --tui)")
-    parser.add_argument("--literal", action="store_true", help="treat a location suffix as part of the filename")
-    parser.add_argument("--at", metavar="LINE:BYTE", help="open one existing literal file at this position (implies --tui)")
-    sources = parser.add_mutually_exclusive_group()
+    opening.add_argument("--literal", action="store_true", help="treat a location suffix as part of the filename")
+    opening.add_argument("--at", metavar="LINE:BYTE", help="open one existing literal file at this position (implies --tui)")
+    session_grp = opening.add_mutually_exclusive_group()
+    session_grp.add_argument("--session", metavar="NAME",
+                             help="restore a saved JVide session from XDG_STATE_HOME/vim/session (implies --tui)")
+    session_grp.add_argument("--last-session", action="store_true",
+                             help="restore the most recently saved JVide session (implies --tui)")
+
+    search_grp = parser.add_argument_group("Input Sources & Search")
+    sources = search_grp.add_mutually_exclusive_group()
     sources.add_argument("--files-from", metavar="FILE",
                          help="read one path or location per line, or use - for stdin (implies --tui)")
     sources.add_argument("--locations-from", metavar="FILE",
                          help="reopen PATH:LINE:BYTE points from a file or - for stdin (implies --tui)")
     sources.add_argument("--review-from", metavar="FILE", action="append",
                          help="verify and reopen saved reviews in order (repeatable, - for stdin)")
-    parser.add_argument("--items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
-                        help="include these original review item numbers (1-based, repeatable)")
-    parser.add_argument("--exclude-items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
-                        help="omit these original review item numbers (repeatable)")
-    parser.add_argument("--review-op", choices=("intersect", "subtract", "xor"),
-                        help="compare two or more saved reviews before deduplication")
-    parser.add_argument("--compare-by", choices=REVIEW_KEYS,
-                        help="group records for --review-op (default: item)")
-    frequency = parser.add_mutually_exclusive_group()
-    frequency.add_argument("--repeated-by", choices=REVIEW_KEYS,
-                           help="retain every row of groups occurring more than once")
-    frequency.add_argument("--single-by", choices=REVIEW_KEYS,
-                           help="retain groups occurring exactly once")
-    unique = parser.add_mutually_exclusive_group()
-    unique.add_argument("--unique-items", dest="unique_by", action="store_const", const="item",
-                        help="shorthand for --unique-by item")
-    unique.add_argument("--unique-by", choices=REVIEW_KEYS,
-                        help="keep the first matching record per group across saved reviews")
-    parser.add_argument("--keep-last", action="store_true",
-                        help="keep the last matching record per group when deduplicating")
-    parser.add_argument("--sort-review", choices=("asc", "desc"),
-                        help="sort saved results by path, line and byte before per-file limits")
-    slicing = parser.add_mutually_exclusive_group()
-    slicing.add_argument("--slice", type=slice_spec, metavar="SPEC",
-                         help="keep positions in the sorted review, e.g. odd, -1, 2:8:3")
-    slicing.add_argument("--exclude-slice", type=slice_spec, metavar="SPEC",
-                         help="omit these positions in the sorted review")
-    parser.add_argument("--slice-by", choices=("all", *REVIEW_KEYS),
-                        help="restart --slice or --exclude-slice in each group (default: all)")
     sources.add_argument("--rg-json", metavar="FILE",
                          help="open rg --json matches from a file or - for stdin (implies --tui)")
     sources.add_argument("--grep", metavar="PATTERN", action="append",
                          help="search this directory with ripgrep (repeat for alternatives, implies --tui)")
     sources.add_argument("--git-changes", action="store_true",
                          help="open tracked worktree changes relative to HEAD by default (implies --tui)")
-    changed = parser.add_mutually_exclusive_group()
-    changed.add_argument("--changed-lines", dest="change_mode", action="store_const", const="--changed-lines",
-                         help="keep only --grep or --rg-json hits entirely within added or edited Git lines")
-    changed.add_argument("--changed-files", dest="change_mode", action="store_const", const="--changed-files",
-                         help="search the full worktree text of files changed in Git with --grep or --rg-json")
-    parser.add_argument("--change-context", type=int, metavar="N",
-                        help="extend --changed-lines by N worktree lines on each side (default 0)")
     for flag, description in (
         ("--fixed-strings", "treat --grep patterns as literal text"),
         ("--ignore-case", "ignore case in --grep"),
@@ -2087,58 +2217,130 @@ def main():
         ("--multiline", "allow --grep matches to span lines"),
         ("--hidden", "include hidden files with --grep, respecting ignore rules"),
     ):
-        parser.add_argument(flag, dest="grep_options", action="append_const", const=flag, help=description)
-    parser.add_argument("--type", dest="types", action="append", default=[], metavar="NAME",
-                        help="search this ripgrep file type with --grep (repeatable)")
-    parser.add_argument("--type-not", dest="skip_types", action="append", default=[], metavar="NAME",
-                        help="exclude this ripgrep file type from --grep (repeatable)")
-    parser.add_argument("--glob", action="append", default=[], metavar="GLOB",
-                        help="limit Git or ripgrep results to matching names or relative paths (repeatable)")
-    parser.add_argument("--exclude-glob", action="append", default=[], metavar="GLOB",
-                        help="omit matching files from Git or ripgrep results (repeatable, overrides --glob)")
-    parser.add_argument("--max-depth", type=int, metavar="N",
-                        help="limit --grep traversal depth (1 for the current directory)")
-    index = parser.add_mutually_exclusive_group()
+        search_grp.add_argument(flag, dest="grep_options", action="append_const", const=flag, help=description)
+    search_grp.add_argument("--type", dest="types", action="append", default=[], metavar="NAME",
+                            help="search this ripgrep file type with --grep (repeatable)")
+    search_grp.add_argument("--type-not", dest="skip_types", action="append", default=[], metavar="NAME",
+                            help="exclude this ripgrep file type from --grep (repeatable)")
+    search_grp.add_argument("--max-depth", type=int, metavar="N",
+                            help="limit --grep traversal depth (1 for the current directory)")
+    search_grp.add_argument("-0", "--null", action="store_true",
+                            help="separate entries in file and path lists with NUL instead of newlines")
+
+    git_grp = parser.add_argument_group("Git Comparison & Filtering")
+    changed = git_grp.add_mutually_exclusive_group()
+    changed.add_argument("--changed-lines", dest="change_mode", action="store_const", const="--changed-lines",
+                         help="keep only --grep or --rg-json hits entirely within added or edited Git lines")
+    changed.add_argument("--changed-files", dest="change_mode", action="store_const", const="--changed-files",
+                         help="search the full worktree text of files changed in Git with --grep or --rg-json")
+    git_grp.add_argument("--change-context", type=int, metavar="N",
+                         help="extend --changed-lines by N worktree lines on each side (default 0)")
+    index = git_grp.add_mutually_exclusive_group()
     index.add_argument("--unstaged", action="store_true", help="compare the worktree against the index")
     index.add_argument("--staged", action="store_true", help="review only changes staged in the index")
-    parser.add_argument("--include-untracked", action="store_true",
-                        help="include non-ignored untracked text files in the comparison")
-    parser.add_argument("--base", metavar="REV", action="append",
-                        help="compare against one commit, branch or tag")
-    parser.add_argument("--merge-base", action="store_true",
-                        help="compare against the common ancestor of HEAD and --base REV")
-    parser.add_argument("--path", dest="include_path", action="append", default=[], metavar="PATH",
-                        help="limit Git or ripgrep results to a literal file or directory (repeatable)")
-    parser.add_argument("--exclude-path", action="append", default=[], metavar="PATH",
-                        help="omit a file or directory from Git or ripgrep results (repeatable, overrides --path)")
-    parser.add_argument("--paths-from", action="append", default=[], metavar="FILE",
-                        help="read literal --path filters from a file or - for stdin (repeatable)")
-    parser.add_argument("--exclude-paths-from", action="append", default=[], metavar="FILE",
-                        help="read literal --exclude-path filters from a file or - for stdin (repeatable)")
-    parser.add_argument("-0", "--null", action="store_true",
-                        help="separate entries in file and path lists with NUL instead of newlines")
-    export = parser.add_mutually_exclusive_group()
+    git_grp.add_argument("--include-untracked", action="store_true",
+                         help="include non-ignored untracked text files in the comparison")
+    git_grp.add_argument("--base", metavar="REV", action="append",
+                         help="compare against one commit, branch or tag")
+    git_grp.add_argument("--merge-base", action="store_true",
+                         help="compare against the common ancestor of HEAD and --base REV")
+    git_grp.add_argument("--glob", action="append", default=[], metavar="GLOB",
+                         help="limit Git or ripgrep results to matching names or relative paths (repeatable)")
+    git_grp.add_argument("--exclude-glob", action="append", default=[], metavar="GLOB",
+                         help="omit matching files from Git or ripgrep results (repeatable, overrides --glob)")
+    git_grp.add_argument("--path", dest="include_path", action="append", default=[], metavar="PATH",
+                         help="limit Git or ripgrep results to a literal file or directory (repeatable)")
+    git_grp.add_argument("--exclude-path", action="append", default=[], metavar="PATH",
+                         help="omit a file or directory from Git or ripgrep results (repeatable, overrides --path)")
+    git_grp.add_argument("--paths-from", action="append", default=[], metavar="FILE",
+                         help="read literal --path filters from a file or - for stdin (repeatable)")
+    git_grp.add_argument("--exclude-paths-from", action="append", default=[], metavar="FILE",
+                         help="read literal --exclude-path filters from a file or - for stdin (repeatable)")
+    git_grp.add_argument("--lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
+                         help="keep matches or Git hunks contained in these lines (repeatable)")
+    git_grp.add_argument("--exclude-lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
+                         help="omit matches or Git hunks touching these lines (repeatable)")
+    git_grp.add_argument("--skip-per-file", type=int, metavar="N",
+                         help="skip the first N eligible matches or Git hunks in each file")
+    git_grp.add_argument("--limit-per-file", type=int, metavar="M",
+                         help="keep at most M eligible matches or Git hunks per file after skipping")
+
+    review_grp = parser.add_argument_group("Review Set Operations & Export")
+    review_grp.add_argument("--items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
+                            help="include these original review item numbers (1-based, repeatable)")
+    review_grp.add_argument("--exclude-items", type=line_span, action="append", default=[], metavar="FIRST:LAST",
+                            help="omit these original review item numbers (repeatable)")
+    review_grp.add_argument("--review-op", choices=("intersect", "subtract", "xor"),
+                            help="compare two or more saved reviews before deduplication")
+    review_grp.add_argument("--compare-by", choices=REVIEW_KEYS,
+                            help="group records for --review-op (default: item)")
+    frequency = review_grp.add_mutually_exclusive_group()
+    frequency.add_argument("--repeated-by", choices=REVIEW_KEYS,
+                           help="retain every row of groups occurring more than once")
+    frequency.add_argument("--single-by", choices=REVIEW_KEYS,
+                           help="retain groups occurring exactly once")
+    unique = review_grp.add_mutually_exclusive_group()
+    unique.add_argument("--unique-items", dest="unique_by", action="store_const", const="item",
+                        help="shorthand for --unique-by item")
+    unique.add_argument("--unique-by", choices=REVIEW_KEYS,
+                        help="keep the first matching record per group across saved reviews")
+    review_grp.add_argument("--keep-last", action="store_true",
+                            help="keep the last matching record per group when deduplicating")
+    review_grp.add_argument("--sort-review", choices=("asc", "desc"),
+                            help="sort saved results by path, line and byte before per-file limits")
+    slicing = review_grp.add_mutually_exclusive_group()
+    slicing.add_argument("--slice", type=slice_spec, metavar="SPEC",
+                         help="keep positions in the sorted review, e.g. odd, -1, 2:8:3")
+    slicing.add_argument("--exclude-slice", type=slice_spec, metavar="SPEC",
+                         help="omit these positions in the sorted review")
+    review_grp.add_argument("--slice-by", choices=("all", *REVIEW_KEYS),
+                            help="restart --slice or --exclude-slice in each group (default: all)")
+    export = review_grp.add_mutually_exclusive_group()
     for option, help_text in (
             ("--print-paths", "print unique paths from search results, Git changes or reviews and exit"),
             ("--print-locations", "print every PATH:LINE:BYTE from search results, Git changes or reviews and exit"),
             ("--print-review", "save search or Git ranges and worktree checksums as JSON and exit"),
             ("--print-summary", "print totals and per-file counts for the verified results as JSON and exit")):
         export.add_argument(option, dest="export", action="store_const", const=option, help=help_text)
-    parser.add_argument("--lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
-                        help="keep matches or Git hunks contained in these lines (repeatable)")
-    parser.add_argument("--exclude-lines", type=line_span, action="append", default=[], metavar="FIRST:LAST",
-                        help="omit matches or Git hunks touching these lines (repeatable)")
-    parser.add_argument("--skip-per-file", type=int, metavar="N",
-                        help="skip the first N eligible matches or Git hunks in each file")
-    parser.add_argument("--limit-per-file", type=int, metavar="M",
-                        help="keep at most M eligible matches or Git hunks per file after skipping")
-    utilities = parser.add_mutually_exclusive_group()
+
+    diag_grp = parser.add_argument_group("Diagnostics & Utilities")
+    utilities = diag_grp.add_mutually_exclusive_group()
     utilities.add_argument("--doctor", action="store_true", help="show launch mode, host and runtime paths")
     utilities.add_argument("--setup-debug", action="store_true", help="install debugpy in JVide's target directory")
+    utilities.add_argument("--completion", choices=("bash", "zsh", "fish"),
+                           help="print shell completion script for bash, zsh or fish")
+    utilities.add_argument("--version", action="store_true", help="print JVide version and checkout path")
+    diag_grp.add_argument("--json", action="store_true", help="output --doctor diagnostics as JSON")
     parser.add_argument("paths", nargs="*", metavar="path")
     args = parser.parse_args()
+    if args.json and not args.doctor:
+        parser.error("--json requires --doctor")
+    if args.version:
+        if args.paths or args.host or args.mode or args.layout or args.session is not None or args.last_session:
+            parser.error("Run --version separately from an editor launch")
+        print(f"jvide {JVIDE_VERSION} ({ROOT})")
+        return
+    if args.completion:
+        if args.paths or args.host or args.mode or args.layout or args.session is not None or args.last_session:
+            parser.error("Run --completion separately from an editor launch")
+        emit_completion(args.completion)
+        return
     search = args.rg_json is not None or args.grep is not None
     filterable = search or args.git_changes or args.review_from is not None
+    has_session = args.session is not None or args.last_session
+    if has_session:
+        if (filterable or args.files_from is not None or args.locations_from is not None
+                or args.paths or args.at is not None or args.layout or args.host
+                or args.mode not in (None, "tui") or args.doctor or args.setup_debug or args.export):
+            parser.error("--session and --last-session open a saved session in this terminal without other inputs")
+        if not VIMRC.is_file():
+            parser.error(f"JVide checkout missing at {ROOT}")
+        try:
+            session_file = resolve_session_file(None if args.last_session else args.session, os.environ)
+            open_session(session_file, os.environ.copy())
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     if (args.items or args.exclude_items or args.unique_by or args.keep_last or args.sort_review
             or args.repeated_by or args.single_by or args.review_op or args.compare_by
             or args.slice or args.exclude_slice or args.slice_by) and not args.review_from:
@@ -2311,7 +2513,7 @@ def main():
     if host not in HOSTS:
         parser.error("JVIDE_HOST must be one of " + ", ".join(HOSTS))
     if args.doctor:
-        doctor(host, mode)
+        doctor(host, mode, as_json=args.json)
         return
     if args.setup_debug:
         if args.host or args.mode or args.paths != ["."]:

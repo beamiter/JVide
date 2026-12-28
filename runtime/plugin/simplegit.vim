@@ -142,6 +142,9 @@ command! -range SimpleGitHunkStage simplegit#HunkStage(<line1>, <line2>)
 command! -range SimpleGitHunkUndo simplegit#HunkUndo(<line1>, <line2>)
 command! SimpleGitToggleSigns simplegit#ToggleSigns()
 command! -bang SimpleGitCommit simplegit#Commit(<bang>0)
+command! -nargs=? SimpleGitBranches simplegit#Branches(<q-args>)
+command! -nargs=* SimpleGitStash simplegit#Stash(<q-args>)
+command! SimpleGitWorktrees simplegit#Worktrees()
 command! SimpleGitRestart simplegit#Restart()
 command! SimpleGitDaemonLog simplegit#ShowLog()
 
@@ -157,6 +160,9 @@ nnoremap <silent> <Plug>(simplegit-pick-file-log) <Cmd>SimpleGitPickLog!<CR>
 nnoremap <silent> <Plug>(simplegit-pick-diff) <Cmd>SimpleGitPickDiff<CR>
 nnoremap <silent> <Plug>(simplegit-diff) <Cmd>SimpleGitDiff<CR>
 nnoremap <silent> <Plug>(simplegit-status) <Cmd>SimpleGitStatus<CR>
+nnoremap <silent> <Plug>(simplegit-branches) <Cmd>SimpleGitBranches<CR>
+nnoremap <silent> <Plug>(simplegit-stash) <Cmd>SimpleGitStash<CR>
+nnoremap <silent> <Plug>(simplegit-worktrees) <Cmd>SimpleGitWorktrees<CR>
 nnoremap <silent> <Plug>(simplegit-stage-all) <Cmd>SimpleGitStageAll<CR>
 nnoremap <silent> <Plug>(simplegit-unstage-all) <Cmd>SimpleGitUnstageAll<CR>
 nnoremap <silent> <Plug>(simplegit-toggle-line-blame) <Cmd>SimpleGitToggleLineBlame<CR>
@@ -246,6 +252,15 @@ endif
 # =============================================================
 # Auto-enable and blame refresh
 # =============================================================
+def SafeStop()
+  if exists('*simplegit#Stop')
+    try
+      simplegit#Stop()
+    catch
+    endtry
+  endif
+enddef
+
 augroup SimpleGit
   autocmd!
   if g:simplegit_auto_enable
@@ -261,7 +276,7 @@ augroup SimpleGit
   autocmd TextChanged,TextChangedI,TextChangedP * simplegit#ScheduleHunks()
   autocmd FocusGained,ShellCmdPost * simplegit#OnExternalChange()
   autocmd BufDelete * simplegit#OnBufClose(expand('<abuf>')->str2nr())
-  autocmd VimLeavePre * try | simplegit#Stop() | catch | endtry
+  autocmd VimLeavePre * SafeStop()
   # SimpleRemote workspaces.  Harmless without SimpleRemote: nothing fires
   # them.  A remote:// buffer is filled by a BufReadCmd, so BufReadPost never
   # fires for it and SimpleRemoteBufferRead is its "read" instead; the

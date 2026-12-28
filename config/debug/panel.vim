@@ -10,7 +10,7 @@ var panel: dict<any> = {}
 const TABS = ['locals', 'stack', 'output']
 const LABELS = {locals: '变量', stack: '调用栈', output: '输出'}
 const NAV = {
-  n: 'next', i: 'into', o: 'out', c: 'continue', p: 'pause', x: 'stop',
+  n: 'next', i: 'into', o: 'out', c: 'continue', u: 'until', p: 'pause', x: 'stop',
   b: 'breakpoint', f: 'file', t: 'test',
 }
 
@@ -46,7 +46,20 @@ enddef
 def Content(s: dict<any>): list<dict<any>>
   var result: list<dict<any>> = []
   if panel.tab ==# 'locals'
-    return empty(panel.detail) ? Locals.Rows(s) : Locals.Detail(panel.detail, panel.width)
+    if !empty(panel.detail)
+      return Locals.Detail(panel.detail, panel.width)
+    endif
+    var watches: list<string> = empty(s.trail) ? get(s, 'watches', []) : []
+    var wvals: dict<any> = get(s, 'watch_values', {})
+    for expr in watches
+      var entry: dict<any> = get(wvals, expr, {})
+      var val = has_key(entry, 'error') ? '!' .. entry.error
+        : has_key(entry, 'value') ? entry.value : '…'
+      var detail = {name: expr, value: val, type: get(entry, 'type', 'watch'), ref: get(entry, 'ref', 0)}
+      add(result, {left: '◉ ' .. expr .. ' = ' .. val, name: expr, ref: detail.ref,
+        data: detail, pin: true, changed: false, right: detail.type})
+    endfor
+    return result + Locals.Rows(s)
   elseif panel.tab ==# 'stack'
     for [i, frame] in items(s.frames)
       var site = empty(frame.file) ? '外部' : strtrans(fnamemodify(frame.file, ':t')) .. ':' .. frame.line

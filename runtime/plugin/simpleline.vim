@@ -1,4 +1,4 @@
-vim9script
+vim9script noclear
 
 if exists('g:loaded_simpleline')
   finish
@@ -226,12 +226,21 @@ endif
 # =============================================================
 # Auto-enable
 # =============================================================
+def SafeStop()
+  if exists('*simpleline#Stop')
+    try
+      simpleline#Stop()
+    catch
+    endtry
+  endif
+enddef
+
 augroup SimpleLine
   autocmd!
   if g:simpleline_auto_enable
     autocmd VimEnter * ++once simpleline#Enable()
   endif
-  autocmd VimLeavePre * try | simpleline#Stop() | catch | endtry
+  autocmd VimLeavePre * SafeStop()
 augroup END
 
 if g:simpleline_auto_enable && v:vim_did_enter

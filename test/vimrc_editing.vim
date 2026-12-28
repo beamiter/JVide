@@ -72,6 +72,7 @@ setline(1, original)
 setreg('/', 'unrelated-search')
 setreg('"', 'unrelated-yank')
 cursor(2, 4)
+redraw
 var view = winsaveview()
 var jumps = getjumplist()
 :1,5StripWhitespace

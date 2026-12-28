@@ -6,19 +6,22 @@ umask 077
 profile="core"
 dry_run=0
 build_daemon=0
+uninstall_mode=0
 
 usage() {
   cat <<'EOF'
 Usage: utils/install.sh [options]
 
-Link the selected JVide entry point to this checkout.
+Link or remove the selected JVide entry points for this checkout.
 
 Options:
-  --profile core|full|launcher
+  --profile core|full|launcher|all
                             core: ~/.vimrc only (default)
-                            full: also install the global SimpleCC config
+                            full: ~/.vimrc + global SimpleCC config
                             launcher: only ~/.local/bin/jvide
+                            all: ~/.vimrc + global SimpleCC config + ~/.local/bin/jvide
   --build                   build the shared JVide daemon with Cargo
+  --uninstall               unlink targets pointing to this checkout and restore latest backup
   --dry-run                 print the plan without changing files or networking
   -h, --help                show this help
 
@@ -40,12 +43,16 @@ log() {
 while (($# > 0)); do
   case "$1" in
     --profile)
-      (($# >= 2)) || die_usage "--profile requires core or full"
+      (($# >= 2)) || die_usage "--profile requires core, full, launcher, or all"
       profile="$2"
       shift 2
       ;;
     --build)
       build_daemon=1
+      shift
+      ;;
+    --uninstall)
+      uninstall_mode=1
       shift
       ;;
     --dry-run)
@@ -70,9 +77,13 @@ while (($# > 0)); do
 done
 
 case "$profile" in
-  core|full|launcher) ;;
+  core|full|launcher|all) ;;
   *) die_usage "unknown profile: $profile" ;;
 esac
+
+if ((uninstall_mode && build_daemon)); then
+  die_usage "--uninstall cannot be combined with --build"
+fi
 
 [[ -n "${HOME:-}" ]] || {
   printf 'error: HOME is empty\n' >&2
@@ -104,7 +115,7 @@ targets=("$install_home/.vimrc")
 if [[ "$profile" == "launcher" ]]; then
   sources=("$script_dir/jvide")
   targets=("$install_home/.local/bin/jvide")
-elif [[ "$profile" == "full" ]]; then
+elif [[ "$profile" == "full" || "$profile" == "all" ]]; then
   config_home="${XDG_CONFIG_HOME:-"$install_home/.config"}"
   [[ "$config_home" == /* ]] || {
     printf 'error: XDG_CONFIG_HOME must be an absolute path\n' >&2
@@ -120,6 +131,10 @@ elif [[ "$profile" == "full" ]]; then
   }
   sources+=("$repo_root/simplecc.json")
   targets+=("$config_home/simplecc/simplecc.json")
+  if [[ "$profile" == "all" ]]; then
+    sources+=("$script_dir/jvide")
+    targets+=("$install_home/.local/bin/jvide")
+  fi
 fi
 
 for source_path in "${sources[@]}"; do
@@ -218,6 +233,56 @@ install_link() {
   log "LINK" "$target -> $source_path"
 }
 
+latest_backup_for() {
+  local target="$1"
+  local parent base candidate newest=""
+  parent="$(dirname -- "$target")"
+  base="$(basename -- "$target")"
+  [[ -d "$parent" ]] || return 0
+  # Backups carry sortable UTC timestamps (YYYYMMDDTHHMMSSZ), so lexicographic max is newest.
+  shopt -s nullglob dotglob
+  for candidate in "$parent/$base".backup.*; do
+    if [[ -z "$newest" || "$candidate" > "$newest" ]]; then
+      newest="$candidate"
+    fi
+  done
+  shopt -u nullglob dotglob
+  if [[ -n "$newest" ]]; then
+    printf '%s\n' "$newest"
+  fi
+}
+
+uninstall_link() {
+  local source_path="$1"
+  local target="$2"
+  local backup=""
+
+  if [[ ! -L "$target" ]]; then
+    log "SKIP" "$target is not a symlink managed by JVide"
+    return
+  fi
+  if [[ ! -e "$target" || ! "$target" -ef "$source_path" ]]; then
+    log "SKIP" "$target does not point to $source_path"
+    return
+  fi
+
+  backup="$(latest_backup_for "$target")"
+  if ((dry_run)); then
+    log "DRY-RUN" "unlink $target"
+    if [[ -n "$backup" ]]; then
+      log "DRY-RUN" "restore $backup -> $target"
+    fi
+    return
+  fi
+
+  rm -- "$target"
+  log "UNLINK" "$target"
+  if [[ -n "$backup" && ( -e "$backup" || -L "$backup" ) ]]; then
+    mv -- "$backup" "$target"
+    log "RESTORE" "$backup -> $target"
+  fi
+}
+
 build_daemon_fn() {
   if ((dry_run)); then
     log "DRY-RUN" "build $repo_root/target/release/jvide-daemon"
@@ -263,24 +328,44 @@ if ((dry_run == 0)); then
   printf '%s\n' "$$" >"$install_lock/pid"
 fi
 
-for index in "${!sources[@]}"; do
-  install_link "${sources[index]}" "${targets[index]}"
-done
+if ((uninstall_mode)); then
+  for index in "${!sources[@]}"; do
+    uninstall_link "${sources[index]}" "${targets[index]}"
+  done
+else
+  for index in "${!sources[@]}"; do
+    install_link "${sources[index]}" "${targets[index]}"
+  done
 
-if ((build_daemon)); then
-  build_daemon_fn
+  if ((build_daemon)); then
+    build_daemon_fn
+  fi
 fi
 
 if ((dry_run)); then
   log "DONE" "dry run completed; no files changed"
+elif ((uninstall_mode)); then
+  log "DONE" "profile $profile uninstalled"
 else
   log "DONE" "profile $profile installed"
 fi
 
 transaction_committed=1
 
-if [[ "$profile" == "launcher" ]] && ((dry_run == 0)); then
-  printf '\nRun %s --doctor to list available terminal hosts.\n' "${targets[0]}"
-elif ((dry_run == 0 && build_daemon == 0)); then
-  printf '\nOpen Vim to use JVide. Run :JVideBuild to build the shared Rust backend.\n'
+if ((uninstall_mode == 0 && dry_run == 0)); then
+  if [[ "$profile" == "launcher" || "$profile" == "all" ]]; then
+    case ":${PATH:-}:" in
+      *":$install_home/.local/bin:"*) ;;
+      *)
+        # shellcheck disable=SC2016
+        printf '\nNote: %s is not on PATH. Add it to your shell profile:\n  export PATH="%s:$PATH"\n' \
+          "$install_home/.local/bin" "$install_home/.local/bin"
+        ;;
+    esac
+  fi
+  if [[ "$profile" == "launcher" ]]; then
+    printf '\nRun %s --doctor to list available terminal hosts.\n' "${targets[0]}"
+  elif ((build_daemon == 0)); then
+    printf '\nOpen Vim to use JVide. Run :JVideBuild to build the shared Rust backend.\n'
+  fi
 fi
