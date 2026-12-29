@@ -1080,7 +1080,7 @@ nnoremap <silent> <LeftMouse> <Cmd>call setreg('z', 'click')<CR>
                 source = self.wait(lambda s: s["name"] == "other" and s["history"] == 1)
                 self.send(" bhtex")
                 menu = self.wait(lambda s: "tex" in s.get("title", ""))
-                self.assertIn("Ctrl-L 预览", menu["title"])
+                self.assertIn("[预览]" if editor["key_input"] else "Ctrl-L 预览", menu["title"])
                 self.send("\x0c")
                 peek = self.wait(lambda s: "80:8" in s.get("peek_title", ""))
                 self.assertEqual(peek["marked"], "中")
@@ -1095,7 +1095,7 @@ nnoremap <silent> <LeftMouse> <Cmd>call setreg('z', 'click')<CR>
                 restored = self.wait(lambda s: not s["preview"] and s["closed"])
                 for key in ("title", "selected", "closed", "history", "origin"):
                     self.assertEqual(restored[key], menu[key], key)
-                # The hint is a button. Clicking the Chinese part must not
+                # Clicking the Chinese part of the preview button must not
                 # change the query or move the underlying editor cursor.
                 frame = restored["panel"]
                 cell = frame["col"] + 1 + sum(2 if ord(c) > 127 and c != "▏" else 1

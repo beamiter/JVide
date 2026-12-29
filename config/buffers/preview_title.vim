@@ -214,6 +214,11 @@ export def DiagnosticButtons(menu: dict<any>): bool
     && get(g:, 'jvide_terminal_mouse', true) && &mouse =~# '[an]' && &ttymouse ==# 'sgr'
 enddef
 
+export def TreeButtons(menu: dict<any>): bool
+  return get(menu, 'tree', false) && menu.local_terminal
+    && exists('*g:VimrcDiagnosticClicks') && g:VimrcDiagnosticClicks()
+enddef
+
 # Use screen cells, including both cells of each wide character. A path
 # containing a button caption must never acquire an action of its own.
 def Button(menu: dict<any>, title: string, key: string, label: string): string
@@ -238,7 +243,7 @@ enddef
 
 # Use only spare title space. When scrolling off the selection, point
 # back to the target and show which part of the file is in view.
-def DiagnosticHint(menu: dict<any>, away: bool, visible: string, spare: number): string
+def ButtonHint(menu: dict<any>, away: bool, visible: string, spare: number): string
   var side = menu.lnum < menu.first ? '↑' : '↓'
   var hints = away ? [side .. ' ' .. visible, side]
     : &mousetime > 0 ? ['单击选字  双击打开', '双击打开'] : ['单击选字']
@@ -252,11 +257,12 @@ enddef
 
 # Keep navigation on the left and acceptance on the right, independent of
 # the length of a filename. Protect the line number on compact displays.
-def DiagnosticTitle(menu: dict<any>, location: string, away: bool, visible: string): string
+def ButtonTitle(menu: dict<any>, location: string, away: bool, visible: string): string
   menu.field = {}
   menu.buttons = {}
   var width = menu.width
   var browsing = has_key(menu.browse, 'Move')
+  var tree = TreeButtons(menu)
   var changed = width < 38 && !empty(menu.modified) ? '+' : menu.modified
   var actions = [[width < 28 ? '[×]' : '[返回]', 'Esc']]
   var room = width - strwidth(actions[0][0]) - 1
@@ -274,8 +280,13 @@ def DiagnosticTitle(menu: dict<any>, location: string, away: bool, visible: stri
         progress = ' '
         pad = ''
       endif
-      title = Button(menu, title, '[', '‹' .. pad) .. progress
-      title = Button(menu, title, ']', pad .. '›') .. ' '
+      if tree && width >= 62 && room >= strwidth(title .. '[上个]  [下个] ' .. progress) + reserve
+        title = Button(menu, title, '[', '[上个]') .. ' ' .. progress .. ' '
+        title = Button(menu, title, ']', '[下个]') .. ' '
+      else
+        title = Button(menu, title, '[', '‹' .. pad) .. progress
+        title = Button(menu, title, ']', pad .. '›') .. ' '
+      endif
     endif
   endif
   room -= strwidth(title .. changed)
@@ -287,6 +298,9 @@ def DiagnosticTitle(menu: dict<any>, location: string, away: bool, visible: stri
   if away || menu.selected
     room = Include(actions, [away ? ['[回看]', 'zz'] : ['[原位]', '.']], room, 9)
   endif
+  if tree
+    room = Include(actions, [['[查找]', '/']], room, min([12, strwidth(menu.name)]))
+  endif
   if width >= 68
     room = Include(actions, [['[左右分屏]', '^V'], ['[上下分屏]', '^X']], room, min([16, strwidth(menu.name)]))
   endif
@@ -294,7 +308,7 @@ def DiagnosticTitle(menu: dict<any>, location: string, away: bool, visible: stri
     room = Include(actions, [['[新页]', '^T']], room, strwidth(menu.name))
   endif
   var name = Card.Clip(menu.name, room, true)
-  var hint = DiagnosticHint(menu, away, visible, room - strwidth(name))
+  var hint = ButtonHint(menu, away, visible, room - strwidth(name))
   title ..= View.Pad(name .. address .. changed .. hint, room + strwidth(address .. changed))
   for [label, key] in actions
     title = Button(menu, title .. ' ', key, label)
@@ -351,9 +365,9 @@ export def Title(menu: dict<any>, last: number): string
     return RangeTitle(menu)
   endif
   var away = menu.lnum < menu.first || menu.lnum > last
-  if DiagnosticButtons(menu) && empty(term)
+  if (DiagnosticButtons(menu) || TreeButtons(menu)) && empty(term)
       && (empty(menu.chip) || (!menu.selected && !menu.chip.copied && menu.chip.value ==# menu.chip.token.text))
-    return DiagnosticTitle(menu, location, away, range)
+    return ButtonTitle(menu, location, away, range)
   endif
   if away && (find.total > 0 || empty(term))
     var side = menu.lnum < menu.first ? '↑ ' : '↓ '

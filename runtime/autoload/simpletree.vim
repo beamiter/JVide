@@ -4569,11 +4569,72 @@ export def EffectiveKeymap(): dict<string>
   return mapped
 enddef
 
+# A local tree shares JVide's status line mouse rules. Only offer actions
+# whose default mappings are still installed. Rendering never reads a file.
+def TreeButtons(node: dict<any>, width: number): list<string>
+  if !IsActionableNode(node) || get(node, 'is_root', false) || PromptActive()
+      || !exists('*g:VimrcDiagnosticClicks') || !g:VimrcDiagnosticClicks()
+      || &laststatus == 3 || &l:statusline !=# '%{simpletree#StatusLine()}'
+      || maparg('<2-LeftMouse>', 'n') !=# 'simpletree#DoubleClick()'
+    return []
+  endif
+  # Keep a useful filename and reserve room for active marks or filters.
+  var left = width - (FilterActive() || !empty(s_marked) ? 16 : 10)
+  var actions: list<string> = []
+  if !node.is_dir && UsePreviewPopup() && maparg('P', 'n') ==# '<Cmd>call simpletree#OnPreview()<CR>'
+      && g:VimrcTerminalPath(node.path)
+    add(actions, '预览')
+  endif
+  if get(node, 'clipped', false) && maparg('K', 'n') ==# '<Cmd>call simpletree#OnShowPath()<CR>'
+    add(actions, s_path_popup > 0 ? '收起' : '路径')
+  endif
+  if maparg('<CR>', 'n') ==# '<Cmd>call simpletree#OnEnter()<CR>' && !FilterForcesExpand(node.path)
+    add(actions, !node.is_dir ? '打开' : NodeExpanded(node.path) ? '折叠' : '展开')
+  endif
+  # Every fixed caption has two wide characters, brackets and a gap.
+  return left < 7 ? [] : actions[: left / 7 - 1]
+enddef
+
+def TreeButtonAt(point: dict<number>): list<any>
+  if point.winid != win_getid() || point.winrow != winheight(0) + 1
+      || (has('popupwin') && !empty(filter(popup_list(), (_, id) => id != s_path_popup)))
+    return []
+  endif
+  var node = CursorNode()
+  var width = winwidth(0)
+  var right = width + 1
+  for name in reverse(TreeButtons(node, width))
+    var label = '[' .. name .. ']'
+    var x = right - strwidth(label)
+    if point.wincol >= x && point.wincol < right
+      # Validate the painted control too. A file or filter name can itself
+      # contain a caption, and the previous selection may still be visible.
+      var col = point.screencol - point.wincol + x
+      for ch in label
+        if screenstring(point.screenrow, col) !=# ch
+          return []
+        endif
+        col += strwidth(ch)
+      endfor
+      var target = PreviewTarget(node.path)
+      if (name ==# '打开' || name ==# '预览') && getftype(target) !=# 'file'
+        return []
+      endif
+      return [point.winid, point.screenrow, point.screencol, line('.'), width,
+        node.path, target, s_session_generation, name]
+    endif
+    right = x - 1
+  endfor
+  return []
+enddef
+
 # Keep Vim's native selection and drag. The press can arrive while a
 # different split still has focus, before any tree-local mapping applies.
 def DisclosureAt(point: dict<number>): list<any>
-  if point.line <= 0 || point.line > len(s_line_index) || point.winid != TreeWin()
+  if point.winid != TreeWin() || point.line > len(s_line_index)
     return []
+  elseif point.line <= 0
+    return TreeButtonAt(point)
   endif
   var node = s_line_index[point.line - 1]
   if point.column <= 0 || point.column != get(node, 'disclosure_col', 0)
@@ -4608,7 +4669,15 @@ export def OnDisclosure()
     return
   endif
   var point = getmousepos()
-  if point.winid == win_getid() && point.line == line('.') && point.column == col('.')
+  if point.line == 0 && pressed ==# TreeButtonAt(point)
+    if pressed[-1] ==# '预览'
+      OnPreview()
+    elseif pressed[-1] ==# '路径' || pressed[-1] ==# '收起'
+      OnShowPath()
+    else
+      OnEnter()
+    endif
+  elseif point.winid == win_getid() && point.line == line('.') && point.column == col('.')
       && pressed ==# DisclosureAt(point)
     s_last_disclosure = pressed
     OnEnter()
@@ -9683,7 +9752,8 @@ enddef
 
 # The side panel shares its buffer across tabs, but the selection and
 # active editor belong to this view. Use only the index in the redraw path.
-def TerminalStatus(width: number, flags: list<string>): string
+def TerminalStatus(size: number, flags: list<string>): string
+  var width = size
   var focused = (get(g:, 'actual_curwin', win_getid()) .. '') ==# string(win_getid())
   var node = focused ? get(s_line_index, line('.') - 1, {}) : {}
   if focused && PromptActive()
@@ -9710,6 +9780,9 @@ def TerminalStatus(width: number, flags: list<string>): string
     endif
     return jvide#display#Elide(prompt, width)
   endif
+  var actions = TreeButtons(node, width)
+  var buttons = empty(actions) ? '' : ' [' .. join(actions, '] [') .. ']'
+  width -= strwidth(buttons)
   var title = '项目'
   var path = RootLabel()
   var current = false
@@ -9721,13 +9794,13 @@ def TerminalStatus(width: number, flags: list<string>): string
   endif
   var prefix = ' ' .. title .. ' '
   var hint = ''
-  if get(node, 'clipped', false)
+  if empty(buttons) && get(node, 'clipped', false)
       && maparg('K', 'n') ==# '<Cmd>call simpletree#OnShowPath()<CR>'
     hint = s_path_popup > 0 ? '  K 收起' : '  K 路径'
     if strdisplaywidth(prefix .. hint) + 8 > width
       hint = ' K'
     endif
-  elseif IsActionableNode(node) && !node.is_dir && UsePreviewPopup()
+  elseif empty(buttons) && IsActionableNode(node) && !node.is_dir && UsePreviewPopup()
       && maparg('P', 'n') ==# '<Cmd>call simpletree#OnPreview()<CR>'
       && strdisplaywidth(prefix .. path .. '  P 预览') <= width
     hint = '  P 预览'
@@ -9738,7 +9811,8 @@ def TerminalStatus(width: number, flags: list<string>): string
   if s_root_locked && strdisplaywidth(prefix .. path .. hint .. suffix .. '  [锁定]') <= width
     suffix ..= '  [锁定]'
   endif
-  if strdisplaywidth(prefix .. hint .. suffix) + min([strdisplaywidth(path), 12]) > width
+  var prefer = empty(buttons) ? min([strdisplaywidth(path), 12]) : strdisplaywidth(path)
+  if strdisplaywidth(prefix .. hint .. suffix) + prefer > width
     prefix = current ? '= ' : (focused ? '> ' : ' ')
   endif
   var room = width - strdisplaywidth(prefix .. hint)
@@ -9753,7 +9827,14 @@ def TerminalStatus(width: number, flags: list<string>): string
   if strdisplaywidth(suffix) > room - 5
     suffix = jvide#display#Elide(suffix, room - 5)
   endif
-  return prefix .. jvide#display#Elide(path, room - strdisplaywidth(suffix)) .. hint .. suffix
+  var text = prefix .. jvide#display#Elide(path, room - strdisplaywidth(suffix)) .. hint .. suffix
+  if empty(buttons)
+    return text
+  endif
+  # Vim strips a leading blank from a status line expression. Pad the
+  # literal text on the right so the visible buttons stay in fixed cells.
+  text = trim(text, ' ', 1)
+  return text .. repeat(' ', width - strdisplaywidth(text)) .. buttons
 enddef
 
 # 状态栏

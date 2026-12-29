@@ -892,18 +892,18 @@ call writefile(['订单[返回].py:1:2: error: first'], 'build.log')
                 self.double_click_title(picked, label, original)
 
     def test_double_click_on_history_preview_cannot_open_the_file(self):
-        with self.pty.editor("forge", self.pty.file_setup, lines=["one line"]):
+        with self.pty.editor("forge", self.pty.file_setup, lines=["one line"]) as editor:
             self.pty.send(":badd other\r bd")
             self.pty.wait(lambda s: s["name"] == "other" and s["history"] == 1)
             self.pty.send(" bh")
             self.pty.wait(lambda s: s["closed"])
-            self.pty.resize(50)
-            menu = self.pty.wait(lambda s: s.get("panel", {}).get("core_width") == 45)
+            self.pty.resize(54 if editor["key_input"] else 50)
+            menu = self.pty.wait(lambda s: s.get("panel", {}).get("core_width") == (49 if editor["key_input"] else 45))
             self.pty.send("\x0c")
             peek = self.pty.wait(lambda s: s["preview"])
             self.pty.send("\x0c")
             self.pty.wait(lambda s: s["closed"] and not s["preview"])
-            self.double_click_title(menu, "Ctrl-L 预览", peek, prefix="")
+            self.double_click_title(menu, "[预览]" if editor["key_input"] else "Ctrl-L 预览", peek, prefix="")
 
     def test_stale_destination_preserves_source_and_history(self):
         with self.pty.editor("frost", self.pty.file_setup):

@@ -172,6 +172,78 @@ def CodeLabel(row: dict<any>, width: number, entry: dict<any>): dict<any>
   return line
 enddef
 
+# The input field and buttons share the title. Reserve the right edge
+# before clipping a long search so neither the caret nor a filename can
+# overlap a button. Never make removal a mouse action.
+def HistoryHeading(menu: dict<any>, at: number)
+  var row = get(menu.rows, at - 1, {})
+  var can_open = !empty(row) && !row.missing
+  var local = can_open && row.name !~# '^remote://'
+  var split = local && !&scrollbind && !&cursorbind
+  var width = menu.width
+  var close = [width < 39 ? '[×]' : '[返回]', 'Esc']
+  var help = ['[?]', 'F1']
+  var clear = empty(menu.query) ? [] : [['[清空]', '^U']]
+  var main: list<list<string>> = []
+  if local
+    add(main, ['[预览]', 'Ctrl-L'])
+  endif
+  if can_open
+    add(main, ['[重开]', 'Enter'])
+  endif
+  var extra = split ? [['[左右分屏]', 'Ctrl-V'], ['[上下分屏]', 'Ctrl-X'], ['[新页]', 'Ctrl-T']] : []
+  var count = len(menu.rows)
+  var counter = count > 0 ? printf('%d/%d ', at, count) : ''
+  var choices = clear + main + extra + [help, close]
+  var gap = ' '
+  var reserve = width >= 65 ? (empty(clear) ? 20 : 15) : min([9, max([7, width - 24])])
+  if !split
+    menu.more = false
+  elseif menu.more
+    if width < 35
+      extra = [['[左右]', 'Ctrl-V'], ['[上下]', 'Ctrl-X'], ['[新页]', 'Ctrl-T']]
+    endif
+    choices = extra + [help, ['[返回]', 'back']]
+    reserve = 0
+  elseif strwidth(join(mapnew(choices, (_, item) => item[0]), gap)) + reserve > width
+    choices = clear + main + [[width < 39 ? '[…]' : '[更多]', 'more'], close]
+  endif
+  var cells = 0
+  for choice in choices
+    cells += strwidth(choice[0])
+  endfor
+  # Spend the gaps and counter before dropping a complete action.
+  if cells + len(choices) - 1 + reserve > width
+    gap = ''
+  endif
+  while len(choices) > 1 && cells + reserve > width
+    var drop = menu.more || !split ? -2 : !empty(clear) ? 0 : max([0, len(choices) - 3])
+    cells -= strwidth(remove(choices, drop)[0])
+    clear = []
+  endwhile
+  var room = width - cells - (len(choices) - 1) * strlen(gap)
+  if room < max([9, reserve]) + strwidth(counter)
+    counter = ''
+  endif
+  var title = ''
+  if room >= 7 + strwidth(counter)
+    var name = room - strwidth(counter) >= 20 ? '最近关闭' : '历史'
+    title = View.MenuTitle(menu, name, room, counter, [], menu.prompt)
+  else
+    menu.field = {}
+    menu.buttons = {}
+    title = repeat(' ', max([0, room - strwidth(counter)])) .. counter
+  endif
+  for [label, action] in choices
+    var x = strwidth(title) + 1
+    if x + strwidth(label) - 1 <= width
+      menu.buttons[action] = [x, x + strwidth(label)]
+      title ..= label .. gap
+    endif
+  endfor
+  menu.toolbar = trim(title, ' ', 2)
+enddef
+
 def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {})
   menu.pressed = ''
   if View.ShowGuide(menu, id, current)
@@ -244,7 +316,7 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
   if empty(lines)
     menu.hints = menu.args && menu.marked > 0 ? ['Ctrl-Q 导出  Ctrl-K 位置列表  ^U 清空  F1',
       'Ctrl-Q 导出  ^U 清空  F1'] + EMPTY_HINTS : EMPTY_HINTS
-    add(lines, Card.Clip('无匹配  Ctrl-U 清空', width))
+    add(lines, Card.Clip(menu.history_ui ? '无匹配，请修改或清空筛选' : '无匹配  Ctrl-U 清空', width))
   endif
   if code
     menu.name = menu.name ==# '参数列表' ? '搜代码' : '搜代码 · ' .. menu.name
@@ -286,6 +358,9 @@ def Render(id: number, menu: dict<any>, current: number = 1, keep: dict<any> = {
     # When a row disappears, prefer the next surviving occurrence.
     var next = indexof(menu.rows, (_, row) => row.index >= anchor.index)
     at = next < 0 ? len(menu.rows) : next + 1
+  endif
+  if menu.history_ui
+    HistoryHeading(menu, at)
   endif
   View.MenuList(menu, id, lines, at, max([1, min([12, &lines - 5])]))
   if !empty(menu.blocked)
@@ -434,6 +509,11 @@ const MARK_FILTERS = {'Shift-F2': 'repeated', 'Shift-F3': 'single', 'Shift-F6': 
 def Activate(menu: dict<any>, id: number, action: string)
   var at = line('.', id)
   var row = get(menu.rows, at - 1, {})
+  if action ==# 'more' || action ==# 'back'
+    menu.more = action ==# 'more'
+    Render(id, menu, at)
+    return
+  endif
   if !empty(menu.blocked) && index(['Ctrl-Y', 'Ctrl-Q', 'Ctrl-K', 'F6', 'F8'], action) >= 0
     Notice(menu, id, menu.blocked)
     return
@@ -608,13 +688,20 @@ def Handle(menu: dict<any>, id: number, event: string): bool
     popup_close(id)
     return true
   endif
+  var selected = line('.', id)
   var key = View.GuideKey(menu, id, event, menu.help) ? '' : View.MenuKey(menu, id, event)
   if empty(key)
     # Both caret movement and menu navigation can replace the title.
-    if !empty(menu.blocked) && !has_key(menu, 'guide') && !empty(popup_getpos(id))
+    if menu.history_ui && !has_key(menu, 'guide') && !empty(popup_getpos(id))
+        && (empty(menu.buttons) || selected != line('.', id))
+      HistoryHeading(menu, line('.', id))
+      popup_setoptions(id, {title: menu.toolbar})
+    elseif !empty(menu.blocked) && !has_key(menu, 'guide') && !empty(popup_getpos(id))
       Notice(menu, id, menu.blocked)
     endif
     return true
+  elseif key ==# "\<Esc>" && menu.more
+    Activate(menu, id, 'back')
   elseif key ==# "\<Esc>" && !empty(menu.blocked)
     Update(id, menu, line('.', id))
   elseif key ==# "\<Esc>" && has_key(menu, 'code')
@@ -624,6 +711,7 @@ def Handle(menu: dict<any>, id: number, event: string): bool
   elseif has_key(ACTIONS, key)
     Activate(menu, id, ACTIONS[key])
   elseif View.EditQuery(menu, key)
+    menu.more = false
     Update(id, menu, 1)
   endif
   return true
@@ -635,6 +723,8 @@ def Show(menu: dict<any>, at: number)
   endfor
   menu.source = [win_getid(), bufnr(), b:changedtick]
   menu.prompt = '> '
+  menu.history_ui = !menu.args && g:VimrcLocalTerminal() && exists('*g:VimrcFinderClicks') && g:VimrcFinderClicks()
+  menu.more = false
   menu.blocked = ''
   menu.Activate = Activate
   menu.help = GUIDE

@@ -946,6 +946,11 @@ g:simpletree_terminal_ui
         to keep SimpleTree's standard behavior on those hosts: >
           let g:simpletree_terminal_ui = 0
 <
+        With direct terminal mouse support, select a file and click
+        [预览] on the tree status line. Click [返回] to go back to the
+        tree selection or [打开] to open the file. The same area offers
+        [展开] or [折叠] for directories and [路径] for truncated names.
+
         Opening the tree from src/cart.py in a local project shows the
         project root and expands src/ to reveal cart.py. JVide uses its
         usual root markers, such as .git and pyproject.toml. An explicit

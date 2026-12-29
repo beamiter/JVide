@@ -52,12 +52,12 @@ def Render(id: number, menu: dict<any>, current: number = 1)
   View.MenuColors(id, [])
   menu.width = View.Width(104)
   var count = len(menu.lines)
-  # Keep the title under the pointer when the next diagnostic points
-  # into a shorter file. Position the largest possible card first, then
-  # trim the bottom without recentering or covering Vim's cursor.
+  # Keep the title under the pointer when browsing to a shorter file.
+  # Position the largest possible card first, then trim the bottom
+  # without recentering or covering Vim's cursor.
   var height = max([1, min([17, &lines - 5])])
   var diagnostic = Header.DiagnosticButtons(menu)
-  var fixed = diagnostic && has_key(menu.browse, 'Move')
+  var fixed = (diagnostic || Header.TreeButtons(menu)) && has_key(menu.browse, 'Move')
   menu.height = View.MenuFrame(id, menu.width, height, fixed ? height : count, false, true)
   if fixed && count < menu.height
     popup_setoptions(id, {line: popup_getpos(id).line, minheight: count, maxheight: count})
@@ -763,7 +763,8 @@ def g:VimrcShowTextPreview(path: string, lnum: number, column: number, Accept: f
     color_line: {}, color_timer: 0, chip: {}, has_colors: false,
     browse: browse, views: [], jumps: {entries: [], at: -1},
     find: {total: 0}, folded: [], query: '', caret: 0, query_history: history,
-    local_terminal: g:VimrcLocalTerminal(), line: false, align: false, search_history: history, address_history: [],
+    local_terminal: g:VimrcLocalTerminal(), tree: &filetype ==# 'simpletree' && !has_key(browse, 'Pick'),
+    line: false, align: false, search_history: history, address_history: [],
     title_keys: Header.TITLE_KEYS, Activate: Activate, Accept: Accept}
   if get(browse, 'previous', 0) > 0
     Resume(menu, browse.previous)

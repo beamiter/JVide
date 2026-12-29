@@ -242,6 +242,90 @@ class Recent(unittest.TestCase):
             reset = self.pty.wait(lambda s: len(s["closed"]) == 3)
             self.assertEqual((reset["selected"], reset["history"]), (1, 3))
 
+    def test_narrow_history_buttons_keep_filtered_selection_and_cancel_drags(self):
+        for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):
+            with self.subTest(host=host), self.pty.editor(host, self.pty.file_setup + "\nset mousetime=0\n") as editor:
+                if not editor["key_input"]:
+                    self.skipTest("Vim lacks KeyInputPre")
+                first = self.history()
+                self.pty.send("]\x1b")
+                self.pty.wait(lambda s: s.get("selected") == 2 and not s["preview"])
+                self.pty.resize(40)
+                menu = self.pty.wait(lambda s: "[…]" in s.get("title", ""))
+                for label in ("[清空]", "[预览]", "[重开]", "[×]"):
+                    self.assertIn(label, menu["title"])
+                self.title(menu, "重开", drag=True)
+                self.pty.pump(.08)
+                self.title(menu, "…")
+                extra = self.pty.wait(lambda s: "[左右分屏]" in s.get("title", ""))
+                for label in ("[上下分屏]", "[新页]", "[返回]"):
+                    self.assertIn(label, extra["title"])
+                self.title(extra, "返回")
+                back = self.pty.wait(lambda s: s.get("title") == menu["title"])
+                self.assertEqual((back["selected"], back["closed"]), (2, menu["closed"]))
+                self.title(back, "预览")
+                self.pty.wait(lambda s: s["preview"] and s["selected"] == 2)
+                self.pty.send("\x1b")
+                menu = self.pty.wait(lambda s: not s["preview"] and s.get("selected") == 2)
+                for key in ("history", "origin", "text", "modified", "line", "col"):
+                    self.assertEqual(menu[key], first[key], key)
+                self.title(menu, "重开")
+                opened = self.pty.wait(lambda s: s["name"] == "旧.txt" and not s["popups"])
+                self.assertEqual((opened["line"], opened["col"], opened["history"]), (2, 6, 2))
+
+    def test_history_mouse_split_and_tab_reopen_keep_unsaved_source(self):
+        for width, label in ((80, "左右分屏"), (40, "上下分屏"), (80, "新页")):
+            with self.subTest(label=label), self.pty.editor("forge", self.pty.file_setup + "\nset mousetime=0\n") as editor:
+                if not editor["key_input"]:
+                    self.skipTest("Vim lacks KeyInputPre")
+                self.pty.send(":badd other\r80G07l bd")
+                self.pty.wait(lambda s: s["name"] == "other")
+                self.pty.send("A draft\x1b")
+                source = self.pty.wait(lambda s: s["mode"] == "n" and s["modified"])
+                self.pty.resize(width)
+                self.pty.send(" bh")
+                menu = self.pty.wait(lambda s: s["closed"])
+                if width == 40:
+                    self.title(menu, "…")
+                    menu = self.pty.wait(lambda s: label in s.get("title", ""))
+                self.title(menu, label)
+                opened = self.pty.wait(lambda s: s["name"] == "text" and not s["closed"])
+                self.assertEqual((opened["line"], opened["col"], opened["history"]), (80, 8, 0))
+                if label == "新页":
+                    self.assertEqual(opened["tabs"], 2)
+                    self.pty.send("gt")
+                else:
+                    self.assertEqual(opened["windows"], 2)
+                    self.assertEqual(opened["left"] > 1, label == "左右分屏")
+                    self.pty.send("\x17w")
+                back = self.pty.wait(lambda s: s["origin"] == source["origin"])
+                for key in ("name", "modified", "text", "line", "col"):
+                    self.assertEqual(back[key], source[key], key)
+
+    def test_clipped_history_field_keeps_buttons_and_fallback_respects_mouse_settings(self):
+        with self.pty.editor("ember", self.pty.file_setup) as editor:
+            if not editor["key_input"]:
+                self.skipTest("Vim lacks KeyInputPre")
+            self.history()
+            self.pty.send("\x1b")
+            self.pty.wait(lambda s: not s["preview"] and s["closed"])
+            self.pty.resize(40)
+            self.pty.send(" .txt .txt .txt\x01\x01")
+            active = self.pty.wait(lambda s: "▏.txt" in s.get("title", ""))
+            self.assertIn("[预览]", active["title"])
+            self.title(active, "清空")
+            reset = self.pty.wait(lambda s: len(s["closed"]) == 3)
+            self.title(reset, "×")
+            self.pty.wait(lambda s: not s["popups"])
+            self.pty.resize(80)
+            for settings in ("set mouse=", "set mouse=a | nnoremap <LeftMouse> <Nop>"):
+                self.pty.send(f":{settings}\r bh")
+                legacy = self.pty.wait(lambda s: s["closed"])
+                self.assertIn("Ctrl-L 预览", legacy["title"])
+                self.assertNotIn("[重开]", legacy["title"])
+                self.pty.send("\x1b")
+                self.pty.wait(lambda s: not s["popups"])
+
     def test_invalid_neighbor_preserves_preview_and_source(self):
         setup = self.pty.file_setup + """
 function! DropOldRecord(timer) abort

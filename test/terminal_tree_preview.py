@@ -32,11 +32,13 @@ class TreePreview(unittest.TestCase):
     def setUp(self):
         self.pty = terminal_drag.Drag()
 
-    def open_tree(self):
+    def open_tree(self, *, buttons=False):
         self.pty.send(":edit src/cart.txt\r2G02l")
         source = self.pty.wait(lambda s: s["name"] == "cart.txt" and s["col"] == 3)
         self.pty.send(":SimpleTree\r")
         tree = self.pty.wait(lambda s: s["name"] == "SimpleTree" and "cart.txt" in s["text"])
+        if buttons and not tree["key_input"]:
+            self.skipTest("Tree buttons require KeyInputPre")
         self.assertEqual(tree["windows"], 2)
         self.assertEqual(tree["peers"][0][0], source["origin"])
         self.assertEqual(tree["peers"][0][-1], [2, 3])
@@ -47,6 +49,97 @@ class TreePreview(unittest.TestCase):
         self.assertEqual((state["name"], state["windows"], state["popups"]), ("SimpleTree", 2, 1))
         self.assertEqual(state["peers"][0][-1], [2, 3])
         return state
+
+    def button(self, state, label, *, popup=False):
+        if popup:
+            frame = state["peek_panel"]
+            title, row, col = state["peek_title"], frame["line"], frame["col"] + 1
+        else:
+            title, row, col = state["bar"], state["last_row"] + 1, state["left"]
+        before, caption, _ = title.rpartition(f"[{label}]")
+        self.assertTrue(caption, title)
+        # Target the second cell of the first wide character.
+        x = col + 2 + sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in before)
+        self.pty.mouse("down", row, x)
+        self.pty.mouse("up", row, x)
+
+    def test_tree_buttons_browse_return_and_open_across_hosts(self):
+        for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):
+            with self.subTest(host=host), self.pty.editor(host, SETUP):
+                tree = self.open_tree(buttons=True)
+                self.button(tree, "预览")
+                first = self.expect("cart.txt", "[下个]")
+                self.button(first, "下个", popup=True)
+                second = self.expect("checkout.txt", "[返回]")
+                self.assertEqual(second["peek_panel"]["line"], first["peek_panel"]["line"])
+                self.button(second, "返回", popup=True)
+                returned = self.pty.wait(lambda s: not s["popups"] and "[打开]" in s["bar"])
+                self.assertIn("checkout.txt", returned["text"])
+                self.assertEqual(returned["peers"], tree["peers"])
+                self.assertEqual(returned["origin"], tree["origin"])
+                self.button(returned, "打开")
+                opened = self.pty.wait(lambda s: s["name"] == "checkout.txt")
+                self.assertEqual((opened["origin"], opened["windows"]), (tree["peers"][0][0], 2))
+
+    def test_tree_buttons_respect_width_paths_and_directories(self):
+        setup = SETUP + """
+call writefile(['sample'], 'src/lengthy [打开] 你好 [预览] 例子以及更多文字.txt')
+set mousetime=0
+"""
+        with self.pty.editor("forge", setup):
+            self.open_tree(buttons=True)
+            self.pty.send(":vertical resize 19\r")
+            slim = self.pty.wait(lambda s: s["separator"] == 20 and "[预览]" in s["bar"])
+            self.assertNotIn("[打开]", slim["bar"])
+            self.button(slim, "预览")
+            first = self.expect("cart.txt", "[返回]")
+            self.button(first, "返回", popup=True)
+            self.pty.wait(lambda s: not s["popups"])
+            self.pty.send(":vertical resize 26\r:call search('lengthy')\r")
+            clipped = self.pty.wait(lambda s: "[路径]" in s["bar"])
+            self.button(clipped, "路径")
+            path = self.pty.wait(lambda s: "[收起]" in s["bar"] and s["popups"])
+            self.button(path, "收起")
+            self.pty.wait(lambda s: "[路径]" in s["bar"] and not s["popups"])
+            self.pty.send(":call search('nested')\r")
+            folder = self.pty.wait(lambda s: "[展开]" in s["bar"])
+            self.button(folder, "展开")
+            expanded = self.pty.wait(lambda s: "[折叠]" in s["bar"])
+            self.button(expanded, "折叠")
+            self.pty.wait(lambda s: "[展开]" in s["bar"])
+
+    def test_tree_buttons_yield_to_drag_sensitive_names_and_personal_mappings(self):
+        with self.pty.editor("ember", SETUP):
+            tree = self.open_tree(buttons=True)
+            row, col = tree["last_row"] + 1, tree["separator"] - 10
+            self.pty.mouse("down", row, col)
+            self.pty.mouse("drag", row, col - 2)
+            self.pty.mouse("drag", row, col)
+            self.pty.mouse("up", row, col)
+            after = self.pty.wait(lambda s: s["seq"] > tree["seq"] + 3)
+            self.assertFalse(after["popups"])
+            self.pty.send(":call search('cash.pem')\r")
+            private = self.pty.wait(lambda s: "cash.pem" in s["text"])
+            self.assertNotIn("[预览]", private["bar"])
+            self.pty.send(":call search('cart.txt')\r:nnoremap <buffer> <LeftRelease> <Nop>\r:redrawstatus\r")
+            custom = self.pty.wait(lambda s: "P 预览" in s["bar"])
+            self.assertNotIn("[打开]", custom["bar"])
+
+    def test_tree_buttons_reject_file_retargeted_during_click(self):
+        with self.pty.editor("anvil", SETUP):
+            self.open_tree(buttons=True)
+            self.pty.send(":call search('checkout.txt')\r")
+            selected = self.pty.wait(lambda s: "checkout.txt" in s["text"] and "[打开]" in s["bar"])
+            row, col = selected["last_row"] + 1, selected["separator"] - 5
+            self.pty.mouse("down", row, col)
+            down = self.pty.wait(lambda s: s["mouse"]["screencol"] == col)
+            path = self.pty.state.parent / "src" / "checkout.txt"
+            path.unlink()
+            path.symlink_to("cart.txt")
+            self.pty.mouse("up", row, col)
+            result = self.pty.wait(lambda s: s["seq"] > down["seq"] + 3)
+            for field in ("name", "origin", "windows", "peers"):
+                self.assertEqual(result[field], selected[field])
 
     def test_switch_keeps_search_and_returns_to_last_tree_row(self):
         for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):
