@@ -1,6 +1,7 @@
 vim9script
 
 import './terminal_location.vim' as Location
+import '../search/terminal_view.vim' as TerminalView
 
 # A local shell advertises the host's title stack. Never use this capability
 # in a nested terminal, or take over a user's title (including :set notitle).
@@ -149,6 +150,25 @@ def Marker(): string
   return (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered) ? ' [RO]' : ''
 enddef
 
+# A diagnostic panel can contain commands, private paths and raw output.
+# Only a fixed label can leave Vim, even if a list title is user supplied.
+def DiagnosticsLabel(): string
+  if $JTERM_JVIDE_TUI !=# 'title-v1' || !empty(get(g:, 'simpleremote_workspace', {}))
+      || !empty(get(g:, 'vimrc_remote_workspace', {})) || !g:VimrcProjectBuffer(bufnr())
+    return ''
+  endif
+  if &buftype ==# 'nofile' && bufnr() == get(g:, 'jvide_build_log_buffer', -1)
+      && exists('b:jvide_build_log')
+    return '构建日志'
+  elseif &buftype ==# 'quickfix'
+    var info = win_gettype() ==# 'loclist' ? getloclist(0, {context: 0}) : getqflist({context: 0})
+    if TerminalView.Applies(get(info, 'context', {}))
+      return '终端诊断'
+    endif
+  endif
+  return ''
+enddef
+
 def Refresh()
   if !g:VimrcTerminalTitle()
     Watch(0)
@@ -171,6 +191,11 @@ def Refresh()
   var text = 'JVide'
   if !empty(label)
     text ..= Marker() .. ' · ' .. label
+  elseif &buftype ==# 'nofile' || &buftype ==# 'quickfix'
+    var panel = DiagnosticsLabel()
+    if !empty(panel)
+      text ..= Marker() .. ' · ' .. panel
+    endif
   endif
   if text !=# previous
     echoraw("\e]2;" .. text .. "\x07")

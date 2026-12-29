@@ -31,6 +31,18 @@ const INITIAL_LOCAL = getloclist(0, META)
 setreg('"', ['keep this register'], 'V')
 const INITIAL_REG = getreginfo('"')
 
+def Display(location: bool): list<string>
+  var fields = {winid: 0, qfbufnr: 0, size: 0}
+  var info = location ? getloclist(0, fields) : getqflist(fields)
+  var panel = getwininfo(info.winid)[0]
+  var lines = getbufline(info.qfbufnr, 1, '$')
+  assert_equal(info.size, len(lines))
+  for line in lines
+    assert_true(strwidth(line) <= panel.width - panel.textoff, line)
+  endfor
+  return lines
+enddef
+
 # A log outside the project still refers to paths inside the current project.
 # Strip SGR and CRLF, keep different diagnostics at the same location, and
 # use the unsaved source for UTF-16 columns.
@@ -58,6 +70,11 @@ assert_equal([fnameescape(LOG)], getcompletion('JVideDiagnostics bui', 'cmdline'
 assert_equal([fnameescape(LOG)], getcompletion('JVideDiagnostics! build\ 输', 'cmdline'))
 execute IMPORT
 const ROWS = getqflist()
+const RENDERED = Display(false)
+assert_match('^E src/main.ts \+|1:8| error TS1$', RENDERED[0])
+assert_match('^I src/main.ts \+|1:8| detail$', RENDERED[1])
+assert_match('^W src/main.ts \+|2:3| check | let', RENDERED[3])
+assert_equal('', &quickfixtextfunc)
 assert_equal([
   [MAIN, 1, 8, 'E', 'error TS1'],
   [MAIN, 1, 8, 'I', 'note: detail'],
@@ -222,6 +239,12 @@ setreg('"', ["\ufeff--> src/main.ts:2:3\r", 'src/main.ts:1:4 - warning: live'], 
 const INPUT = getreginfo('"')
 JVideDiagnostics! @
 assert_equal([[2, 3], [1, 8]], mapnew(getloclist(0), (_, row) => [row.lnum, row.col]))
+assert_equal('W src/main.ts|1:8| live', Display(true)[1])
+const LOCATION_WIN = getloclist(0, {winid: 0}).winid
+assert_match('窗口诊断 1/2.*\[l \]l', g:JVideDiagnosticsStatus(LOCATION_WIN, 80))
+vsplit
+assert_notmatch('跳转', g:JVideDiagnosticsStatus(LOCATION_WIN, 80))
+close
 assert_equal('old locations', getloclist(0, {nr: 1, title: 0}).title)
 assert_equal(INPUT, getreginfo('"'))
 assert_equal(QF, getqflist(META))
@@ -268,6 +291,78 @@ assert_equal(SOURCE, [win_getid(), bufnr(), getpos('.'), b:changedtick, getcwd()
 assert_true(&modified)
 assert_equal('中🙂x', getline(1))
 assert_equal(['disk', 'second'], readfile(MAIN))
+
+# Keep the original filenames, messages, byte columns and startup-log
+# metadata. Only the rendered list gets short, unambiguous path labels.
+const PATHS = mapnew(['付款', '退款', '共同前缀甲', '共同前缀乙'],
+  (_, name) => 'services/orders/team/implementation/' .. name .. '/src/单价.py')
+for path in PATHS
+  mkdir(fnamemodify(ROOT .. '/' .. path, ':h'), 'p')
+  writefile(['one', 'second'], ROOT .. '/' .. path)
+endfor
+const FULL = 'error[E0308]: ' .. repeat('订单数量不符', 20)
+const DIAGNOSTICS = Results.Diagnostics(ROOT, ROOT, mapnew(PATHS, (_, path) => path .. ':2:3: ' .. FULL), true)
+const SPEC = {title: 'build log', items: DIAGNOSTICS, context: {vimrc: 'terminal', root: ROOT, cwd: ROOT}}
+assert_true(g:VimrcPublishResults(false, SPEC))
+const ORIGINAL = getqflist()
+const WIDE = Display(false)
+assert_match('^E 付款/src/单价.py \+|2:3| \[E0308\]: 订单.*…$', WIDE[0])
+assert_match('^E 退款/src/单价.py', WIDE[1])
+assert_false(has_key(SPEC, 'quickfixtextfunc'))
+assert_equal(FULL, ORIGINAL[0].text)
+assert_equal({log_line: 2}, ORIGINAL[1].user_data)
+assert_false(bufloaded(ORIGINAL[0].bufnr))
+cclose
+vertical copen 40
+const NARROW = Display(false)
+assert_match('^E 付款.*单价.py|2:3| \[E0308\]', NARROW[0])
+assert_match('^E 退款.*单价.py|2:3| \[E0308\]', NARROW[1])
+assert_notequal(NARROW[2], NARROW[3])
+assert_equal(ORIGINAL, getqflist())
+assert_false(bufloaded(ORIGINAL[1].bufnr))
+silent cc 2
+assert_equal([ROOT .. '/' .. PATHS[1], 2, 3], [expand('%:p'), line('.'), col('.')])
+cclose
+assert_true(g:VimrcPublishResults(true, SPEC))
+lclose
+vertical lopen 40
+assert_equal(NARROW, Display(true))
+silent ll 1
+assert_equal([ROOT .. '/' .. PATHS[0], 2, 3], [expand('%:p'), line('.'), col('.')])
+lclose
+
+# A different provider uses native formatting. Returning to history restores
+# its own rendering, including after a reload or a change of directory.
+assert_true(g:VimrcPublishResults(false, {items: DIAGNOSTICS, context: {vimrc: 'task'}}))
+assert_equal('', getqflist({quickfixtextfunc: 0}).quickfixtextfunc)
+silent colder
+assert_equal(WIDE, Display(false))
+cclose
+execute 'source ' .. fnameescape(g:vimrc_root .. '/.vimrc')
+execute 'cd ' .. fnameescape(ROOT .. '/src')
+copen
+assert_equal(WIDE, Display(false))
+cclose
+
+def g:CustomResults(info: dict<any>): list<string>
+  return repeat(['personal display'], info.end_idx - info.start_idx + 1)
+enddef
+&quickfixtextfunc = 'g:CustomResults'
+assert_true(g:VimrcPublishResults(true, SPEC))
+assert_equal('', getloclist(0, {quickfixtextfunc: 0}).quickfixtextfunc)
+assert_equal(repeat(['personal display'], len(PATHS)), Display(true))
+assert_equal('g:CustomResults', &quickfixtextfunc)
+lclose
+set quickfixtextfunc&
+assert_true(g:VimrcPublishResults(false, extend(copy(SPEC), {quickfixtextfunc: g:CustomResults})))
+assert_equal(repeat(['personal display'], len(PATHS)), Display(false))
+cclose
+g:jterm_vim9_bridge_loaded = true
+assert_true(g:VimrcPublishResults(false, SPEC))
+assert_equal('', getqflist({quickfixtextfunc: 0}).quickfixtextfunc)
+unlet g:jterm_vim9_bridge_loaded
+cclose
+
 execute 'cd ' .. fnameescape(START)
 delete(DIR, 'rf')
 if !empty(v:errors)

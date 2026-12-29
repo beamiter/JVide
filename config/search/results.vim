@@ -1,5 +1,7 @@
 vim9script
 
+import './terminal_view.vim' as TerminalView
+
 if !exists('g:vimrc_quickfix_height')
   g:vimrc_quickfix_height = 10
 endif
@@ -115,6 +117,13 @@ def g:VimrcPublishResults(target: bool, spec: dict<any>, owner: number = 0): boo
     return false
   endif
   var next = extend(copy(spec), {nr: '$'})
+  # A list-local renderer takes precedence over 'quickfixtextfunc'. Leave
+  # both user and provider choices alone, including an explicit empty value.
+  if !g:VimrcNativeIde() && !has('gui_running')
+      && empty(&quickfixtextfunc) && !has_key(next, 'quickfixtextfunc')
+      && TerminalView.Applies(get(next, 'context', {}))
+    next.quickfixtextfunc = TerminalView.Render
+  endif
   if (target ? setloclist(owner, [], ' ', next) : setqflist([], ' ', next)) != 0
     g:VimrcWarn('无法创建结果列表')
     return false

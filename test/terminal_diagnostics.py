@@ -41,7 +41,9 @@ endfunction
                 self.send(b"]q", b"[here:initial dirty:2]")
                 self.send(b"\x1b[19~", "F8 隐藏".encode())
                 self.send(b'test "$pid" = "$$" && echo same-\'shell\'\r', b"same-shell")
-                self.send(b"exit 0\r", b"text.txt")
+                # The filename also appears in terminal scrollback. Wait
+                # until Normal mode is ready in the original source window.
+                self.send(b"exit 0\r", b"[here:initial dirty:2]")
                 self.quit()
                 self.assertEqual(self.source.read_text(), "initial\n")
                 self.assertFalse(self.log.exists())
@@ -51,12 +53,52 @@ endfunction
         self.launch("frost", "let g:simpleterminal_shell = '/bin/sh'", VIMRC_SKIP_PLUGINS="0")
         (self.project / "root.txt").write_text("root\n")
         self.send(b":call setqflist([{'text':'keep'}])\r vT\ts", "F8 隐藏".encode())
-        self.send(b"printf '%s\\n' '../root.txt:1:1: root' 'text.txt:1:2: local'; echo done-'now'\r",
+        self.send(b"printf '\\n%s\\n' '../root.txt:1:1: root' 'text.txt:1:2: local'; echo done-'now'\r",
                   b"done-now")
         self.send(b"\x1b[19~ vQ:call echoraw(json_encode([getqflist()[0].text, "
                   b"map(getloclist(0), {_, r -> fnamemodify(bufname(r.bufnr), ':t')})]))\r",
                   b'["keep",["root.txt","text.txt"]]')
         self.send(b":SimpleTerminalKill\r:call echoraw('killed:' .. v:errmsg .. '!')\r", b"killed:!")
+        self.quit()
+
+    def test_compact_rows_keep_native_enter_and_full_clipboard(self):
+        self.launch("forge", r"""
+let g:simpleclipboard_daemon_enabled = 0
+let g:simpleclipboard_disable_osc52 = 1
+let g:simpleclipboard_copy_command = ['/bin/sh', '-c', 'cat > "$HOME/copied"']
+""", VIMRC_SKIP_PLUGINS="0", local=r"""
+function! CopyPanel(local) abort
+  let info = a:local ? getloclist(0, {'winid':0}) : getqflist({'winid':0})
+  call win_gotoid(info.winid)
+  call writefile(getline(1, '$'), $HOME .. '/shown')
+  call delete($HOME .. '/copied')
+  execute a:local ? 'SimpleCopyLoclist!' : 'SimpleCopyQuickfix!'
+  for i in range(300)
+    if filereadable($HOME .. '/copied') && simpleclipboard#LastCopy().outcome ==# 'success'
+      call echoraw('[copied]')
+      return
+    endif
+    sleep 10m
+  endfor
+endfunction
+""")
+        home = self.log.parent
+        other = self.source.with_name("单价 test.txt")
+        other.write_text("first\nsecond\n")
+        message = "error: " + "缺少字段" * 24
+        (home / "build.log").write_text(f"src/text.txt:1:2: {message}\nsrc/{other.name}:2:3: warning: check\n")
+        for location, command, key, target in (
+            (0, b":JVideDiagnostics build.log", b"2G", b"[here:second:3:]"),
+            (1, b":cclose\r:JVideDiagnostics! build.log", b"1G", b"[here:initial:2:]"),
+        ):
+            self.send(command + f"\r:call CopyPanel({location})\r".encode(), b"[copied]")
+            first, second = (home / "shown").read_text().splitlines()
+            self.assertRegex(first, r"^E src/text\.txt +\|1:2\| 缺少字段.*…$")
+            self.assertEqual(second, "W src/单价 test.txt|2:3| check")
+            self.assertEqual((home / "copied").read_text().splitlines(),
+                             [f"{self.source}:1:2: {message}", f"{other}:2:3: warning: check"])
+            self.send(key + b"\r:call echoraw(printf('[here:%s:%d:%s]', getline('.'), col('.'), v:errmsg))\r",
+                      target)
         self.quit()
 
     def test_read_named_shell_without_switching_the_current_shell(self):
@@ -85,9 +127,12 @@ endfunction
                     return json.loads((home / "sessions").read_text())
 
                 self.send(b"A dirty\x1b vT\ts", "F8 隐藏".encode())
-                self.send(b"echo 'text.txt:1:3: warning: build'; echo first-'ready'\r", b"first-ready")
+                # Vim can draw the popup before /bin/sh prints its prompt.
+                # Start each diagnostic on a fresh line even in that case.
+                self.send(b"printf '\\n%s\\n' 'text.txt:1:3: warning: build'; echo first-'ready'\r", b"first-ready")
                 self.send(b"\x1b[19~:SimpleTerminalAlias @build\r vTs", "F8 隐藏".encode())
-                self.send(b"watch=$$; echo 'src/text.txt:1:4: error: watch'; echo second-'ready'\r", b"second-ready")
+                self.send(b"watch=$$; printf '\\n%s\\n' 'src/text.txt:1:4: error: watch'; echo second-'ready'\r",
+                          b"second-ready")
                 before = snapshot(b"\x1b[19~:SimpleTerminalAlias @watch\r:JVideDiagnostics\r:cclose\r")
                 self.assertEqual(before["quickfix"], [[4, "error: watch"]])
                 self.assertEqual((before["build"], before["watch"]), (["@build"], ["@watch"]))
@@ -126,7 +171,7 @@ endfunction
 """)
         self.send(b":call Actions()\r", b"[actions:simple_host_clipboard]")
         self.send(b" vTs", "F8 隐藏".encode())
-        self.send(b"echo src/text.txt:1:2: error: 'action'; echo wait-'ok'\r", b"wait-ok")
+        self.send(b"printf '\\n%s\\n' 'src/text.txt:1:2: error: action'; echo wait-'ok'\r", b"wait-ok")
         self.send(b"\x1b[19~:call Actions()\r",
                   b"[actions:simple_host_quickfix,simple_host_locations,simple_host_clipboard]")
         self.send(b" vq", b"[my-key]")

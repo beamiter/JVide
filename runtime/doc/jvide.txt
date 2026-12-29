@@ -167,7 +167,17 @@ implies --tui. For a running job use |:JVideDiagnostics| instead.
                         or > (other location) to open its source. Only the
                         first instance of a repeated result is marked.
                         Replacing the original list disables these jumps.
-                        With no matches the log opens for reading.
+                        With no matches use / to search and q to close.
+
+In the log, [q and ]q move between marks without opening the source or
+changing the current result. [e and ]e visit only errors. Both pairs wrap
+and accept a count. Use q to return to the previous source view.
+
+Press P on a mark to preview its source. Browse with [ and ] and press
+Esc to return to the original log line. Use Enter to open the selection,
+CTRL-V for a vertical split, CTRL-X for a horizontal split or CTRL-T for
+a new tab. The default terminal status line shows the available actions
+as space permits.
 
                                                        *:JVideDiagnostics*
 :JVideDiagnostics[!] [file|@alias|@|+]
@@ -192,6 +202,11 @@ implies --tui. For a running job use |:JVideDiagnostics| instead.
                         a direct local session in one of the five hosts.
                         Use Space vA and search for "terminal errors" or
                         "embedded shell" to find these actions.
+
+Terminal results show the severity, file, position and message. Long
+names keep distinguishing directories where possible. Shortening a row
+does not change the original result or its jump target. An explicit
+'quickfixtextfunc' takes precedence.
 
 Use file:line[:column], GCC and Clang colour diagnostics, Rust arrows
 and panics, TypeScript, Pyright, Python tracebacks, short pytest output
@@ -250,11 +265,12 @@ Local shells offering JTERM_JVIDE_TUI=title-v1 can display the active
 filename and [+] for unsaved changes. A clean current file shows [*]
 when another eligible local file has unsaved changes. Otherwise [RO]
 marks a 'readonly' or non-'modifiable' file. Only the current filename
-appears. Symlink targets are checked too. On exit, Vim restores the
-shell title. Hidden paths, remote projections, special panels, common
-key files and unsafe labels fall back to JVide. Custom Vim title
-settings take precedence. Titles are for display only. The host never
-uses them to choose a directory or run a command.
+appears. The startup log and terminal diagnostics list use fixed labels
+without commands, paths or messages. Symlink targets are checked too.
+On exit, Vim restores the shell title. Hidden paths, remote projections,
+other special panels, common key files and unsafe labels fall back to
+JVide. Custom Vim title settings take precedence. Titles are for display
+only. The host never uses them to choose a directory or run a command.
 See :VimrcWorkbench for the current settings.
 
 An unmanaged local shell with this offer defaults to terminal Vim when

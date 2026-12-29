@@ -13,17 +13,28 @@ from pathlib import Path
 
 from terminal_cursor import ROOT, VIM, read_until
 from terminal_host import HOSTS
+from terminal_title import TITLE_EVENTS, title
 
 
 PROBE = r"""
 function! LogState() abort
+  redraw!
   let q = getqflist({'idx':0, 'items':0, 'id':0})
   let state = {'tty': VimrcLocalTerminal(), 'err': v:errmsg,
+        \ 'status': [], 'windows': winnr('$'), 'tabs': tabpagenr('$'),
+        \ 'top': line('w0'), 'relative': &relativenumber,
         \ 'file': expand('%:t'), 'text': getline('.'), 'pos': [line('.'), col('.')],
         \ 'id': q.id, 'idx': q.idx, 'items': map(q.items, {_, r -> [r.type, r.text]}),
         \ 'modified': &modified, 'kind': &buftype, 'available': JVideHasBuildLog(),
         \ 'protected': &readonly && !&modifiable && !&swapfile && !&undofile,
         \ 'reg': getreg('"'), 'injected': exists('g:injected'), 'ts': &ts, 'mls': &mls}
+  for win in getwininfo()
+    if win.tabnr == tabpagenr() && win.winnr > 0
+      let row = win.winrow + win.height
+      call add(state.status, join(map(range(win.wincol, win.wincol + win.width - 1),
+            \ {_, col -> screenstring(row, col)}), ''))
+    endif
+  endfor
   if has('signs')
     let state.signs = map(sign_getplaced(bufnr(), {'group':'JVideBuildLog'})[0].signs,
           \ {_, s -> [s.lnum, s.name]})
@@ -36,7 +47,7 @@ autocmd VimEnter * ++once call LogState()
 
 
 class BuildLog(unittest.TestCase):
-    def launch(self, host, data, *, file=False, plain=False, settings=""):
+    def launch(self, host, data, *, file=False, plain=False, settings="", width=105):
         temp = tempfile.TemporaryDirectory(prefix="jvide-build-")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
@@ -66,7 +77,7 @@ class BuildLog(unittest.TestCase):
         self.fd, slave = pty.openpty()
         self.addCleanup(os.close, self.fd)
         try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 105, 0, 0))
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, width, 0, 0))
             self.proc = subprocess.Popen(argv, env=env, cwd=build, stdin=slave if file else subprocess.PIPE,
                                          stdout=slave, stderr=slave)
         finally:
@@ -130,6 +141,89 @@ class BuildLog(unittest.TestCase):
         changed = self.state(b":call setqflist([{'text':'replaced'}], 'r')\r:JVideBuildLog\r\r")
         self.assertEqual(changed["kind"], "nofile")
         self.assertEqual(changed["items"], [["", "replaced"]])
+        self.assertIn("结果已变化", changed["status"][0])
+        self.quit()
+
+    def test_navigation_stays_in_log_and_return_preserves_dirty_source_view(self):
+        data = ("build\n../单价 #.rs:1:1: error: one\ncontext\n"
+                "test.ts:1:1: warning: two\n../单价 #.rs:2:4: error: three\nend\n").encode()
+        self.launch("ember", data)
+        source = self.state(b":call append('$', repeat(['a long line'], 80))\r53Gzt3l")
+        self.assertIn("Space vB", source["status"][-1])
+        log = self.state(b" vB]q")
+        self.assertEqual((log["pos"], log["idx"]), ([4, 1], 1))
+        self.assertFalse(log["relative"])
+        for label in ("构建日志 2/3", "E 2", "W 1", "P 预览", "q 返回"):
+            self.assertIn(label, log["status"][0])
+        for keys, line in ((b"3G[q", 2), (b"[q", 5), (b"2]q", 4), (b"2[q", 5),
+                           (b"]e", 2), (b"[e", 5), (b"3G]e", 5), (b"gg[q", 5), (b"G]q", 2)):
+            state = self.state(keys)
+            self.assertEqual((state["kind"], state["pos"], state["idx"]), ("nofile", [line, 1], 1))
+        context = self.state(b"3GP")
+        self.assertNotIn("P 预览", context["status"][0])
+        back = self.state(b"q")
+        for field in ("file", "text", "modified", "pos", "top", "relative", "id", "idx", "windows"):
+            self.assertEqual(source[field], back[field], field)
+        self.assertEqual(self.state(b"]q")["file"], self.second.name)
+        self.quit()
+
+    def test_preview_browse_cancel_accept_and_split(self):
+        data = "../单价 #.rs:2:3: error: one\ntest.ts(1,4): warning: two\n".encode()
+        source = self.launch("frost", data)
+        cancelled = self.state(b" vBP]q")
+        self.assertEqual((cancelled["kind"], cancelled["idx"], cancelled["pos"]), ("nofile", 1, [1, 1]))
+        accepted = self.state(b"P]\r")
+        self.assertEqual((accepted["file"], accepted["idx"], accepted["pos"]), ("test.ts", 2, [1, 8]))
+        split = self.state(b" vBP[\x16")
+        self.assertEqual((split["file"], split["idx"], split["pos"]), (self.first.name, 1, [2, 3]))
+        self.assertEqual(split["windows"], source["windows"] + 1)
+        self.assertTrue(any("构建日志" in status for status in split["status"]))
+        tab = self.state(b":close\rP\x14")
+        self.assertEqual((tab["file"], tab["tabs"]), (self.second.name, source["tabs"] + 1))
+        self.assertEqual(self.state(b":tabclose\rq")["file"], self.second.name)
+        self.quit()
+
+    def test_panel_titles_do_not_publish_commands_paths_or_diagnostics(self):
+        self.launch("forge", b"test.ts:1:1: error: private message\n", file=True)
+        for keys, expected in ((b" vB", title("构建日志", readonly=True)),
+                               (b"\x17j", title("终端诊断", readonly=True)),
+                               (b"\x17k", title("构建日志", readonly=True)),
+                               (b"q", title("test.ts")),
+                               (b"A!\x1b vB", title("构建日志", others=True)),
+                               (b"q", title("test.ts", modified=True))):
+            os.write(self.fd, keys)
+            events = TITLE_EVENTS.findall(read_until(self.fd, expected))
+            self.assertEqual(events[-1], expected)
+            for event in events:
+                for private in (b"private", b"build | #.log", b"BAD", b"/out/"):
+                    self.assertNotIn(private, event)
+        self.quit()
+
+    def test_narrow_status_and_custom_layout(self):
+        data = b"test.ts:1:1: warning: one\n"
+        self.launch("anvil", data, width=30)
+        narrow = self.state(b" vB]e")
+        self.assertIn("日志 1/1", narrow["status"][0])
+        self.assertIn("q 返回", narrow["status"][0])
+        self.assertNotIn("[Scratch]", narrow["status"][0])
+        self.quit()
+        self.doCleanups()
+        self.launch("forge", data, settings="let g:simpleline_sections_filetype = {'nofile': {'left': ['mode']}}\n")
+        self.assertNotIn("构建日志", self.state(b" vB")["status"][0])
+        self.quit()
+
+    def test_return_keeps_nohidden_and_handles_a_wiped_source(self):
+        self.launch("aether", b"test.ts:1:1: warning: one\n", settings="set nohidden\n")
+        log = self.state(b"A dirty\x1b vB")
+        self.assertEqual(log["kind"], "nofile")
+        kept = self.state(b"q")
+        self.assertTrue(kept["modified"])
+        self.assertEqual(kept["text"], "中🙂x dirty")
+        guarded = self.state(b":setlocal bufhidden=wipe\r vB")
+        self.assertEqual((guarded["file"], guarded["text"]), ("test.ts", kept["text"]))
+        missing = self.state(b":setlocal bufhidden=\r vB:bwipeout! #\rq")
+        self.assertEqual(missing["kind"], "nofile")
+        self.assertIn("q 关闭", missing["status"][0])
         self.quit()
 
     def test_log_without_results_is_readable_and_does_not_open_external_paths(self):
@@ -137,7 +231,12 @@ class BuildLog(unittest.TestCase):
         self.assertTrue(log["protected"])
         self.assertEqual(log["items"], [])
         self.assertEqual(log["text"], "completed")
-        self.quit()
+        status = self.state(b"")["status"][0]
+        self.assertIn("无可跳转位置", status)
+        self.assertIn("q 关闭", status)
+        os.write(self.fd, b"q")
+        read_until(self.fd)
+        self.assertEqual(self.proc.wait(5), 0)
 
     def test_normal_vim_stdin_remains_an_editable_buffer(self):
         state = self.launch("anvil", b"test.ts:1:1: plain\n", plain=True)
@@ -167,7 +266,7 @@ class BuildLog(unittest.TestCase):
                 elif operation == "symlink":
                     self.second.unlink()
                     self.second.symlink_to(self.home / "outside.rs")
-                self.assertEqual(self.state(b"\r")["kind"], "nofile")
+                self.assertEqual(self.state(b"P\r")["kind"], "nofile")
                 self.quit()
                 self.doCleanups()
 

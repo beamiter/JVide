@@ -1688,14 +1688,26 @@ def TerminalStatusline(compact: bool): string
   return left .. diag .. filename .. trail .. '%#SimpleLineMid#%=' .. right .. position
 enddef
 
+def TerminalDiagnostics(): string
+  var target = get(g:, 'statusline_winid', win_getid())
+  if type(target) != v:t_number || !exists('*g:JVideDiagnosticsStatus')
+      || index(['nofile', 'quickfix'], getbufvar(winbufnr(target), '&buftype')) < 0
+    return ''
+  endif
+  return g:JVideDiagnosticsStatus(target, StatusWidth())
+enddef
+
 export def ActiveStatusline(): string
   var compact = IsCompact()
   var sections = ResolveSections(compact)
   if TerminalLayout(sections)
     # :noautocmd sidebar changes can bypass WinLeave. Trust the window
     # Vim is actually drawing so that only one split shows a mode badge.
-    return get(g:, 'statusline_winid', win_getid()) == win_getid()
-        ? TerminalStatusline(compact) : InactiveStatusline()
+    if get(g:, 'statusline_winid', win_getid()) != win_getid()
+      return InactiveStatusline()
+    endif
+    var diagnostics = TerminalDiagnostics()
+    return empty(diagnostics) ? TerminalStatusline(compact) : diagnostics
   endif
   # '%=' is the only thing the walk itself contributes: everything before it is
   # packed to the left, everything after it pushed to the right end.
@@ -1708,6 +1720,10 @@ export def InactiveStatusline(): string
   var value = '%#SimpleLineInactive#'
   var terminal = ConfBool('simpleline_terminal_ui', false) && TerminalLayout(ResolveSections())
   if terminal
+    var diagnostics = TerminalDiagnostics()
+    if !empty(diagnostics)
+      return diagnostics
+    endif
     # Keep the tab/window coordinates in the inactive palette, with no
     # mode badge or active-window colour leaking across the split.
     value ..= substitute(SegView(), '%#\w\+#', '', 'g')
