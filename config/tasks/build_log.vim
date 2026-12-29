@@ -63,13 +63,17 @@ def g:JVideDiagnosticsStatus(win: number, width: number): string
     var local = win_gettype(win) ==# 'loclist'
     var fields = {context: 0, idx: 0, size: 0}
     var info = local ? getloclist(win, extend(fields, {filewinid: 0})) : getqflist(fields)
-    if !TerminalView.Applies(get(info, 'context', {}))
+    if !TerminalView.Applies(get(info, 'context', {})) || info.size == 0
       return ''
     endif
     var idx = active ? line('.', win) : info.idx
     title = (width < 24 ? '诊断 ' : local ? '窗口诊断 ' : '终端诊断 ') .. idx .. '/' .. info.size
     if active
-      extend(hints, ['回车 打开', 'q 关闭'])
+      add(hints, '回车 打开')
+      if maparg('P', 'n') ==# '<Cmd>JVideDiagnosticPreview<CR>' && !empty(TerminalView.Current(local))
+        add(hints, 'P 预览')
+      endif
+      add(hints, 'q 关闭')
     elseif (!local || get(info, 'filewinid', 0) == win_getid())
         && empty(win_gettype()) && g:VimrcLocalSource(false)
       if has_key(info.context, 'log') && g:JVideHasBuildLog()
@@ -77,6 +81,11 @@ def g:JVideDiagnosticsStatus(win: number, width: number): string
         add(hints, 'Space vB 日志')
       endif
       add(hints, local ? '[l ]l 跳转' : '[q ]q 跳转')
+      if has_key(info.context, 'session') && exists('*g:JVideCanRefreshDiagnostics')
+          && g:JVideCanRefreshDiagnostics(local)
+          && maparg(local ? ' vG' : ' vg', 'n') ==# '<Cmd>JVideDiagnosticsRefresh' .. (local ? '!' : '') .. '<CR>'
+        add(hints, local ? 'Space vG 刷新' : 'Space vg 刷新')
+      endif
     endif
   else
     return ''
@@ -136,14 +145,7 @@ def Jump(log: dict<any>, idx: number, split: string = '', Place: func = null_fun
     return
   endif
   if !empty(split)
-    try
-      execute split ==# 'tabedit' ? 'tab split' : split
-    catch /^Vim\%((\a\+)\)\=:E36:/
-      g:VimrcWarn('窗口太小，无法分屏')
-      return
-    endtry
-    # WinEnter hooks may have changed the destination.
-    target = Target(log, idx)
+    target = TerminalView.SplitTarget(split, win_getid(), function(Target, [log, idx]))
     if empty(target)
       return
     endif
@@ -168,6 +170,7 @@ def Preview(log: dict<any>, idx: number, previous: number = 0): number
     at: idx, count: len(log.lines), previous: previous, key: string(idx),
     Move: function(Browse, [log, idx]),
   } : {}
+  browse.expected = log.files[idx - 1]
   return g:VimrcShowTextPreview(target.path, target.lnum, target.col,
     function(Jump, [log, idx]), '构建日志', browse)
 enddef

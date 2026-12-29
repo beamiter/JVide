@@ -208,6 +208,29 @@ names keep distinguishing directories where possible. Shortening a row
 does not change the original result or its jump target. An explicit
 'quickfixtextfunc' takes precedence.
 
+                                               *:JVideDiagnosticPreview*
+:JVideDiagnosticPreview
+                        In a terminal diagnostics list, press P to preview
+                        the source at the cursor. A personal P mapping takes
+                        precedence. Browse with [ and ]. Esc leaves the
+                        original selection unchanged. Enter selects the
+                        result and opens its source. Use CTRL-V, CTRL-X or
+                        CTRL-T to keep the editor and open a vertical split,
+                        horizontal split or new tab. Requires a direct local
+                        session in one of the five hosts.
+
+                                               *:JVideDiagnosticsRefresh*
+:JVideDiagnosticsRefresh[!]
+                        From a source window, read the original hidden
+                        shell for the current quickfix list (Space vg) or
+                        location list (!, Space vG). Renaming the shell
+                        or hiding another shell does not change the source.
+                        This does not run a command or change the F8 target.
+                        If a diagnostic moves, prefer the nearest match
+                        with the same message in the same file. An exited
+                        shell, a different project or no usable results
+                        leaves the list intact.
+
 Use file:line[:column], GCC and Clang colour diagnostics, Rust arrows
 and panics, TypeScript, Pyright, Python tracebacks, short pytest output
 or Node, Jest and Vitest stack frames. A Rust error or warning on the
@@ -264,9 +287,13 @@ can set their own background. See also :SpacemacsThemeToggle.
 Local shells offering JTERM_JVIDE_TUI=title-v1 can display the active
 filename and [+] for unsaved changes. A clean current file shows [*]
 when another eligible local file has unsaved changes. Otherwise [RO]
-marks a 'readonly' or non-'modifiable' file. Only the current filename
-appears. The startup log and terminal diagnostics list use fixed labels
-without commands, paths or messages. Symlink targets are checked too.
+marks a 'readonly' or non-'modifiable' file. With no higher priority mark,
+[E] indicates an error and [W] a warning in the current file. These marks
+reflect imported terminal diagnostics in the current quickfix list and
+the window's location list. An error takes priority over a warning.
+Only the current filename appears. The startup log and terminal diagnostics
+list use fixed labels without commands, paths or messages. Symlink targets
+are checked too.
 On exit, Vim restores the shell title. Hidden paths, remote projections,
 other special panels, common key files and unsafe labels fall back to
 JVide. Custom Vim title settings take precedence. Titles are for display
@@ -292,6 +319,9 @@ nested terminals. Set options in ~/.vimrc.before and restart Vim.
                                           *g:jvide_terminal_title_readonly*
     let g:jvide_terminal_title_readonly = 0
         Hide [RO] while keeping both edit indicators.
+                                       *g:jvide_terminal_title_diagnostics*
+    let g:jvide_terminal_title_diagnostics = 0
+        Hide [E] and [W] without changing the imported results.
 
 On focus gain, Vim resume or return from an embedded shell, JVide checks
 visible, unmodified local files with 'autoread' in the current tab. The

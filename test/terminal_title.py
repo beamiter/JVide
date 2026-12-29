@@ -12,8 +12,10 @@ SAVE, RESTORE = b"\x1b[22;2t", b"\x1b[23;2t"
 TITLE_EVENTS = re.compile(rb"\x1b(?:\[(?:22|23)[;\d]*t|\][012];[^\a\x1b]*(?:\a|\x1b\\))")
 
 
-def title(name="", modified=False, others=False, readonly=False):
+def title(name="", modified=False, others=False, readonly=False, issue=""):
     mark = " [+]" if modified else " [*]" if others else " [RO]" if readonly else ""
+    if issue:
+        mark = f" [{issue}]"
     text = "JVide" + mark + (" · " + name if name else "")
     return b"\x1b]2;" + text.encode() + b"\x07"
 
@@ -29,6 +31,38 @@ def profile(host):
 
 class TerminalTitle(unittest.TestCase):
     launch = tty.TerminalCursor.launch
+
+    def test_terminal_diagnostics_follow_the_file_current_lists_and_privacy(self):
+        before = r"""
+call writefile(['text'], 'main.py')
+call writefile(['text'], 'part.py')
+call writefile(['text'], '.env')
+call writefile(['main.py:1:2: warning: old', 'part.py:1:3: warning: private',
+      \ 'main.py:1:3: error: private', '.env:1:2: error: private'], 'build.log')
+call writefile(['main.py:1:1: warning: local'], 'local.log')
+"""
+        clean = title("main.py")
+        error = title("main.py", issue="E")
+        warning = title("main.py", issue="W")
+        steps = [(b"", title()), (b":edit main.py\r", clean),
+                 (b":JVideDiagnostics build.log\r", error),
+                 (b":setlocal readonly\r", title("main.py", readonly=True)),
+                 (b":setlocal noreadonly\r", error),
+                 (b"A!\x1b", title("main.py", modified=True)),
+                 (b"]q", title("part.py", others=True)),
+                 (b":wall\r", title("part.py", issue="W")),
+                 (b":clast\r", title()), (b":cfirst\r", error),
+                 (b":call setqflist([{'text':'other'}])\r", clean),
+                 (b":JVideDiagnostics! local.log\r", warning),
+                 (b":colder\r", error), (b":cnewer\r", warning),
+                 (b":let g:jvide_terminal_title_diagnostics = 0\r", clean),
+                 (b":let g:jvide_terminal_title_diagnostics = 1\r:JVideReload\r", warning),
+                 (b":call setloclist(0, [], 'r')\r", clean)]
+        for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):
+            with self.subTest(host=host):
+                _, _, output = self.launch(host, before, steps, **profile(host))
+                self.assertEqual(TITLE_EVENTS.findall(output),
+                                 [SAVE, SAVE, *(expected for _, expected in steps), RESTORE, RESTORE])
 
     def test_readonly_priority_and_reload_in_each_host(self):
         clean, locked = title("cart.py"), title("cart.py", readonly=True)
@@ -47,6 +81,12 @@ class TerminalTitle(unittest.TestCase):
                     SAVE, SAVE, title(), clean, locked, clean, locked, clean, dirty,
                     other, dirty, other, view, RESTORE, RESTORE,
                 ])
+
+    def test_diagnostic_title_does_not_follow_a_reused_name(self):
+        before = "call writefile(['text'], 'main.py')\ncall writefile(['main.py:1:2: error: one'], 'log')"
+        steps = [(b"", title()), (b":edit main.py\r:JVideDiagnostics log\r", title("main.py", issue="E")),
+                 (b":file renamed.py\r", title("renamed.py")), (b":edit main.py\r", title("main.py"))]
+        self.launch("forge", before, steps, **profile("forge"))
 
     def test_idle_option_changes_and_readonly_preferences(self):
         clean, locked = title("view.rs"), title("view.rs", readonly=True)

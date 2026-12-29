@@ -14,9 +14,10 @@ export def PublicTarget(path: string): string
   endtry
 enddef
 
-export def Readable(path: string): bool
+export def Readable(path: string, expected: string = ''): bool
   var target = PublicTarget(path)
-  return !empty(target) && filereadable(path) && getftype(target) ==# 'file'
+  return !empty(target) && (empty(expected) || target ==# expected)
+    && getftype(target) ==# 'file' && filereadable(target)
 enddef
 
 # Use POSIX quoting even if Vim's 'shell' is set to csh or fish.

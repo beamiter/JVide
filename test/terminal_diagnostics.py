@@ -159,10 +159,165 @@ endfunction
                 self.assertEqual(self.source.read_text(), "initial\n")
                 self.doCleanups()
 
+    def launch_refresh(self, host):
+        self.launch(host, "let g:simpleterminal_shell = '/bin/sh'", VIMRC_SKIP_PLUGINS="0", local=r"""
+let g:published = 0
+autocmd User SimpleResultsChanged let g:published += 1
+function! RefreshState() abort
+  let fields = {'id':0, 'nr':0, 'idx':0, 'changedtick':0, 'context':0, 'title':0, 'items':0}
+  let s = {'quickfix':getqflist(fields), 'local':getloclist(0, fields)}
+  for info in [s.quickfix, s.local]
+    call map(info.items, {_, r -> [fnamemodify(bufname(r.bufnr), ':t'), r.lnum, r.col, r.text]})
+  endfor
+  let s.source = [win_getid(), bufnr(), getpos('.'), getline(1), &modified, getcwd(), getreg('"')]
+  let s.shells = simpleterminal#HiddenLocals()
+  let s.can = [JVideCanRefreshDiagnostics(v:false), JVideCanRefreshDiagnostics(v:true)]
+  let s.actions = VimrcWorkbenchCapabilities(['simple_host_refresh', 'simple_host_refresh_locations'])
+  let s.message = get(split(execute('messages'), "\n"), -1, '')
+  let s.published = g:published
+  let s.error = v:errmsg
+  call writefile([json_encode(s)], $HOME .. '/refresh')
+  call echoraw('[refresh-state]')
+endfunction
+""")
+
+    def refresh_state(self, keys):
+        self.send(keys + b":call RefreshState()\r", b"[refresh-state]")
+        state = json.loads((self.log.parent / "refresh").read_text())
+        self.assertEqual(state["error"], "")
+        return state
+
+    def test_refresh_follows_original_process_and_selection(self):
+        for host in terminal_host.HOSTS:
+            with self.subTest(host=host):
+                self.launch_refresh(host)
+                (self.project / "other.txt").write_text("other\n")
+                self.send(b"A dirty\x1b:let @\" = 'kept'\r vTs", "F8 隐藏".encode())
+                self.send(b"printf '\\n%s\\n' 'src/text.txt:1:1: error: first' 'src/text.txt:1:2: warning: keep'; "
+                          b"echo built-'one'\r", b"built-one")
+                first = self.refresh_state(b"\x1b[19~:SimpleTerminalAlias @build\r"
+                                           b":JVideDiagnostics @build\r:cc 2\r:cclose\r"
+                                           b":JVideDiagnostics! @build\r:ll 1\r:lclose\r")
+                self.assertEqual(first["can"], [True, True])
+                self.assertEqual(first["actions"], ["simple_host_refresh", "simple_host_refresh_locations"])
+                for kind, idx in (("quickfix", 2), ("local", 1)):
+                    self.assertEqual(first[kind]["idx"], idx)
+                    self.assertEqual(first[kind]["context"]["session"], first["shells"][0]["bufnr"])
+                    self.assertEqual(first[kind]["context"]["vimrc"], "terminal")
+                # Renaming alone and opening a closed panel should not use
+                # a history slot or reset the selected item.
+                same = self.refresh_state(b":SimpleTerminalAlias @renamed\r:JVideDiagnosticsRefresh\r:cclose\r"
+                                          b":JVideDiagnosticsRefresh!\r:lclose\r")
+                for key in ("quickfix", "local", "source"):
+                    self.assertEqual(same[key], first[key])
+                self.assertEqual(same["published"], first["published"] + 2)
+
+                # Reopening changes the visit number. Age out the old
+                # messages, then give the old name to another live shell.
+                self.send(b"\x1b[19~", "F8 隐藏".encode())
+                self.send(b"seq 2050; printf '%s\\n' 'other.txt:1:2: warning: keep' 'src/text.txt:1:2: error: new' "
+                          b"'src/text.txt:4:3: warning: keep'; echo moved-'ready'\r", b"moved-ready")
+                self.send(b"\x1b[19~ vTs", "F8 隐藏".encode())
+                self.send(b"watch=$$; printf '\\n%s\\n' 'src/text.txt:1:4: error: wrong'; echo watch-'ready'\r",
+                          b"watch-ready")
+                before = self.refresh_state(b"\x1b[19~:SimpleTerminalAlias @build\r")
+                self.assertEqual([s["alias"] for s in before["shells"]], ["@build", "@renamed"])
+                self.assertEqual(before["source"], first["source"])
+                self.assertEqual(before["can"], [True, True])
+                quickfix = self.refresh_state(b" vg")
+                self.assertEqual(quickfix["local"], first["local"])
+                local = self.refresh_state(b":cclose\r vG")
+                self.assertEqual(local["quickfix"], quickfix["quickfix"])
+                for kind, state in (("quickfix", quickfix), ("local", local)):
+                    self.assertEqual(state["source"], first["source"])
+                    self.assertEqual(state["shells"], before["shells"])
+                    self.assertEqual(state[kind]["context"], first[kind]["context"])
+                    self.assertEqual(state[kind]["nr"], first[kind]["nr"] + 1)
+                    self.assertIn("@renamed", state[kind]["title"])
+                    self.assertEqual(state[kind]["items"], [["other.txt", 1, 2, "warning: keep"],
+                                                          ["text.txt", 1, 2, "error: new"],
+                                                          ["text.txt", 4, 3, "warning: keep"]])
+                # The quickfix message moved to a later line in the same
+                # file. The local one disappeared, so prefer the nearest row.
+                self.assertEqual(quickfix["quickfix"]["idx"], 3)
+                self.assertEqual(local["local"]["idx"], 2)
+                self.assertEqual(local["published"], before["published"] + 2)
+                same = self.refresh_state(b":JVideDiagnosticsRefresh!\r:lclose\r:JVideDiagnosticsRefresh\r:cclose\r")
+                for key in ("quickfix", "local", "source", "shells"):
+                    self.assertEqual(same[key], local[key])
+                self.send(b"\x1b[19~", "F8 隐藏".encode())
+                self.send(b'test "$watch" = "$$" && echo same-\'watch\'\r', b"same-watch")
+                stopped = self.refresh_state(b"\x1b[19~:SimpleTerminalKill\r:SimpleTerminalKill\r")
+                self.assertEqual(stopped["actions"], [])
+                self.assertEqual(stopped["shells"], [])
+                self.quit()
+                self.assertEqual(self.source.read_text(), "initial\n")
+                self.assertFalse(self.log.exists())
+                self.doCleanups()
+
+    def test_refresh_restores_tracking_after_an_external_selection_change(self):
+        self.launch_refresh("ember")
+        self.send(b" vTs", "F8 隐藏".encode())
+        self.send(b"printf '\\n%s\\n' 'src/text.txt:1:2: error: build'; echo built-'one'\r", b"built-one")
+        self.send(b"\x1b[19~:JVideDiagnostics\r:cclose\r:JVideDiagnostics!\r:lclose\r",
+                  "JVide [E] · text.txt".encode())
+        # Changing just the Vim selection advances changedtick. The title
+        # must drop stale markers until an explicit refresh verifies the rows.
+        for keys, close in ((b" vg", b":cclose\r"), (b" vG", b":lclose\r")):
+            self.send(b":call setqflist([], 'a', {'idx': 1})\r"
+                      b":call setloclist(0, [], 'a', {'idx': 1})\r", "JVide · text.txt".encode())
+            edited = self.refresh_state(b"")
+            self.send(keys, "JVide [E] · text.txt".encode())
+            current = self.refresh_state(close)
+            for key in ("quickfix", "local", "source", "shells"):
+                self.assertEqual(current[key], edited[key])
+        self.send(b":SimpleTerminalKill\r:call echoraw('ok:' .. v:errmsg .. '!')\r", b"ok:!")
+        self.quit()
+
+    def test_refresh_rejects_unrelated_lists_projects_and_reused_aliases(self):
+        self.launch_refresh("forge")
+        other = self.log.parent / "other"
+        other.mkdir()
+        (other / "pyproject.toml").touch()
+        (other / "note.txt").write_text("other\n")
+        self.send(b" vTs", "F8 隐藏".encode())
+        self.send(b"printf '\\n%s\\n' 'src/text.txt:1:1: error: build'; echo built-'one'\r", b"built-one")
+        first = self.refresh_state(b"\x1b[19~:SimpleTerminalAlias @build\r:JVideDiagnostics\r:cclose\r"
+                                   b":let @\" = 'src/text.txt:1:2: own'\r:JVideDiagnostics! @\r:lclose\r:JVideReload\r")
+        self.assertEqual(first["can"], [True, False])
+        self.assertEqual(first["actions"], ["simple_host_refresh"])
+
+        def rejected(keys, warning):
+            current = self.refresh_state(keys)
+            self.assertIn(warning, current["message"])
+            for key in ("quickfix", "local", "published"):
+                self.assertEqual(current[key], first[key])
+            return current["can"]
+
+        rejected(b":JVideDiagnosticsRefresh!\r", "并非来自内嵌终端")
+        self.assertEqual(rejected(b":edit other/note.txt\r:JVideDiagnosticsRefresh\r", "当前项目"), [False, False])
+        self.send(b":buffer 1\r\x1b[19~", "F8 隐藏".encode())
+        self.send(b"seq 2050; echo clean-'ready'\r", b"clean-ready")
+        rejected(b"\x1b[19~:JVideDiagnosticsRefresh\r", "没有可用的项目文件位置")
+        self.send(b":SimpleTerminalKill\r vTs", "F8 隐藏".encode())
+        self.send(b"printf '\\n%s\\n' 'src/text.txt:1:2: wrong'; echo built-'two'\r", b"built-two")
+        self.assertEqual(rejected(b"\x1b[19~:SimpleTerminalAlias @build\r:JVideDiagnosticsRefresh\r", "已退出"),
+                         [False, False])
+        # Even a recycled terminal buffer number cannot identify the
+        # original job once its channel has gone away.
+        first = self.refresh_state(b":let g:ctx = deepcopy(getqflist({'context':0}).context)\r"
+                                   b":let g:ctx.session = simpleterminal#HiddenLocal()\r"
+                                   b":call setqflist([], 'a', {'context':g:ctx})\r")
+        self.assertEqual(rejected(b":JVideDiagnosticsRefresh\r", "已退出"), [False, False])
+        self.send(b":SimpleTerminalKill\r:call echoraw('ok:' .. v:errmsg .. '!')\r", b"ok:!")
+        self.quit()
+
     def test_actions_follow_the_current_shell_and_keep_personal_keys(self):
         self.launch("ember", r"""
 let g:simpleterminal_shell = '/bin/sh'
 nnoremap <silent> <Space>vq <Cmd>call echoraw('[my-key]')<CR>
+nnoremap <silent> <Space>vg <Cmd>call echoraw('[my-refresh]')<CR>
+nnoremap <silent> <Space>vG <Cmd>call echoraw('[my-local-refresh]')<CR>
 """, VIMRC_SKIP_PLUGINS="0", local=r"""
 function! Actions() abort
   let ids = ['simple_host_quickfix', 'simple_host_locations', 'simple_host_clipboard']
@@ -177,6 +332,8 @@ endfunction
         self.send(b" vq", b"[my-key]")
         self.send(b":VimrcAction simple_host_quickfix\r:call echoraw('got=' .. getqflist()[0].text)\r",
                   b"got=error: action")
+        self.send(b" vg", b"[my-refresh]")
+        self.send(b" vG", b"[my-local-refresh]")
         self.send(b":SimpleTerminalKill\r:call Actions()\r", b"[actions:simple_host_clipboard]")
         self.quit()
 

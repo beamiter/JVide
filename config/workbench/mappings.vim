@@ -44,6 +44,8 @@ endif
 const TERMINAL_KEYS = [
   ['vq', 'JVideDiagnostics', 'terminal-quickfix'],
   ['vQ', 'JVideDiagnostics!', 'terminal-locations'],
+  ['vg', 'JVideDiagnosticsRefresh', 'refresh-terminal-quickfix'],
+  ['vG', 'JVideDiagnosticsRefresh!', 'refresh-terminal-locations'],
   ['vD', 'JVideDiagnostics +', 'clipboard-diagnostics'],
 ]
 const LOCAL_KEYS = [

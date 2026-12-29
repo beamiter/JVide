@@ -380,6 +380,8 @@ export const ACTIONS = [
   {id: 'simple_host_directory', command: 'JVideCopyDirectory', label: '复制切换到项目根目录的 cd 命令', title: 'Copy shell command to change to the project root', scope: 'host-directory'},
   {id: 'simple_host_quickfix', command: 'JVideDiagnostics', label: '导入内嵌终端报错到快速修复列表', title: 'Import embedded shell errors into quickfix', scope: 'host-output'},
   {id: 'simple_host_locations', command: 'JVideDiagnostics', bang: '!', label: '导入内嵌终端报错到窗口位置列表', title: 'Import embedded shell errors into locations', scope: 'host-output'},
+  {id: 'simple_host_refresh', command: 'JVideDiagnosticsRefresh', label: '从原终端刷新快速修复列表', title: 'Refresh quickfix from the original shell', scope: 'host-refresh'},
+  {id: 'simple_host_refresh_locations', command: 'JVideDiagnosticsRefresh', bang: '!', label: '从原终端刷新窗口位置列表', title: 'Refresh locations from the original shell', scope: 'host-refresh-locations'},
   {id: 'simple_host_clipboard', command: 'JVideDiagnostics', argument: '+', label: '导入剪贴板中的终端报错', title: 'Import terminal errors from clipboard', scope: 'host-clipboard'},
   {id: 'simple_build_log', command: 'JVideBuildLog', label: '返回启动时的构建日志', title: 'Return to the build log', scope: 'build-log'},
   {id: 'simple_host_sessions', command: 'SimpleTerminalLocal', label: '恢复隐藏的内嵌终端', title: 'Resume a hidden local shell', scope: 'host-sessions', requires: 'finder'},

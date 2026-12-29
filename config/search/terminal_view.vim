@@ -7,6 +7,138 @@ export def Applies(context: any): bool
     && context.vimrc ==# 'terminal'
 enddef
 
+# Keep the resolved filenames from import time. :file and :bwipeout can
+# retarget a quickfix item without changing the list tick. Keep no log text
+# and never fetch all the results from a title or statusline callback.
+var quickfix: dict<any> = {}
+
+export def Track(local: bool, owner: number, spec: dict<any>)
+  var win = owner > 0 ? owner : win_getid()
+  var stack = local ? getwinvar(win, 'jvide_location_history', {}) : quickfix
+  var fields = {id: 0, changedtick: 0, size: 0}
+  var info = local ? getloclist(win, fields) : getqflist(fields)
+  if get(info, 'id', 0) <= 0 || info.size != len(spec.items)
+    return
+  endif
+  # Vim drops history both on overflow and on branching after :colder.
+  for id in keys(stack)
+    var find = {id: str2nr(id), nr: 0}
+    if get(local ? getloclist(win, find) : getqflist(find), 'id', 0) != find.id
+      remove(stack, id)
+    endif
+  endfor
+  var marks: dict<dict<any>> = {}
+  var paths: list<string> = []
+  for row in spec.items
+    var path = get(row, 'filename', '')
+    add(paths, path)
+    var kind = get(row, 'type', '')
+    if kind ==# 'E' || (kind ==# 'W' && !has_key(marks, path))
+      marks[path] = {kind: kind, idx: len(paths)}
+    endif
+  endfor
+  stack[info.id] = {id: info.id, tick: info.changedtick, marks: marks,
+    paths: paths, root: get(spec.context, 'root', '')}
+  if local
+    setwinvar(win, 'jvide_location_history', stack)
+  endif
+enddef
+
+export def Current(local: bool): dict<any>
+  var owner = local && win_gettype() ==# 'loclist'
+    ? get(getloclist(0, {filewinid: 0}), 'filewinid', 0) : win_getid()
+  var stack = local ? getwinvar(owner, 'jvide_location_history', {}) : quickfix
+  if empty(stack) || owner <= 0
+    return {}
+  endif
+  var fields = {id: 0, changedtick: 0}
+  var info = local ? getloclist(owner, fields) : getqflist(fields)
+  var list = get(stack, get(info, 'id', 0), {})
+  return !empty(list) && list.tick == info.changedtick ? list : {}
+enddef
+
+# :split and :tab split clone the window's entire location stack. Each
+# copy gets a new ID, but Vim shares the original context object. Inherit
+# only an unmodified entry from that stack, never an equal-looking list.
+export def Inherit(owner: number)
+  if owner <= 0 || !empty(win_gettype()) || exists('w:jvide_location_history')
+    return
+  endif
+  var [tab, win] = win_id2tabwin(owner)
+  if tab == 0
+    return
+  endif
+  var stack: dict<any> = {}
+  for record in values(gettabwinvar(tab, win, 'jvide_location_history', {}))
+    var old = getloclist(owner, {id: record.id, nr: 0, context: 0, changedtick: 0})
+    if get(old, 'id', 0) != record.id || old.changedtick != record.tick
+      continue
+    endif
+    var next = getloclist(0, {nr: old.nr, id: 0, changedtick: 0, context: 0, size: 0})
+    if get(next, 'id', 0) > 0 && old.context is next.context && next.size == len(record.paths)
+      stack[next.id] = extend(copy(record), {id: next.id, tick: next.changedtick})
+    endif
+  endfor
+  if !empty(stack)
+    w:jvide_location_history = stack
+  endif
+enddef
+
+export def Marker(path: string): string
+  var result = ''
+  for local in [false, true]
+    var list = Current(local)
+    if empty(list) || !has_key(list.marks, path)
+      continue
+    endif
+    # Resolve Vim's actual buffer once per marked file. A new buffer with
+    # the same path after :file or :bwipeout does not own the old entry.
+    var mark = list.marks[path]
+    if !has_key(mark, 'buf')
+      var fields = {id: list.id, idx: mark.idx, items: 0}
+      var rows = local ? getloclist(0, fields) : getqflist(fields)
+      mark.buf = get(get(rows.items, 0, {}), 'bufnr', 0)
+    endif
+    if mark.buf != bufnr()
+      continue
+    endif
+    if mark.kind ==# 'E'
+      return ' [E]'
+    endif
+    result = ' [W]'
+  endfor
+  return result
+enddef
+
+# WinNew and WinEnter callbacks may redirect focus or replace the result
+# list. Only use the new copy, never another editor selected by a hook.
+export def SplitTarget(split: string, origin: number, Target: func): dict<any>
+  var editor = win_getid()
+  var buf = bufnr()
+  var before = win_findbuf(buf)
+  try
+    execute split ==# 'tabedit' ? 'tab split' : split
+  catch /^Vim\%((\a\+)\)\=:E36:/
+    win_gotoid(origin)
+    g:VimrcWarn('窗口太小，无法分屏')
+    return {}
+  endtry
+  var copies = filter(win_findbuf(buf), (_, id) => index(before, id) < 0)
+  if len(copies) == 1 && win_getid() == copies[0] && winbufnr(editor) == buf
+    var target = Target()
+    if !empty(target)
+      return target
+    endif
+  else
+    g:VimrcWarn('分屏时窗口已变化，已取消打开')
+  endif
+  if len(copies) == 1 && winbufnr(editor) == buf && winbufnr(copies[0]) == buf
+    win_execute(copies[0], 'close')
+  endif
+  win_gotoid(origin)
+  return {}
+enddef
+
 def Label(file: dict<any>, limit: number): string
   if strwidth(file.path) <= limit
     return file.path

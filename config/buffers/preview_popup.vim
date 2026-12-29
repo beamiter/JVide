@@ -452,7 +452,7 @@ def Place(menu: dict<any>, edit_color: bool)
   # of the selected line at the same address. Check the whole snapshot.
   if !empty(&buftype) || expand('%:p') !=# menu.path || line('$') != len(menu.lines)
       || ((bufnr() != menu.buf || b:changedtick != menu.tick)
-          && g:VimrcPreviewText(menu.path).lines !=# menu.lines)
+          && g:VimrcPreviewText(menu.path, menu.expected).lines !=# menu.lines)
     g:VimrcWarn('打开的内容已变化，未移动光标')
     return
   endif
@@ -551,10 +551,10 @@ enddef
 # Recheck the preview, even when the editor underneath is a tree or
 # Finder buffer. Copy whole source lines, never clipped popup rows.
 def Copy(menu: dict<any>, action: string): string
-  if !g:VimrcLocalTerminal() || !Location.Readable(menu.path)
+  if !g:VimrcLocalTerminal() || !Location.Readable(menu.path, menu.expected)
     return action ==# 'M' ? '片段不可复制' : action ==# 'y' ? '选区不可复制' : '位置不可复制'
   endif
-  var current = g:VimrcPreviewText(menu.path)
+  var current = g:VimrcPreviewText(menu.path, menu.expected)
   if current.lines !=# menu.lines
     return '预览已变化'
   endif
@@ -602,7 +602,7 @@ def Open(menu: dict<any>, id: number, action: string)
     return
   endif
   if action ==# "\<C-L>" && has_key(menu.browse, 'Pick')
-    var snapshot = g:VimrcPreviewText(menu.path)
+    var snapshot = g:VimrcPreviewText(menu.path, menu.expected)
     if snapshot.lines !=# menu.lines
       g:VimrcWarn('文件内容已变化，请重新预览')
     else
@@ -625,7 +625,7 @@ def Open(menu: dict<any>, id: number, action: string)
   endif
   var split = get({"\<C-V>": 'vsplit', "\<C-X>": 'split', "\<C-T>": 'tabedit'}, action, '')
   popup_close(id)
-  var current = g:VimrcPreviewText(menu.path)
+  var current = g:VimrcPreviewText(menu.path, menu.expected)
   if !empty(current.error)
     # Plain Enter must not create an empty buffer for a vanished file.
     g:VimrcWarn(current.error)
@@ -732,7 +732,8 @@ def g:VimrcShowTextPreview(path: string, lnum: number, column: number, Accept: f
     g:VimrcWarn('请先扩大编辑窗口')
     return 0
   endif
-  var snapshot = g:VimrcPreviewText(path)
+  var expected = get(browse, 'expected', '')
+  var snapshot = g:VimrcPreviewText(path, expected)
   if !empty(snapshot.error)
     if !get(browse, 'quiet', false)
       g:VimrcWarn(snapshot.error)
@@ -747,7 +748,7 @@ def g:VimrcShowTextPreview(path: string, lnum: number, column: number, Accept: f
   var menu: dict<any> = {lines: snapshot.lines, buf: buf, tick: buf > 0 ? getbufvar(buf, 'changedtick') : 0,
     name: Card.Display(fnamemodify(path, ':~:.')), label: empty(label) ? '' : label .. ' · ',
     modified: buf > 0 && getbufvar(buf, '&modified') ? ' [+]' : '',
-    path: path, lnum: row, column: col, original: [row, col], selected: false, first: 0,
+    path: path, expected: expected, lnum: row, column: col, original: [row, col], selected: false, first: 0,
     anchor: 0, anchor_column: 0, growth: {}, hunk_error: '',
     color_line: {}, color_timer: 0, chip: {}, has_colors: false,
     browse: browse, views: [], jumps: {entries: [], at: -1},

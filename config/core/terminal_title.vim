@@ -49,9 +49,6 @@ endif
 &t_te = restore .. leave
 
 def FileLabel(path: string): string
-  if empty(Location.PublicTarget(path))
-    return ''
-  endif
   var name = fnamemodify(path, ':t')
   var points = str2list(name)
   return len(points) > 48 ? '…' .. list2str(points[-47 :]) : name
@@ -60,6 +57,7 @@ enddef
 var active = true
 var previous = ''
 var source = ''
+var resolved = ''
 var source_modified = false
 var label = ''
 var watched = 0
@@ -118,6 +116,7 @@ def Invalidate()
   # The same absolute name can now point at a protected file. Resolve
   # both the label and other edits again on the next refresh.
   source = ''
+  resolved = ''
   label = ''
   stale = true
 enddef
@@ -147,7 +146,11 @@ def Marker(): string
       return ' [*]'
     endif
   endif
-  return (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered) ? ' [RO]' : ''
+  if (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered)
+    return ' [RO]'
+  endif
+  return offered && !empty(resolved) && get(g:, 'jvide_terminal_title_diagnostics', true)
+    ? TerminalView.Marker(resolved) : ''
 enddef
 
 # A diagnostic panel can contain commands, private paths and raw output.
@@ -184,7 +187,8 @@ def Refresh()
   if path !=# source || &modified != source_modified
     source = path
     source_modified = &modified
-    label = FileLabel(path)
+    resolved = Location.PublicTarget(path)
+    label = empty(resolved) ? '' : FileLabel(path)
     stale = true
   endif
   Watch(!empty(label) && !&modified ? bufnr() : 0)

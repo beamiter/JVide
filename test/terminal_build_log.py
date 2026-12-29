@@ -21,6 +21,7 @@ function! LogState() abort
   redraw!
   let q = getqflist({'idx':0, 'items':0, 'id':0})
   let state = {'tty': VimrcLocalTerminal(), 'err': v:errmsg,
+        \ 'preview_key': maparg('P', 'n'), 'location': getloclist(0, {'idx':0}).idx,
         \ 'status': [], 'windows': winnr('$'), 'tabs': tabpagenr('$'),
         \ 'top': line('w0'), 'relative': &relativenumber,
         \ 'file': expand('%:t'), 'text': getline('.'), 'pos': [line('.'), col('.')],
@@ -188,7 +189,7 @@ class BuildLog(unittest.TestCase):
         for keys, expected in ((b" vB", title("构建日志", readonly=True)),
                                (b"\x17j", title("终端诊断", readonly=True)),
                                (b"\x17k", title("构建日志", readonly=True)),
-                               (b"q", title("test.ts")),
+                               (b"q", title("test.ts", issue="E")),
                                (b"A!\x1b vB", title("构建日志", others=True)),
                                (b"q", title("test.ts", modified=True))):
             os.write(self.fd, keys)
@@ -198,6 +199,99 @@ class BuildLog(unittest.TestCase):
                 for private in (b"private", b"build | #.log", b"BAD", b"/out/"):
                     self.assertNotIn(private, event)
         self.quit()
+
+    def test_terminal_lists_preview_browse_and_open_without_moving_on_cancel(self):
+        data = "../单价 #.rs:2:3: error: one\ntest.ts(1,4): warning: two\n".encode()
+        for local in (False, True):
+            with self.subTest(location=local):
+                self.launch("forge", data)
+                setup = b""
+                if local:
+                    (self.home / "local.log").write_text(
+                        "单价 #.rs:2:3: error: one\nout/test.ts(1,4): warning: two\n")
+                    setup = b":cclose\r:JVideDiagnostics! local.log\r"
+                opened = self.state(b"A dirty\x1b" + setup + b"\x17j")
+                self.assertEqual(opened["kind"], "quickfix")
+                self.assertIn("P 预览", opened["status"][-1])
+                cancelled = self.state(b"P]q")
+                for key in ("kind", "idx", "location", "pos", "id", "windows", "text"):
+                    self.assertEqual(cancelled[key], opened[key], key)
+                visited = self.state(b"P]\r")
+                self.assertEqual((visited["file"], visited["pos"]), ("test.ts", [1, 8]))
+                self.assertEqual(visited["idx"], 1 if local else 2)
+                if local:
+                    self.assertEqual(visited["location"], 2)
+                split = self.state(b"\x17jP[\x16")
+                self.assertEqual((split["file"], split["pos"]), (self.first.name, [2, 3]))
+                self.assertTrue(split["modified"])
+                self.assertEqual(split["text"], "second dirty")
+                self.assertEqual(split["windows"], opened["windows"] + 1)
+                tab = self.state(b":close\r:call win_gotoid(" +
+                                 (b"getloclist(0, {'winid':0})" if local else b"getqflist({'winid':0})") +
+                                 b".winid)\rP\x14")
+                self.assertEqual(tab["tabs"], opened["tabs"] + 1)
+                self.assertEqual(tab["file"], "test.ts")
+                self.quit()
+                self.doCleanups()
+
+    def test_preview_respects_personal_keys_history_and_original_files(self):
+        data = b"test.ts:1:1: warning: one\n"
+        self.launch("ember", data, settings="nnoremap P <Cmd>let g:mine = 1<CR>\n")
+        custom = self.state(b"\x17j")
+        self.assertEqual(custom["preview_key"], "<Cmd>let g:mine = 1<CR>")
+        self.assertNotIn("P 预览", custom["status"][-1])
+        self.quit()
+        self.doCleanups()
+        self.launch("anvil", data)
+        first = self.state(b"\x17j")
+        other = self.state(b":call setqflist([{'text':'ordinary'}])\r")
+        self.assertEqual(other["preview_key"], "")
+        old = self.state(b":colder\r")
+        self.assertEqual(old["preview_key"], first["preview_key"])
+        self.second.unlink()
+        self.second.symlink_to(self.home / "outside.rs")
+        kept = self.state(b"P")
+        self.assertEqual((kept["kind"], kept["id"]), ("quickfix", first["id"]))
+        os.write(self.fd, b":autocmd SafeState * if getqflist()[0].text ==# 'changed' | "
+                          b"call echoraw('[repl' .. 'aced]') | endif\r"
+                          b":call setqflist([{'text':'changed'}], 'r')\r")
+        read_until(self.fd, b"[replaced]")
+        self.assertEqual(self.state(b"")["preview_key"], "")
+        self.quit()
+
+    def test_copied_location_history_keeps_preview_and_independent_selection(self):
+        self.launch("frost", b"test.ts:1:1: error: start\n")
+        (self.home / "local.log").write_text("单价 #.rs:2:3: error: one\nout/test.ts:1:1: two\n")
+        (self.home / "other.log").write_text("out/test.ts:1:4: warning: later\n")
+        self.state(b":cclose\r:JVideDiagnostics! local.log\r:lclose\r"
+                   b":JVideDiagnostics! other.log\r:lclose\r")
+        for opening, closing in ((b":vsplit\r", b":close\r"), (b":tab split\r", b":tabclose\r")):
+            panel = self.state(opening + b":lopen\r")
+            self.assertIn("JVideDiagnosticPreview", panel["preview_key"])
+            old = self.state(b":lolder\r")
+            self.assertEqual(old["preview_key"], panel["preview_key"])
+            opened = self.state(b"P]\r")
+            self.assertEqual((opened["file"], opened["location"]), ("test.ts", 2))
+            original = self.state(b":lclose\r" + closing + b":lopen\r")
+            self.assertEqual(original["location"], 1)
+            self.assertIn("later", original["text"])
+            self.state(b":lclose\r")
+        self.quit()
+
+    def test_preview_split_does_not_replace_a_window_selected_by_a_hook(self):
+        data = "../单价 #.rs:2:3: error: one\ntest.ts:1:1: warning: two\n".encode()
+        for command, key in ((b"call win_gotoid(g:source)", b"\x16"),
+                             (b"call setqflist([{'text':'other'}])", b"\x14")):
+            with self.subTest(command=command):
+                source = self.launch("anvil", data)
+                panel = self.state(b":let g:source=win_getid()\r\x17j"
+                                   b":autocmd WinNew * ++once " + command + b"\rP]" + key)
+                self.assertEqual(panel["kind"], "quickfix")
+                self.assertEqual((panel["windows"], panel["tabs"]), (source["windows"], source["tabs"]))
+                back = self.state(b"\x17k")
+                self.assertEqual((back["file"], back["pos"]), (source["file"], source["pos"]))
+                self.quit()
+                self.doCleanups()
 
     def test_narrow_status_and_custom_layout(self):
         data = b"test.ts:1:1: warning: one\n"

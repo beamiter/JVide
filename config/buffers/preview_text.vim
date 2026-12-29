@@ -11,7 +11,7 @@ def Unavailable(message: string): dict<any>
   return {lines: [], buf: 0, error: message}
 enddef
 
-def g:VimrcPreviewText(path: string): dict<any>
+def g:VimrcPreviewText(path: string, expected: string = ''): dict<any>
   if !empty(get(g:, 'simpleremote_workspace', {})) || !empty(get(g:, 'vimrc_remote_workspace', {}))
       || get(g:, 'simpleremote_status', '') =~# '^connecting '
       || (exists('*g:SimpleRemoteIsVirtual') && g:SimpleRemoteIsVirtual())
@@ -21,6 +21,11 @@ def g:VimrcPreviewText(path: string): dict<any>
   endif
   try
     var resolved = resolve(path)
+    # A diagnostic belongs to one resolved project file. Check on every
+    # read, including copy and accept after a link changed under a popup.
+    if !empty(expected) && resolved !=# expected
+      return Unavailable('预览文件指向已变化')
+    endif
     if path !=# resolved && !g:VimrcTerminalPath(resolved)
       return Unavailable(PRIVATE)
     endif

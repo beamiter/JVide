@@ -94,6 +94,8 @@ var other = root .. '/草稿[1].txt'
 var state = [bufnr('$'), bufnr('#'), winlayout(), winsaveview(), getjumplist()]
 writefile(["\ufeff你\ufeff好\r", "second\r"], other)
 assert_equal({lines: ["你\ufeff好", 'second'], buf: 0, error: ''}, g:VimrcPreviewText(other))
+assert_equal([], g:VimrcPreviewText(other, path).lines)
+assert_equal(['first', 'position here'], g:VimrcPreviewText(path, resolve(path)).lines)
 assert_equal(state, [bufnr('$'), bufnr('#'), winlayout(), winsaveview(), getjumplist()])
 setline(2, '尚未保存')
 assert_equal(['first', '尚未保存'], g:VimrcPreviewText(path).lines)

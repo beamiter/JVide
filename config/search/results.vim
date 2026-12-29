@@ -128,6 +128,9 @@ def g:VimrcPublishResults(target: bool, spec: dict<any>, owner: number = 0): boo
     g:VimrcWarn('无法创建结果列表')
     return false
   endif
+  if TerminalView.Applies(get(next, 'context', {})) && g:VimrcLocalTerminal()
+    TerminalView.Track(target, owner, next)
+  endif
   g:VimrcShowResults(target, owner)
   return true
 enddef

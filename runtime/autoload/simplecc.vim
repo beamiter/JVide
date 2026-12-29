@@ -3791,9 +3791,11 @@ def UpdateDiagHighlights(bufnr: number, items: list<dict<any>>)
   var hl_types = ['SimpleCCErrorHL', 'SimpleCCWarnHL', 'SimpleCCInfoHL', 'SimpleCCHintHL']
   for ht in hl_types
     try
-      prop_type_add(ht, {bufnr: bufnr, highlight: ht, priority: 100})
+      # During :silent! cleanup a caught E969 still writes v:errmsg.
+      if empty(prop_type_get(ht, {bufnr: bufnr}))
+        prop_type_add(ht, {bufnr: bufnr, highlight: ht, priority: 100})
+      endif
     catch
-      # Already exists
     endtry
     try
       prop_remove({type: ht, bufnr: bufnr, all: true})
@@ -7971,7 +7973,9 @@ def DisplayVirtualDiag(bufnr: number, items: list<dict<any>>)
   var changed = false
   for [ptype, highlight] in prop_types
     try
-      prop_type_add(ptype, {bufnr: bufnr, highlight: highlight})
+      if empty(prop_type_get(ptype, {bufnr: bufnr}))
+        prop_type_add(ptype, {bufnr: bufnr, highlight: highlight})
+      endif
     catch
     endtry
     try

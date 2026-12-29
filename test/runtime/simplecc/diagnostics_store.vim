@@ -322,6 +322,20 @@ call assert_equal(s:tags_before, gettagstack(), 'diagnostics do not add symbol t
 call assert_equal('diagnostic-motion-register', getreg('"'), 'navigation preserves register')
 setlocal noreadonly modifiable buftype=
 
+" Silent terminal cleanup can leave a caught duplicate prop_type_add()
+" error in v:errmsg. Repainting and clearing must reuse buffer-local types.
+if has('textprop')
+  let v:errmsg = ''
+  silent! call s:Publish({'uri': s:file, 'server': 'tsserver',
+        \ 'items': [s:Diag(0, 1, 'updated')]})
+  call assert_equal('', v:errmsg, 'repainting diagnostics must not register existing types')
+  call assert_equal(1, len(prop_list(1, {'types': ['SimpleCCErrorHL']})))
+  let v:errmsg = ''
+  silent! call simplecc#OnBufClose(bufnr('%'))
+  call assert_equal('', v:errmsg, 'clearing diagnostics must not register existing types')
+  call assert_equal([], prop_list(1, {'types': ['SimpleCCErrorHL']}))
+endif
+
 " ------------------------------------------------------------------ cleanup ---
 
 " Closing the buffer drops its entire entry, whichever servers published it.

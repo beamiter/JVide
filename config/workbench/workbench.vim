@@ -253,6 +253,8 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
       && simpleterminal#HiddenLocal() > 0
   elseif scope ==# 'host-clipboard'
     return g:VimrcCanResumeTerminal() && exists(':SimpleCopyPaste') == 2
+  elseif scope ==# 'host-refresh' || scope ==# 'host-refresh-locations'
+    return exists('*g:JVideCanRefreshDiagnostics') && g:JVideCanRefreshDiagnostics(scope ==# 'host-refresh-locations')
   elseif scope ==# 'build-log'
     return exists('*g:JVideHasBuildLog') && g:JVideHasBuildLog()
   elseif scope ==# 'host-sessions'
@@ -1154,6 +1156,9 @@ def EditorReport(native: bool): list<string>
     if g:VimrcLocalTerminal() && g:VimrcLocalProjectSource(false) && exists(':JVideDiagnostics') == 2
       if has('terminal') && exists(':SimpleTerminalNew') == 2
         add(rows, 'Shell errors after F8: Space vq (quickfix) / vQ (location list)  ·  :JVideDiagnostics[!]')
+        if exists(':JVideDiagnosticsRefresh') == 2
+          add(rows, 'Refresh from original shell: Space vg (quickfix) / vG (location list)  ·  :JVideDiagnosticsRefresh[!]')
+        endif
       endif
       if exists(':SimpleCopyPaste') == 2
         add(rows, 'Clipboard errors: Space vD  ·  :JVideDiagnostics +')
