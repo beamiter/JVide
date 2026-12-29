@@ -197,6 +197,10 @@ code and alias take priority over the directory.
     [ F8 隐藏 ]   Hide the popup and return to the original window. Reopen
                   it to continue typing in the same shell.
     [ F8 返回 ]   Return after a failed shell exit.
+    [会话]        Switch between local shells. Click the desired row and
+                  [恢复] to resume it. Click [返回] or press Esc to resume
+                  the original shell, including any unfinished input.
+                  Importing results leaves both shells hidden.
     [导入报错]    Hide and read this shell's output into the quickfix list.
                   This needs a live shell started inside the current
                   project, a local source window and room for both buttons.

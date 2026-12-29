@@ -337,6 +337,13 @@ def FinishEmbedded(session: dict<any>, _timer: number)
     else
       RefreshTitle(session)
     endif
+  elseif !empty(button) && button.pick > 0 && !HasPeer(button.terminal)
+    # The last other shell exited in the background. Retire its switch
+    # button without taking the foreground shell out of job mode.
+    var active = IndexOfBuffer(button.terminal)
+    if active >= 0
+      RefreshTitle(s_sessions[active])
+    endif
   endif
   redrawtabline
 enddef
@@ -393,7 +400,7 @@ enddef
 # and delivers the release to the editor underneath. Instead, own only a
 # gesture that starts inside our visible button, after user mappings.
 var button: dict<any> = {}
-var importSource: dict<any> = {}
+var popupSource: dict<any> = {}
 var pressed: list<number> = []
 
 augroup simpleterminal_button
@@ -427,6 +434,10 @@ def ButtonSpot(): list<number>
     last = first - 2
     first = button.read
   endif
+  if point.wincol < first && button.pick > 0
+    last = first - 2
+    first = button.pick
+  endif
   # Check the actual drawn cells too. A resize can clip a title before
   # VimResized runs, and another popup may cover the button.
   var left = point.screencol - point.wincol
@@ -444,32 +455,58 @@ def CanImport(session: dict<any>): bool
     && LocalSource() && g:JVideCanImportSession(session.launch_dir)
 enddef
 
+def HasPeer(buf: number): bool
+  return indexof(s_sessions, (_, peer) => peer.bufnr != buf && IsHiddenLocal(peer)) >= 0
+enddef
+
+def HasPicker(): bool
+  return exists(':SimpleFinderFiles') == 2 || exists('*simplefinder#Pick')
+enddef
+
 def TitleAction(target: dict<any>, spot: list<number>, _timer: number)
   # KeyInputPre runs under textlock. Do not queue a key for a different
   # popup, or for the editor if the shell exits before the timer fires.
   if v:dying || mode(1) !~# '^[tn]$' || button isnot target || spot !=# ButtonSpot()
     return
   endif
+  # The timer can close the popup while Vim is still reading a key
+  # from the terminal. Wake that loop with a no-op so the first real
+  # key uses the editor's or Finder's mappings, including Esc.
+  if mode(1) ==# 't'
+    feedkeys("\<Ignore>", 'in')
+  endif
   if spot[3] == target.first
     Hide()
     return
   endif
   var index = IndexOfBuffer(target.terminal)
-  if index < 0 || empty(importSource) || s_sessions[index].visit != target.visit
+  var pick = spot[3] == target.pick
+  if index < 0 || empty(popupSource) || s_sessions[index].visit != target.visit
+      || (pick && (!HasPicker() || !HasPeer(target.terminal)))
       || !SessionAlive(s_sessions[index])
     return
   endif
-  # Hiding can run user observers. Recheck the originating window and the
-  # exact visit before letting the provider read this one hidden shell.
+  # Hiding can run user observers. Recheck the originating window and
+  # exact visit before opening a picker or reading shell output.
   var session = s_sessions[index]
-  var source = importSource
+  var source = popupSource.context
   Hide()
-  if source !=# LocalContext() || session.visit != target.visit || !CanImport(session)
+  if source !=# LocalContext() || session.visit != target.visit
       || HiddenSession(IndexOfBuffer(target.terminal)) isnot session
+      || (pick ? !LocalSource() || CurrentBuffer() != target.terminal
+          || get(session, 'alias', '') !=# target.alias : !CanImport(session))
     Warn('内嵌终端或来源窗口已变化，请重新选择')
     return
   endif
-  g:JVideSessionDiagnostics(target.terminal, target.visit, false)
+  if pick
+    if !HasPeer(target.terminal) || !HasPicker()
+      ResumeLocal(target.terminal, target.visit)
+    else
+      ChooseLocal('', target)
+    endif
+  else
+    g:JVideSessionDiagnostics(target.terminal, target.visit, false)
+  endif
 enddef
 
 def CancelPress()
@@ -526,7 +563,7 @@ def ForgetButton(popup: number, _result: any)
     return
   endif
   SetButton({})
-  importSource = {}
+  popupSource = {}
   pressed = []
 enddef
 
@@ -576,20 +613,41 @@ def PopupTitle(session: dict<any>): string
     || mapping ==? '<C-\><C-N><Cmd>SimpleTerminalToggle<CR>'
   var clickable = active && ButtonEnabled(input)
   var hint = mapped ? 'F8 ' .. action : clickable ? action : session.running ? '运行中' : '已退出'
+  var read = ' [导入报错]'
+  var pick = ' [会话]'
+  var showRead = false
+  var showPick = false
   if clickable
     hint = '[ ' .. hint .. ' ]'
-    if width < strwidth(hint) + 10 && !session.running
+    if session.running && !empty(popupSource)
+      # Reserve a readable ID or alias, then the mouse actions. The key
+      # legend can yield to an action in a narrow side-by-side terminal.
+      var minimum = max([strwidth('#' .. session.bufnr), min([8, strwidth(get(session, 'alias', ''))])])
+      var compact = '[隐藏]'
+      var room = width - minimum - strwidth(compact) - 2
+      if popupSource.read && room >= strwidth(read)
+        showRead = true
+        room -= strwidth(read)
+      endif
+      if room >= strwidth(pick) && HasPicker() && HasPeer(session.bufnr)
+        showPick = true
+        room -= strwidth(pick)
+      endif
+      if room < strwidth(hint) - strwidth(compact)
+        hint = compact
+      endif
+    elseif width < strwidth(hint) + 10 && !session.running
       hint = '[ ' .. action .. ' ]'
     endif
   endif
   var suffix = clickable ? ' ' .. hint : '  ' .. hint .. ' '
-  var room = width - strwidth(suffix) - 1
-  var read = ' [导入报错]'
-  var showRead = clickable && session.running && !empty(importSource) && room >= strwidth(read) + 16
   if showRead
     suffix = read .. suffix
-    room -= strwidth(read)
   endif
+  if showPick
+    suffix = pick .. suffix
+  endif
+  var room = width - strwidth(suffix) - 1
   var label = SessionLabel(session, room)
   if strwidth(label) > room
     label = ''
@@ -600,8 +658,9 @@ def PopupTitle(session: dict<any>): string
     title ..= gap > 0 ? ' ' .. repeat(strwidth('─') == 1 ? '─' : ' ', gap - 1) : ''
     title ..= suffix
     var first = width - strwidth(hint) + 2
-    SetButton({title: title, terminal: session.bufnr, visit: session.visit,
-      first: first, last: width + 1, read: showRead ? first - strwidth(read) : 0})
+    SetButton({title: title, terminal: session.bufnr, visit: session.visit, alias: get(session, 'alias', ''),
+      first: first, last: width + 1, read: showRead ? first - strwidth(read) : 0,
+      pick: showPick ? width - strwidth(suffix) + 3 : 0})
     return title
   endif
   SetButton({})
@@ -649,7 +708,8 @@ enddef
 
 def OpenPopup(session: dict<any>)
   Hide()
-  importSource = session.embedded && ButtonEnabled('t') && CanImport(session) ? LocalContext() : {}
+  popupSource = session.embedded && session.running && !session.remote && !session.detached
+    && ButtonEnabled('t') && LocalSource() ? {context: LocalContext(), read: CanImport(session)} : {}
   s_popup = popup_create(session.bufnr, extend(PopupSize(session), {
     pos: 'center',
     border: ConfFlag('simpleterminal_border', true) ? [1, 1, 1, 1] : [0, 0, 0, 0],
@@ -888,6 +948,7 @@ def PickLocalSession(source: dict<any>, row: dict<any>, openmode: string)
   var session = HiddenSession(IndexOfBuffer(row.terminal))
   if empty(session) || source !=# LocalContext() || !LocalSource()
       || get(session, 'alias', '') !=# row.alias || session.visit != row.visit
+      || (openmode ==# 'cancel' && CurrentBuffer() != row.terminal)
     Warn('内嵌终端或来源窗口已变化，请重新选择')
   elseif source.diagnostics && (openmode ==# 'vsplit' || openmode ==# 'split')
     g:JVideSessionDiagnostics(row.terminal, row.visit, openmode ==# 'split')
@@ -915,11 +976,15 @@ def DirectoryLabel(parts: list<string>, paths: list<list<string>>): string
 enddef
 
 export def PickLocal(query: string = ''): bool
+  return ChooseLocal(query)
+enddef
+
+def ChooseLocal(query: string, original: dict<any> = {}): bool
   if !LocalSource() || TerminalPopup()
     Warn('请从本地编辑窗口选择内嵌终端')
     return false
   endif
-  if exists(':SimpleFinderFiles') != 2 && !exists('*simplefinder#Pick')
+  if !HasPicker()
     Warn('选择内嵌终端需要 SimpleFinder')
     return false
   endif
@@ -956,9 +1021,13 @@ export def PickLocal(query: string = ''): bool
     buttons.vsplit = '导入报错'
     buttons.split = '位置列表'
   endif
-  simplefinder#Pick({title: '内嵌终端 · 启动目录', query: query, items: rows,
+  var spec: dict<any> = {title: '内嵌终端 · 启动目录', query: query, items: rows,
     key: 'search', exact_key: 'keys', initial_preview: false, buttons: buttons,
-    hint: '⏎ 恢复' .. extra .. '  ^f 搜索  ^e 预览  Esc 取消', Accept: function(PickLocalSession, [source])})
+    hint: '⏎ 恢复' .. extra .. '  ^f 搜索  ^e 预览  Esc 取消', Accept: function(PickLocalSession, [source])}
+  if !empty(original)
+    spec.Cancel = function(PickLocalSession, [source, original, 'cancel'])
+  endif
+  simplefinder#Pick(spec)
   return true
 enddef
 

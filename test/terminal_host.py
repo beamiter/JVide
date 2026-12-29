@@ -15,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
+import terminal_navigation
 from terminal_cursor import ROOT, VIM, read_until
 
 HOSTS = ("anvil", "forge", "ember", "frost", "aether")
@@ -24,6 +25,61 @@ import json, os, sys
 with open(os.environ["LOG"], "a") as log:
     print(json.dumps([sys.argv, {k: v for k, v in os.environ.items() if k.startswith("JTERM_") or k in ("NVIM", "STY", "TMUX", "ZELLIJ")}]), file=log)
 """
+
+
+class Picker(unittest.TestCase):
+    setUp = terminal_navigation.Navigation.setUp
+    stop = terminal_navigation.Navigation.stop
+    send = terminal_navigation.Navigation.send
+    wait = terminal_navigation.Navigation.wait
+    resize = terminal_navigation.Navigation.resize
+    click_title = terminal_navigation.Navigation.click_title
+
+    def test_narrow_toolbar_keeps_the_directory_host_and_hidden_shell(self):
+        project = self.state.parent / "[新窗]"
+        folder = project / "src"
+        folder.mkdir(parents=True)
+        (project / "pyproject.toml").touch()
+        (folder / "cart.py").write_text("cart = []\n")
+        self.send(":let &rtp = g:jvide_root .. '/runtime,' .. &rtp\r"
+                  ":let g:simpleterminal_shell = '/bin/sh'\r:runtime plugin/simpleterminal.vim\r"
+                  ":execute 'edit ' .. fnameescape('[新窗]/src/cart.py')\r vTs")
+        self.wait(lambda s: s["mode"] == "t")
+        self.send("\x1b[19~")
+        source = self.wait(lambda s: s["mode"] == "n" and "kind" not in s)["source"]
+        self.send(" vT4")
+        menu = self.wait(lambda s: s.get("at") == 4 and "会" in s["border"])
+        self.assertEqual(menu["title"].count("[新窗]"), 2)
+        # A button-shaped directory name must only switch the destination.
+        self.click_title(menu, "新", 1)
+        current = self.wait(lambda s: "src" in s.get("title", "") and "多" in s["border"])
+        self.assertEqual(menu["border"].index("多"), current["border"].index("多"))
+        self.click_title(current, "多", 1)
+        tools = self.wait(lambda s: "[返回]" in s.get("title", "") and "返" in s["border"])
+        for label in ("复制定位", "复制 cd", "刷新", "帮助", "返回", "关闭"):
+            self.assertIn(f"[{label}]", tools["title"])
+        self.resize(18, 40)
+        narrow = self.wait(lambda s: "[×]" in s.get("title", "") and "×" in s["border"])
+        for label in ("↻", "?", "返回", "×"):
+            self.assertIn(f"[{label}]", narrow["title"])
+        self.assertLessEqual(narrow["title_width"], 35)
+        self.click_title(narrow, "返")
+        main = self.wait(lambda s: "[会话]" in s.get("title", "") and "会" in s["border"])
+        for label in ("文件 src", "内嵌", "新窗", "会话", "…", "×"):
+            self.assertIn(f"[{label}]", main["title"])
+        self.assertEqual(main["at"], 4)
+        self.assertLessEqual(main["title_width"], 35)
+        self.click_title(main, "…")
+        tools = self.wait(lambda s: "[返回]" in s.get("title", "") and "返" in s["border"])
+        self.assertIn("[复制 cd]", tools["title"])
+        self.click_title(tools, "cd", 1)
+        self.wait(lambda s: s["mouse"] == [tools["border"].index("d") + 1, tools["pos"]["line"]])
+        self.click_title(tools, "×")
+        self.assertEqual(self.wait(lambda s: "kind" not in s)["source"], source)
+        copied = self.state.parent / "copied"
+        self.send(""":call writefile([getreg('"')], 'copied')\r:SimpleTerminalKill\r""")
+        self.wait(lambda _: copied.exists() and copied.read_text().strip())
+        self.assertEqual(copied.read_text().strip(), f"cd '{folder}'")
 
 
 class Host(unittest.TestCase):

@@ -15,6 +15,12 @@ HIDE = b"\x1b[19~"
 PROBE = r"""
 function! SessionProbe(timer) abort
   if mode() ==# 't'
+    let p = popup_getpos(win_getid())
+    let cells = map(range(p.col + 1, p.col + p.width - 2), {_, x -> screenstring(p.line, x)})
+    let state = {'row': join(cells, ''), 'buf': bufnr(), 'error': v:errmsg,
+          \ 'pick': [p.col + 1 + index(cells, '会'), p.line]}
+    call writefile([json_encode(state)], $HOME .. '/shell.new')
+    call rename($HOME .. '/shell.new', $HOME .. '/shell')
     call echoraw('[shell ' .. bufnr() .. ']')
     " Vim may redraw the command in separate runs with cursor moves
     " between them. Inspect the child terminal row before hiding it.
@@ -248,7 +254,7 @@ finally:
         self.send(b"echo 'src/text.txt:1:3: error: other'; echo other-'ready'\r", b"other-ready")
         before = self.probe(HIDE, "editor")
         shell = self.probe(b" vT\ts", "running")
-        self.assertIn("[导入报错] [ F8 隐藏 ]", shell["row"])
+        self.assertIn("[会话] [导入报错] [ F8 隐藏 ]", shell["row"])
         self.send(b"pid=$$; echo 'text.txt:1:2: error: chosen'; echo linter-'ready'\r", b"linter-ready")
         self.send(b"echo saved-", b"saved-")
         read = shell["read"]
@@ -279,6 +285,22 @@ finally:
         self.assertEqual(state["editor"], before["editor"])
         self.assertEqual(state["editor"][2:4], ["Notes", 1])
         self.probe(b":SimpleTerminalKill\r", "editor")
+        self.quit()
+
+    def test_first_editor_mapping_after_hiding_or_importing(self):
+        self.open_editor("anvil", r"""
+nnoremap <silent> g_ <Cmd>call echoraw('[first-' .. 'key]')<CR>
+""")
+        shell = self.probe(b" vTs", "running")
+        self.assertNotIn("[会话]", shell["row"])
+        self.probe(self.mouse(shell["pos"]) + self.mouse(shell["pos"], "m"), "editor")
+        self.send(b"g_", b"[first-key]")
+        shell = self.probe(HIDE, "running")
+        self.send(b"echo 'src/text.txt:1:3: error: local'; echo read-'ready'\r", b"read-ready")
+        state = self.probe(self.mouse(shell["read"]) + self.mouse(shell["read"], "m"), "editor")
+        self.assertEqual(state["messages"], ["error: local"])
+        self.send(b"g_", b"[first-key]")
+        self.probe(b":cclose\r:SimpleTerminalKill\r", "editor")
         self.quit()
 
     def test_import_rechecks_the_source_after_hide_and_skips_other_projects(self):
@@ -358,6 +380,17 @@ class Sessions(unittest.TestCase):
     send = terminal_host.Host.send
     quit = terminal_host.Host.quit
 
+    def shell(self, keys):
+        self.send(keys, b"[shell ")
+        self.send(b"", b"[shell ")
+        state = json.loads((self.log.parent / "shell").read_text())
+        self.assertEqual(state["error"], "")
+        return state
+
+    def switch(self, shell):
+        self.assertIn("[会话]", shell["row"])
+        return TitleButton.mouse(shell["pick"]) + TitleButton.mouse(shell["pick"], "m")
+
     def panel(self, keys, row=b"@file"):
         marker = b"[picker:" + row + b"]"
         self.send(keys, marker)
@@ -392,6 +425,61 @@ class Sessions(unittest.TestCase):
             self.send(f":setlocal {option} | call echoraw('available=' .. !!VimrcHasLocalSessions())\r".encode(),
                       f"available={enabled}".encode())
         self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_shell_title_switch_and_cancel_preserve_both_jobs(self):
+        shell = self.shell(b":set mouse=a ttymouse=sgr mousetime=0\r" + HIDE)
+        self.assertIn("@file", shell["row"])
+        self.send(b"echo saved-", b"[pending-input]")
+        for action in (b"\x1b", b"\x03", b""):
+            panel = self.panel(self.switch(shell))
+            panel = self.panel(self.click(panel, "last"))
+            restored = self.shell(action or self.click(panel, "返回"))
+            self.assertEqual(restored["buf"], shell["buf"])
+            self.send(b"", b"[pending-input]")
+            shell = restored
+
+        self.send(b"'file' && test \"$file\" = \"$$\" && echo same-'file'\r", b"same-file")
+        panel = self.panel(self.switch(shell))
+        panel = self.panel(self.click(panel, "last"))
+        root = self.shell(self.click(panel, "恢复"))
+        self.assertNotEqual(root["buf"], shell["buf"])
+        self.assertIn("@root", root["row"])
+        self.send(b"", b"[pending-input]")
+        self.send(b"'root' && test \"$root\" = \"$$\" && echo same-'root'\r", b"same-root")
+        self.send(HIDE, b"[source:@root,@file:1:1:]")
+        # Reopening a past search from the editor must not arm its old return.
+        self.panel(b":SimpleFinderResume\r")
+        self.send(b"\x1b", b"[source:@root,@file:1:1:]")
+        self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.send(b":call echoraw('kept=' .. getline(1))\r", b"kept=initial dirty")
+        self.quit()
+
+    def test_cancel_never_reopens_a_changed_session(self):
+        shell = self.shell(b":autocmd BufEnter SimpleFinder ++once SimpleTerminalAlias @changed\r" + HIDE)
+        self.panel(self.switch(shell))
+        self.send(b"\x1b", b"[source:@changed,@root:1:1:]")
+        self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_switch_in_a_narrow_shell_and_background_exit(self):
+        self.send(b":let g:simpleterminal_width = 33\r", b"[source:@file,@root:1:1:]")
+        shell = self.shell(HIDE)
+        self.assertIn("@file", shell["row"])
+        self.assertIn("[会话] [导入报错] [隐藏]", shell["row"])
+        self.panel(self.switch(shell))
+        self.send(b"\x1b", b"[shell ")
+        self.send(HIDE, b"[source:@file,@root:1:1:]")
+        # While the popup is visible the last other shell exits. Drop the
+        # button and preserve both input focus and the foreground process.
+        self.shell(b":let g:peer = simpleterminal#HiddenLocals()[1].bufnr\r"
+                   b":autocmd User SimpleTerminalLocalShown ++once call job_stop(term_getjob(g:peer), 'kill')\r"
+                   + HIDE)
+        self.send(b"test \"$file\" = \"$$\" && echo same-'file'\r", b"same-file")
+        shell = self.shell(b"")
+        self.assertIn("@file", shell["row"])
+        self.assertNotIn("[会话]", shell["row"])
+        self.send(HIDE + b":SimpleTerminalKill\r", b"[source::1:1:]")
         self.quit()
 
     def test_pick_and_inspect_a_running_session_by_mouse(self):
@@ -437,7 +525,9 @@ class Sessions(unittest.TestCase):
             ("导入报错", b":cclose\r:call echoraw('qf=' .. getqflist()[0].text)\r"),
             ("位置列表", b":lclose\r:call echoraw('loc=' .. getloclist(0)[0].text)\r"),
         ):
-            panel = self.panel(b":set mouse=a ttymouse=sgr\r vTh", b"@root")
+            # Both entry points return to the editor after an import.
+            start = self.switch(self.shell(HIDE)) if action == "导入报错" else b" vTh"
+            panel = self.panel(start, b"@root")
             if not panel["mouse"]:
                 self.skipTest("Finder clicks require KeyInputPre")
             panel = self.panel(self.click(panel, "last"), b"@root")

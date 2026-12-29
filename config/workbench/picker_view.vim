@@ -436,6 +436,10 @@ export def EditQuery(menu: dict<any>, key: string, line: bool = false): bool
 enddef
 
 def BuildMenuTitle(menu: dict<any>, at: number): string
+  # A static toolbar owns its title and cell map across row changes.
+  if has_key(menu, 'toolbar')
+    return menu.toolbar
+  endif
   var count = len(menu.rows)
   var counter = count == 0 ? '0' : printf('%d/%d', at, count)
   # The action offered by a title button can depend on the selected row.

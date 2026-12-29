@@ -165,13 +165,16 @@ const GUIDE = ['↑↓ j/k 移动', '1–5    选中宿主', 'Tab    项目根�
   'Enter  新开终端窗口', '双击   新开终端窗口', 'a f e  按首字母循环选中',
   'r      刷新宿主路径', '点目录 切换目标目录', '滚轮   移动', 'Esc    取消', 'F1     返回']
 
-def Folder(menu: dict<any>, budget: number): string
+def Folder(menu: dict<any>, budget: number, compact: bool = false): string
   var name = menu.directory ? '文件目录' : '项目根目录'
-  if strwidth(name) > budget
+  if strwidth(name) > budget || (compact && strwidth(name) + 5 > budget)
     name = menu.directory ? '文件' : '项目'
   endif
   var room = min([20, budget - strwidth(name) - 1])
-  if room >= 4
+  if compact && room >= 2 && room < 5
+    var tail = Card.Display(fnamemodify(menu.path, ':t'))
+    name ..= ' ' .. Card.Clip(empty(tail) ? '/' : tail, room, true)
+  elseif room >= 4
     var path = Card.Display(fnamemodify(menu.path, ':~'))
     var shown = Card.Clip(path, room, true)
     var slash = stridx(shown, '/')
@@ -180,38 +183,69 @@ def Folder(menu: dict<any>, budget: number): string
   return name
 enddef
 
-# The directory is a separate button. Only the fixed captions below can
-# become actions, even for a directory whose name contains a caption.
+# A single toolbar keeps the active host and the directory unchanged.
+# Its right edge stays fixed as the directory changes. Only complete
+# controls receive a hit range, never a caption found in the path.
 def ButtonHeading(menu: dict<any>)
-  var choices = [['[新窗]', '', 'Enter']]
+  var primary = [['[新窗]', 'Enter']]
   if menu.embedded
-    insert(choices, ['[内嵌]', '', 's'])
+    insert(primary, ['[内嵌]', 's'])
   endif
   if menu.sessions
-    add(choices, ['[会话]', '', 'h'])
+    add(primary, ['[会话]', 'h'])
   endif
+  var extra: list<list<string>> = []
   if menu.location
-    add(choices, ['[复制定位]', '', 'y'])
+    add(extra, ['[复制定位]', 'y'])
   endif
   if menu.copy_dir
-    add(choices, ['[复制 cd]', '', 'd'])
+    add(extra, ['[复制 cd]', 'd'])
   endif
-  extend(choices, [['[刷新]', '', 'r'], ['[帮助]', '', 'F1'], ['[关闭]', '', 'Esc']])
-  # Allow for the directory brackets, spacing and the 1/5 counter.
-  var budget = menu.width - (menu.width < 26 ? 9 : 10)
-  var reserve = strwidth(Folder(menu, 20))
-  var buttons: list<string> = []
-  for [label, _, key] in choices
-    var size = strwidth(label) + (empty(buttons) ? 0 : 1)
-    var minimum = key ==# 's' || key ==# 'Enter' ? 4 : reserve
-    if budget >= minimum + size
-      add(buttons, label)
-      budget -= size
+  var width = menu.width
+  # At 40 columns both copy commands still fit alongside these icons.
+  var icons = width < 41 && menu.location && menu.copy_dir
+  add(extra, [icons ? '[↻]' : '[刷新]', 'r'])
+  add(extra, [icons ? '[?]' : '[帮助]', 'F1'])
+  var close = [width < 45 ? '[×]' : '[关闭]', 'Esc']
+  var choices = primary + extra + [close]
+  # Preserve room for the folder, including its two brackets.
+  if menu.more
+    choices = extra + [['[返回]', 'back'], close]
+  elseif strwidth(join(mapnew(choices, (_, pair) => pair[0]), ' ')) + 21 > width
+    choices = primary + [[width < 40 ? '[…]' : '[更多]', 'more'], close]
+  endif
+  # On a split terminal remove gutters before dropping a button. The
+  # secondary toolbar always retains a way back and a way out.
+  var reserve = menu.more ? 0 : 7
+  var cells = 0
+  for pair in choices
+    cells += strwidth(pair[0])
+  endfor
+  while len(choices) > 2 && cells + reserve > width
+    cells -= strwidth(remove(choices, -3)[0])
+  endwhile
+  if cells + reserve > width
+    cells -= strwidth(remove(choices, 0)[0])
+  endif
+  var space = width - cells
+  var gap = space >= len(choices) - 1 + (menu.more ? 0 : 12) ? ' ' : ''
+  var left = space - (len(choices) - 1) * strlen(gap)
+  menu.buttons = {}
+  menu.field = {}
+  var title = ''
+  if left >= 7
+    title = '[' .. Folder(menu, left - (left < 12 ? 2 : 3), true) .. ']'
+    menu.buttons.directory = [1, strwidth(title) + 1]
+  endif
+  title = View.Pad(title, left)
+  for [label, action] in choices
+    var start = strwidth(title) + 1
+    if start + strwidth(label) - 1 <= width
+      menu.buttons[action] = [start, start + strwidth(label)]
+      title ..= label .. gap
     endif
   endfor
-  menu.name = '[' .. Folder(menu, budget) .. ']'
-  menu.controls = choices
-  menu.hints = [join(buttons, ' ')]
+  menu.toolbar = trim(title, ' ', 2)
 enddef
 
 def Heading(menu: dict<any>)
@@ -220,7 +254,10 @@ def Heading(menu: dict<any>)
     ButtonHeading(menu)
     return
   endif
-  menu.controls = menu.key_controls
+  if has_key(menu, 'toolbar')
+    remove(menu, 'toolbar')
+  endif
+  menu.more = false
   var actions = 'Tab 切换  Enter 新窗' .. (menu.embedded ? '  s 内嵌' : '')
   var compact = menu.embedded ? 'Tab  Enter  s 内嵌' : 'Tab  Enter'
   var extra = (menu.sessions ? '  h 会话' : '') .. (menu.location ? '  y 复制定位' : '')
@@ -288,6 +325,11 @@ def SwitchDirectory(menu: dict<any>, id: number)
 enddef
 
 def Activate(menu: dict<any>, id: number, action: string)
+  if action ==# 'more' || action ==# 'back'
+    menu.more = action ==# 'more'
+    Render(id, menu, line('.', id))
+    return
+  endif
   if action ==# 'Tab' || action ==# 'directory'
     SwitchDirectory(menu, id)
     return
@@ -386,7 +428,7 @@ def Pick(directory: bool)
     return
   endif
   var host = tolower(g:VimrcTerminalHost())
-  var menu: dict<any> = {host: host, directory: directory, path: path, query: '',
+  var menu: dict<any> = {host: host, directory: directory, path: path, query: '', more: false,
     source: [win_getid(), bufnr(), expand('%:p')], rows: mapnew(HOSTS, (_, name) => Origin(name))}
   menu.Activate = Activate
   menu.heading_action = 'directory'
@@ -413,7 +455,6 @@ def Pick(directory: bool)
     insert(menu.help, 's      在 Vim 内新建本地 shell', 4)
     insert(menu.help, 'F8     隐藏或恢复内嵌终端', 5)
   endif
-  menu.key_controls = menu.controls
   var id = popup_menu([''], {
     filter: function(HandleKey, [menu]), mapping: false, drag: false, wrap: false,
   })

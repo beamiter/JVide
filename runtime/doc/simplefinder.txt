@@ -1503,6 +1503,10 @@ simplefinder#Pick({spec})
                   The first four act on the selected row using the same
                   checks as the corresponding keys. Preview toggles
                   the side pane. Captions are never executed.
+          Cancel  Optional function Cancel() called after Esc, CTRL-C or
+                  the return button closes the picker and restores the
+                  original source window and buffer. A resumed search
+                  never inherits this callback.
           Validate
                   Optional predicate Validate({item}). Return true if the
                   row is still current. A false result or exception keeps

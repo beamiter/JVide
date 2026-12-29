@@ -19,6 +19,8 @@ var s_panel_winid: number = 0
 var s_panel_bufnr: number = -1
 var s_panel_snapshot: list<string> = []
 var s_footer: list<dict<any>> = []
+# A return action belongs to this invocation, never to the saved search.
+var s_cancel: dict<any> = {}
 # changedtick captured after the panel's own writes; a different tick on the
 # next keystroke means the buffer was edited outside the render path (paste).
 var s_panel_tick: number = 0
@@ -1564,6 +1566,7 @@ def ClearSearchRows()
 enddef
 
 def PanelOpen(mode: string, initial_query: string = '', keep_options: bool = false)
+  s_cancel = {}
   CancelRelated()
   CancelActiveSearch()
   s_deferred = false
@@ -1738,6 +1741,7 @@ def EnsurePanel()
 enddef
 
 def PanelClose()
+  s_cancel = {}
   RestoreSearchView()
   CancelRelated()
   StopClicks()
@@ -4094,7 +4098,16 @@ def PanelHandleKey(winid: number, key: string, literal: bool = false): bool
     return true
   endif
   if k ==# "\<Esc>" || k ==# "\<C-c>"
+    var cancel = s_cancel
+    var owner = [s_source_winid, s_source_bufnr]
     PanelClose()
+    if !empty(cancel) && owner == [win_getid(), bufnr()]
+      try
+        cancel.Cancel()
+      catch
+        echohl WarningMsg | echomsg 'simplefinder: ' .. v:exception | echohl None
+      endtry
+    endif
     return true
   endif
 
@@ -7650,6 +7663,7 @@ enddef
 #   initial_preview bool           start with preview open    (default: config)
 #   hint    string                 optional one-line footer for picker keys
 #   buttons dict<string>           optional captions for terminal mouse actions
+#   Cancel  func()                 explicit cancellation in the original editor
 #   Accept  func(item, openmode)   what <CR> and friends do   (default: jump to
 #                                  the item's location)
 export def Pick(spec: dict<any>)
@@ -7732,6 +7746,10 @@ export def Pick(spec: dict<any>)
   s_list_all = items
 
   PanelOpen('list', AsString(get(spec, 'query', '')))
+  var Cancel = get(spec, 'Cancel', null_function)
+  if type(Cancel) == v:t_func && Cancel != null_function
+    s_cancel = {Cancel: Cancel}
+  endif
   FilterList()
 enddef
 
