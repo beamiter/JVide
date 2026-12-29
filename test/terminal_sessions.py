@@ -151,6 +151,30 @@ class Sessions(unittest.TestCase):
         self.assertFalse((self.log.parent / "BAD").exists())
         self.assertEqual(self.source.read_text(), "initial\n")
 
+    def test_diagnostics_from_an_older_session_leave_the_current_shell_alone(self):
+        self.send(b":SimpleTerminalLocal @root\r", b"[picker:@root]")
+        self.send(b"\r", b"[shell ")
+        self.send(b"'input'\r", b"saved-input")
+        self.send(b"echo 'src/text.txt:1:2: error: boom'; echo output-'ready'\r", b"output-ready")
+        self.send(HIDE, b"[source:@root,@file:1:1:]")
+        self.send(b":SimpleTerminalLocal @file\r", b"[picker:@file]")
+        self.send(b"\r", b"[shell ")
+        self.send(HIDE, b"[source:@file,@root:1:1:]")
+
+        self.send(b" vTh", b"[picker:@file]")
+        self.send(b"\x0e\x16", b"[source:@file,@root:1:1:]")  # Ctrl-N, Ctrl-V
+        self.send(b":call echoraw('qf=' .. getqflist()[0].text .. ':' .. len(getloclist(0)))\r",
+                  b"qf=error: boom:0")
+        self.send(b":cclose\r:SimpleTerminalLocal @root\r", b"[picker:@root]")
+        self.send(b"\x18", b"[source:@file,@root:1:1:]")  # Ctrl-X
+        self.send(b":call echoraw('loc=' .. getloclist(0)[0].text .. ':' .. getline(1))\r",
+                  b"loc=error: boom:initial dirty")
+        self.send(b":lclose\r" + HIDE, b"[shell ")
+        self.send(b'test "$file" = "$$" && echo resumed-\'file\'\r', b"resumed-file")
+        self.send(HIDE + b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+        self.assertEqual(self.source.read_text(), "initial\n")
+
     def test_cancel_and_stale_result(self):
         self.send(b":SimpleTerminalLocal @root\r", b"[picker:@root]")
         self.send(b"\x1b", b"[source:@file,@root:1:1:]")
@@ -161,6 +185,37 @@ class Sessions(unittest.TestCase):
         self.send(b":SimpleTerminalKill\r:SimpleFinderResume\r", b"[picker:@renamed]")
         self.send(b"\r", b"[source:@root:1:1:]")
         self.send(b":SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_reimport_keeps_the_selected_error_until_output_changes(self):
+        # Vim reuses the already loaded symlink buffer for a real path.
+        (self.source.parent / "extra.txt").write_text("extra\n")
+        (self.log.parent / "alias.txt").symlink_to(self.source.parent / "extra.txt")
+        self.send(b":badd alias.txt | call bufload('alias.txt')\r", b"[source:@file,@root:1:1:]")
+        self.send(HIDE, b"[shell ")
+        self.send(b"printf '%s\\n' 'extra.txt:1:1: one' 'text.txt:1:2: two'; echo done-'now'\r",
+                  b"done-now")
+        self.send(HIDE, b"[source:@file,@root:1:1:]")
+        for read, close, first, getter, bang in (
+            (b" vq", b"cclose", b"cc", b"getqflist(", b""),
+            (b" vQ", b"lclose", b"ll", b"getloclist(0,", b"!"),
+        ):
+            state = getter + b"{'id':0,'changedtick':0,'idx':0})"
+            self.send(read + b":" + first + b" 2\r:let g:seen = " + state + b"\r:" + close
+                      + b"\r:call echoraw('idx=' .. g:seen.idx)\r", b"idx=2")
+            self.send(b":JVideDiagnostics" + bang + b" @file\r:call echoraw('same=' .. (g:seen == "
+                      + state + b") .. ':' .. winnr('$'))\r", b"same=1:2")
+            self.send(b":" + close + b"\r", b"[source:@file,@root:1:1:]")
+        # A plugin can replace the items without changing the list id.
+        self.send(b":let g:rows = getqflist() | let g:rows[0].vcol = 1\r"
+                  b":call setqflist([], 'r', {'items':g:rows})\r vq"
+                  b":call echoraw('vcol=' .. getqflist()[0].vcol)\r", b"vcol=0")
+        self.send(b":cclose\r", b"[source:@file,@root:1:1:]")
+        self.send(HIDE, b"[shell ")
+        self.send(b"echo 'text.txt:1:3: three'; echo more-'now'\r", b"more-now")
+        self.send(HIDE + b" vQ:call echoraw('new=' .. (g:seen.id != getloclist(0, {'id':0}).id)"
+                  b" .. ':' .. len(getloclist(0)))\r", b"new=1:3")
+        self.send(b":lclose\r:SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
         self.quit()
 
     def test_interrupt_in_a_narrow_split_returns_to_its_source(self):

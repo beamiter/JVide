@@ -40,7 +40,7 @@ export def File(root: string, name: string): string
   return ''
 enddef
 
-# Pyright and tsc count UTF-16 code units, while Vim expects byte columns.
+# Pyright, tsc and JavaScript stacks count UTF-16 units. Vim uses bytes.
 export def ByteColumn(item: dict<any>, text: string): number
   if !item.utf16 || item.col == 1
     return item.col
@@ -102,6 +102,65 @@ def ExportColumn(item: dict<any>, path: string, cache: dict<any>): number
   return col
 enddef
 
+# Stack locations end at the last two numbers, even when the filename
+# itself ends in :digits. Keep that path intact for the terminal importer.
+export def StackFrame(line: string, rust: bool): dict<any>
+  var parts: list<string>
+  if rust
+    parts = matchlist(line, '\m^thread .\{-} panicked at \%(''.*'', \)\?\(.\+\):\(\d\+\):\(\d\+\):\?$')
+  elseif line =~? '^file://'
+    # The first line of an ECMAScript module error can omit the column.
+    parts = matchlist(line, '\m^\(.\{-}\):\(\d\+\)\%(:\(\d\+\)\)\?$')
+  else
+    parts = matchlist(line, '\m^\%(at\|❯\)\s\+\(.\+\):\(\d\+\):\(\d\+\))\?$')
+  endif
+  if empty(parts)
+    return {}
+  endif
+  var path = parts[1]
+  if !rust
+    # Only strip a function label around a parenthesized location.
+    # A bare Vitest path can itself contain spaces and parentheses.
+    if line[-1] ==# ')'
+      path = matchstr(path, '\m^\%(.\{-} \)\?(\zs.\+$')
+    elseif line =~# '\m^at '
+      path = substitute(path, '\m^async \ze\%(/\|\.\.\?/\|file://\)', '', '')
+    endif
+    path = FramePath(path)
+  endif
+  var lnum = str2nr(parts[2])
+  var col = empty(parts[3]) ? 1 : str2nr(parts[3])
+  if empty(path) || lnum < 1 || lnum > 2147483647 || col < 1 || col > 2147483647
+    return {}
+  endif
+  return {path: path, lnum: lnum, col: col, utf16: !rust, text: line, type: rust ? 'E' : ''}
+enddef
+
+# C1 controls and UTF-8 encodings of surrogate code points can survive
+# Vim's ordinary control check and a round-trip through a list of numbers.
+def Plain(text: string): bool
+  if text =~# "\\m[[:cntrl:]\u0080-\u009f]"
+    return false
+  endif
+  var chars = str2list(text)
+  return list2str(chars) ==# text && max(chars) <= 0x10ffff
+    && (stridx(text, "\xed") < 0 || indexof(chars, (_, c) => c >= 0xd800 && c <= 0xdfff) < 0)
+enddef
+
+def FramePath(path: string): string
+  if path !~? '^file:'
+    return path =~# '\m^\a[[:alnum:]+.-]*://\|^node:' ? '' : path
+  endif
+  # Only local absolute file URLs. Reject encoded NUL before printf()
+  # can drop it, and decode UTF-8 bytes once without expanding '+'.
+  if path !~? '\m^file:///[^/]' || path =~? '\m[?#]\|%00\|%2f\|%\%(\x\x\)\@!'
+    return ''
+  endif
+  var decoded = substitute(strpart(path, strlen('file://')), '\m%\(\x\x\)',
+    (m) => printf('%c', str2nr(m[1], 16)), 'g')
+  return Plain(decoded) ? decoded : ''
+enddef
+
 # Terminal scrollback may contain SGR colours, shell prompts and unrelated
 # output. Never interpret cursor movement, hyperlinks or control sequences.
 def Diagnostic(raw: string): dict<any>
@@ -111,10 +170,18 @@ def Diagnostic(raw: string): dict<any>
   var text = substitute(raw, '\m^\%uFEFF\|\r$', '', 'g')
   text = substitute(text, '\m\e\[[0-9;:]*m', '', 'g')
   text = substitute(text, '\t', ' ', 'g')
-  if text =~# '[[:cntrl:]]' || list2str(str2list(text)) !=# text
+  if !Plain(text)
     return {}
   endif
   text = trim(text)
+  if text =~? '^file://'
+    return StackFrame(text, false)
+  elseif text =~# '\m^\%(thread\|at\|❯\)\s'
+    var item = StackFrame(text, text =~# '^thread ')
+    if !empty(item)
+      return item
+    endif
+  endif
   var frame = matchlist(text, '\m^File "\(.\+\)", line \(\d\+\)\%(, .*\)\?$')
   if empty(frame)
     return Parse(text)

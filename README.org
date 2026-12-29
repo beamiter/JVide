@@ -102,14 +102,23 @@ jvide --here README.org
 | 报错来源 | 导入 quickfix | 导入当前窗口的位置列表 |
 |-
 | 当前用 F8 隐藏的内嵌 shell | =Space vq= | =Space vQ= |
+| 名为 @build 的隐藏内嵌 shell | =:JVideDiagnostics @build= | =:JVideDiagnostics! @build= |
 | 系统剪贴板，需要 SimpleClipboard | =Space vD= | =:JVideDiagnostics! += |
 | Vim 无名寄存器 | =:JVideDiagnostics @= | =:JVideDiagnostics! @= |
 | 已保存的日志 | =:JVideDiagnostics build.log= | =:JVideDiagnostics! build.log= |
 
+同时运行构建和测试时，可以在 F8 隐藏构建进程后用 =:SimpleTerminalAlias @build=
+给它命名。输入 =:JVideDiagnostics @= 后按 Tab 补全当前项目的会话。
+也可按 =Space vT h= 选中在当前项目内启动的隐藏会话，再按 =Ctrl-V= 导入 quickfix 或
+=Ctrl-X= 导入当前位置列表。导入不切换会话，F8 仍会回到之前的进程。
+再次读取同一会话，若报错列表未变，会保留当前选中项和列表历史。
+要读取同名日志文件，用 =:JVideDiagnostics ./@build=。
+
 位置列表用 =:lfirst=、=]l= 和 =[l= 跳转。导入只读取这次指定的来源，不向
-shell 发送文本。支持 =文件:行[:列]=、Rust 的 =-->=、TypeScript 的
-=文件(行,列):=、Pyright 和 Python 回溯。完全相同的报错只列一次，同一位置
-的不同消息都会保留。TypeScript 和 Pyright 的 UTF-16 列会转换为 Vim 字节列。
+shell 发送文本。支持 =文件:行[:列]=、Rust 的 =-->= 和 panic、TypeScript 的
+=文件(行,列):=、Pyright、Python 回溯以及 Node、Jest 和 Vitest 的调用栈。
+完全相同的报错只列一次，同一位置的不同消息都会保留。JavaScript、TypeScript
+和 Pyright 的 UTF-16 列会转换为 Vim 字节列。
 
 日志文件名相对 Vim 当前目录。日志内的相对路径从项目根目录解析，内嵌终端
 则从启动目录解析，不跟踪之后的 =cd=。只收录项目内已有的普通文件，目录外
@@ -1737,7 +1746,8 @@ Wayland 新窗口第一次粘贴为空时，可先切回原窗口，再聚焦目
 按 =Space vT s= 在 Vim 中启动本地 shell，=F8= 隐藏。可以用
 =:SimpleTerminalAlias @build= 给它取名，再创建另一个会话。
 按 =Space vT h= 或点击文件栏「会话 2」，按别名或启动目录搜索，
-回车恢复选中的进程。也可用 =:SimpleTerminalLocal @build=。
+回车恢复选中的进程。只想查看报错时，在选择器里按 =Ctrl-V= 或 =Ctrl-X=。
+也可用 =:SimpleTerminalLocal @build= 直接筛选。
 只剩一个当前会话时，文件栏恢复显示「继续 F8」。
 
 *** v40 快速选择宿主、继续内嵌会话和恢复明暗跟随

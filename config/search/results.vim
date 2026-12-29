@@ -42,7 +42,7 @@ def g:VimrcResultsChanged()
   endif
 enddef
 
-def ShowResults(location: bool, window: number = 0)
+def g:VimrcShowResults(location: bool, window: number = 0)
   try
     if ListInfo(location, {winid: 0}, window).winid == 0
       if location && window > 0 && window != win_getid()
@@ -119,7 +119,7 @@ def g:VimrcPublishResults(target: bool, spec: dict<any>, owner: number = 0): boo
     g:VimrcWarn('无法创建结果列表')
     return false
   endif
-  ShowResults(target, owner)
+  g:VimrcShowResults(target, owner)
   return true
 enddef
 
@@ -165,7 +165,7 @@ def Back(location: bool): bool
   else
     execute 'silent :' .. parent.nr .. 'chistory'
   endif
-  ShowResults(parent.location, parent.window)
+  g:VimrcShowResults(parent.location, parent.window)
   return true
 enddef
 
@@ -271,7 +271,7 @@ def ChooseList(row: dict<any>, _mode: string)
     return
   endif
   execute 'silent :' .. info.nr .. (row.location ? 'lhistory' : 'chistory')
-  ShowResults(row.location)
+  g:VimrcShowResults(row.location)
 enddef
 
 def ListHistory(location: bool)

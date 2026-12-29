@@ -40,11 +40,26 @@ try
   SimpleTerminalHide
   SimpleTerminalAlias @first
   let s:second = simpleterminal#OpenLocal(s:two)
+  call assert_equal({}, simpleterminal#LocalOutput('@first'), 'terminal popup is still open')
   SimpleTerminalHide
   let s:snapshot = simpleterminal#HiddenLocals()
   call assert_equal([s:second, s:first], LocalBuffers())
   call assert_equal([v:true, v:false], map(copy(s:snapshot), {_, row -> row.current}))
   call assert_equal(s:one .. '/', s:snapshot[1].cwd)
+  let s:output = simpleterminal#LocalOutput('@first')
+  call assert_equal([s:first, '@first', s:one .. '/'], [s:output.bufnr, s:output.alias, s:output.cwd])
+  call assert_equal(s:second, simpleterminal#LocalOutput().bufnr)
+  call assert_equal('', simpleterminal#LocalOutput().alias)
+  let s:visit = s:snapshot[1].visit
+  call assert_equal(s:first, simpleterminal#LocalOutput('', s:first, s:visit).bufnr)
+  call assert_equal({}, simpleterminal#LocalOutput('', s:first))
+  call assert_equal({}, simpleterminal#LocalOutput('', 0, s:visit))
+  call assert_equal({}, simpleterminal#LocalOutput('', s:second, s:visit))
+  call assert_equal({}, simpleterminal#LocalOutput('@first', s:first, s:visit))
+  for s:bad in ['@', '@fir', '@FIRST', '@missing', 'first', string(s:first), ' @first']
+    call assert_equal({}, simpleterminal#LocalOutput(s:bad), 'reject selector ' .. s:bad)
+  endfor
+  call assert_equal(s:snapshot, simpleterminal#HiddenLocals(), 'reading output does not visit a shell')
   let s:snapshot[1].alias = '@changed'
   call assert_equal('@first', simpleterminal#HiddenLocals()[1].alias)
   call assert_false(simpleterminal#ResumeLocal(s:first))
@@ -53,18 +68,32 @@ try
   " Ordinary local and remote jobs are independent of the embedded list.
   SimpleTerminalNew!
   SimpleTerminalHide
+  SimpleTerminalAlias @plain
   let s:remote = simpleterminal#Run('')
   SimpleTerminalHide
+  SimpleTerminalAlias @remote
   let s:all = simpleterminal#State().sessions
   call assert_equal(4, len(s:all))
   call assert_equal(2, g:local_returns, 'only embedded shells announce a local return')
   call assert_true(s:all[-1].remote)
   call assert_equal(0, simpleterminal#HiddenLocal())
+  call assert_equal({}, simpleterminal#LocalOutput())
+  call assert_equal({}, simpleterminal#LocalOutput('@plain'))
+  call assert_equal({}, simpleterminal#LocalOutput('@remote'))
+  call assert_equal(s:first, simpleterminal#LocalOutput('@first').bufnr)
   call assert_equal([s:second, s:first], LocalBuffers())
   for s:job in s:all[2:]
     call assert_false(simpleterminal#ResumeLocal(s:job.bufnr, s:job.visit))
   endfor
+  call assert_true(simpleterminal#PickLocal())
+  call assert_notmatch('报错', g:picker.hint, 'standalone picker has no diagnostics provider')
+  let g:reads = []
+  function! JVideSessionDiagnostics(buf, visit, location) abort
+    let output = simpleterminal#LocalOutput('', a:buf, a:visit)
+    call add(g:reads, [output.bufnr, a:location])
+  endfunction
   call assert_true(simpleterminal#PickLocal('@first'))
+  call assert_match('\^V 报错 \^X 位置', g:picker.hint)
   call assert_equal('@first', g:picker.query)
   call assert_equal(v:false, g:picker.initial_preview)
   call assert_equal(2, len(g:picker.items))
@@ -76,11 +105,22 @@ try
   call assert_false(has_key(s:row, 'path'))
   call assert_match('启动目录', join(s:row.preview_lines))
 
+  " A read on an aliased or unnamed session leaves the current job alone.
+  call g:picker.Accept(s:row, 'vsplit')
+  call g:picker.Accept(g:picker.items[0], 'split')
+  call assert_equal([[s:first, v:false], [s:second, v:true]], g:reads)
+  call assert_equal(0, simpleterminal#State().popup)
+  call assert_equal(3, simpleterminal#State().current)
+  let g:reads = []
+
   " A resumed search cannot be accepted in another source or workspace.
   split
+  call g:picker.Accept(s:row, 'split')
   call g:picker.Accept(s:row, 'edit')
   close
   let g:simpleremote_workspace = {'id': 53}
+  call assert_equal({}, simpleterminal#LocalOutput('@first'))
+  call g:picker.Accept(s:row, 'vsplit')
   call g:picker.Accept(s:row, 'edit')
   unlet g:simpleremote_workspace
   call assert_equal(0, simpleterminal#State().popup)
@@ -91,16 +131,24 @@ try
   call assert_match('#' .. s:first, popup_getoptions(simpleterminal#State().popup).title)
   SimpleTerminalHide
   call assert_equal([s:first, s:second], LocalBuffers())
+  call assert_equal({}, simpleterminal#LocalOutput('', s:first, s:visit), 'stale snapshot')
+  call g:picker.Accept(s:row, 'split')
   call g:picker.Accept(s:row, 'edit')
   call assert_equal(0, simpleterminal#State().popup, 'visited since this search')
   call assert_true(simpleterminal#PickLocal())
   SimpleTerminalAlias @changed
+  call assert_equal({}, simpleterminal#LocalOutput('@first'), 'renamed shell')
+  call g:picker.Accept(g:picker.items[0], 'vsplit')
   call g:picker.Accept(g:picker.items[0], 'edit')
+  call assert_equal([], g:reads, 'stale selections cannot export output')
   call assert_equal(0, simpleterminal#State().popup, 'alias changed since search')
 
   " A split is already showing this terminal. Do not take it over.
   execute 'sbuffer ' .. s:first
   call assert_equal([s:second], LocalBuffers())
+  wincmd p
+  call assert_equal({}, simpleterminal#LocalOutput('@changed'), 'visible in a split')
+  wincmd p
   close
   call assert_true(simpleterminal#PickLocal())
   call job_stop(term_getjob(s:first), 'kill')
@@ -108,6 +156,7 @@ try
     if job_status(term_getjob(s:first)) !=# 'run' | break | endif
     sleep 10m
   endfor
+  call assert_equal({}, simpleterminal#LocalOutput('@changed'), 'exited shell')
   call g:picker.Accept(g:picker.items[0], 'edit')
   call assert_equal([s:second], LocalBuffers())
   call assert_equal(0, simpleterminal#State().popup, 'no fallback to a different job')

@@ -59,6 +59,61 @@ endfunction
         self.send(b":SimpleTerminalKill\r:call echoraw('killed:' .. v:errmsg .. '!')\r", b"killed:!")
         self.quit()
 
+    def test_read_named_shell_without_switching_the_current_shell(self):
+        for host in terminal_host.HOSTS:
+            with self.subTest(host=host):
+                self.launch(host, "let g:simpleterminal_shell = '/bin/sh'", VIMRC_SKIP_PLUGINS="0", local=r"""
+function! Sessions() abort
+  let snapshot = {'shells': simpleterminal#HiddenLocals(), 'source': [getline(1), &modified, col('.')]}
+  let snapshot.build = getcompletion('JVideDiagnostics! @b', 'cmdline')
+  let snapshot.watch = getcompletion('JVideDiagnostics @w', 'cmdline')
+  let snapshot.quickfix = map(getqflist(), {_, r -> [r.col, r.text]})
+  let snapshot.local = map(getloclist(0), {_, r -> [r.col, r.text]})
+  let snapshot.ids = [getqflist({'id': 0}).id, getloclist(0, {'id': 0}).id]
+  call writefile([json_encode(snapshot)], $HOME .. '/sessions')
+  call echoraw('[snapshot]')
+endfunction
+""")
+                home = self.log.parent
+                (home / "@build").write_text("src/text.txt:1:1: from disk\n")
+                (home / "other").mkdir()
+                (home / "other" / "pyproject.toml").touch()
+                (home / "other" / "note.txt").write_text("other\n")
+
+                def snapshot(keys):
+                    self.send(keys + b":call Sessions()\r", b"[snapshot]")
+                    return json.loads((home / "sessions").read_text())
+
+                self.send(b"A dirty\x1b vT\ts", "F8 隐藏".encode())
+                self.send(b"echo 'text.txt:1:3: warning: build'; echo first-'ready'\r", b"first-ready")
+                self.send(b"\x1b[19~:SimpleTerminalAlias @build\r vTs", "F8 隐藏".encode())
+                self.send(b"watch=$$; echo 'src/text.txt:1:4: error: watch'; echo second-'ready'\r", b"second-ready")
+                before = snapshot(b"\x1b[19~:SimpleTerminalAlias @watch\r:JVideDiagnostics\r:cclose\r")
+                self.assertEqual(before["quickfix"], [[4, "error: watch"]])
+                self.assertEqual((before["build"], before["watch"]), (["@build"], ["@watch"]))
+                self.assertEqual([s["alias"] for s in before["shells"]], ["@watch", "@build"])
+                named = snapshot(b":JVideDiagnostics! @build\r:lclose\r")
+                self.assertEqual(named["local"], [[3, "warning: build"]])
+                self.assertEqual(named["quickfix"], before["quickfix"])
+                self.assertEqual(named["shells"], before["shells"])
+                self.assertEqual(named["source"], before["source"])
+                self.assertEqual(snapshot(b":JVideDiagnostics @bu\r:JVideDiagnostics! @missing\r"), named)
+                selected = snapshot(b":JVideDiagnostics @build\r:cclose\r")
+                self.assertEqual(selected["quickfix"], named["local"])
+                other = snapshot(b":edit other/note.txt\r:JVideDiagnostics @watch\r")
+                self.assertEqual(other["watch"], [])
+                self.assertEqual(other["ids"], selected["ids"])
+                disk = snapshot(b":buffer 1\r:JVideDiagnostics ./@build\r:cclose\r")
+                self.assertEqual(disk["quickfix"], [[1, "from disk"]])
+                self.assertEqual(disk["shells"], before["shells"])
+                self.send(b"\x1b[19~", "F8 隐藏".encode())
+                self.send(b'test "$watch" = "$$" && echo same-\'watch\'\r', b"same-watch")
+                self.send(b"\x1b[19~:SimpleTerminalKill\r:SimpleTerminalKill\r:call echoraw('ok:' .. v:errmsg .. '!')\r",
+                          b"ok:!")
+                self.quit()
+                self.assertEqual(self.source.read_text(), "initial\n")
+                self.doCleanups()
+
     def test_actions_follow_the_current_shell_and_keep_personal_keys(self):
         self.launch("ember", r"""
 let g:simpleterminal_shell = '/bin/sh'

@@ -332,23 +332,15 @@ enddef
 # keeps ordinary compiler diagnostics and pytest short tracebacks intact.
 export def Location(text: string, spec: dict<any>): string
   var line = trim(text)
-  if spec.runner ==# 'cargo'
-    var panic = matchlist(line, '\m^thread .\{-} panicked at \(.\+\):\(\d\+\):\(\d\+\):\?$')
-    if !empty(panic)
-      return printf('%s:%s:%s: %s', panic[1], panic[2], panic[3], line)
+  if index(['cargo', 'nextest', 'vitest', 'jest'], spec.runner) >= 0
+    var frame = Results.StackFrame(line, spec.runner ==# 'cargo' || spec.runner ==# 'nextest')
+    if !empty(frame)
+      return printf('%s:%d:%d%s%s', frame.path, frame.lnum, frame.col, frame.utf16 ? ' - ' : ': ', line)
     endif
   elseif spec.runner ==# 'go' && !empty(spec.relative)
     # go test prints paths relative to the package, not the working directory.
     if line =~# '\m^[^/]\+\.go:\d\+:'
       return fnamemodify(spec.relative, ':h') .. '/' .. line
-    endif
-  elseif spec.runner ==# 'vitest' || spec.runner ==# 'jest'
-    var stack = matchlist(line, '\m^\%(at \|❯ \)\(.\{-}\):\(\d\+\):\(\d\+\))\?$')
-    if !empty(stack)
-      # Only strip a function label when the location is parenthesized.
-      # A bare Vitest frame may start with a filename containing spaces.
-      var path = line[-1] !=# ')' ? stack[1] : substitute(stack[1], '\m^.\{-} (', '', '')
-      return printf('%s:%s:%s - %s', path, stack[2], stack[3], line)
     endif
   endif
   return text

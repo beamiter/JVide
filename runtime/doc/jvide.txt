@@ -149,13 +149,21 @@ to see which launch mode will be used.
                         the destination directory already exists.
 
                                                        *:JVideDiagnostics*
-:JVideDiagnostics[!] [file|@|+]
-                        Import terminal diagnostics to a new |quickfix|
+:JVideDiagnostics[!] [file|@alias|@|+]
+                        Import terminal diagnostics to a |quickfix|
                         list or, with !, a |location-list|. Focus stays
                         in the source window. Use :cfirst, ]q and [q or
                         :lfirst, ]l and [l to visit results.
                         With no argument, read the current embedded shell
                         after hiding it with F8 (Space vq or Space vQ).
+                        Give a shell a name with :SimpleTerminalAlias @build
+                        and read it with :JVideDiagnostics @build. Tab after
+                        @ completes names from this project. Use ./@build
+                        to read a file with that name. In |:SimpleTerminalLocal|
+                        press CTRL-V for quickfix or CTRL-X for locations.
+                        Reading a shell leaves the F8 target unchanged.
+                        If its results still match the current list, Vim
+                        reopens it and keeps the selected entry.
                         For errors from another window use + (Space vD)
                         to read the system clipboard via SimpleClipboard,
                         @ for the unnamed register, or a saved log file.
@@ -164,8 +172,11 @@ to see which launch mode will be used.
                         Use Space vA and search for "terminal errors" or
                         "embedded shell" to find these actions.
 
-Use file:line[:column], Rust arrows, TypeScript, Pyright or Python stack
-frames. Only existing files inside the source project are eligible.
+Use file:line[:column], Rust arrows and panics, TypeScript, Pyright,
+Python tracebacks or Node, Jest and Vitest stack frames. Local file:///
+URLs in JavaScript stacks are decoded. JavaScript, TypeScript and Pyright
+UTF-16 columns are converted to byte offsets. Only existing files inside
+the source project are eligible.
 Relative names use the project root or the embedded shell's launch
 directory, even after a later cd. The log file itself is relative to Vim's
 working directory. Identical diagnostics are merged. No matches leave

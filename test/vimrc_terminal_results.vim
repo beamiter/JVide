@@ -1,6 +1,7 @@
 vim9script
 
 import '../config/tasks/task_results.vim' as Results
+import '../config/tasks/test_runs.vim' as Tests
 
 set nomore hidden
 const DIR = tempname()
@@ -33,7 +34,7 @@ const INITIAL_REG = getreginfo('"')
 # A log outside the project still refers to paths inside the current project.
 # Strip SGR and CRLF, keep different diagnostics at the same location, and
 # use the unsaved source for UTF-16 columns.
-const LOG = 'build 输出.log'
+const LOG = 'build 输出 #%|.log'
 const IMPORT = 'JVideDiagnostics ' .. fnameescape(LOG)
 const WARNING = 'src/main.ts:2:3: warning: check | let g:injected = 1'
 const PYTHON = 'File "src/main.ts:10", line 2, in run'
@@ -53,6 +54,8 @@ writefile([
   'File "src/main.ts", line 0',
   'File "src/main.ts", line 2147483648',
 ], LOG)
+assert_equal([fnameescape(LOG)], getcompletion('JVideDiagnostics bui', 'cmdline'))
+assert_equal([fnameescape(LOG)], getcompletion('JVideDiagnostics! build\ 输', 'cmdline'))
 execute IMPORT
 const ROWS = getqflist()
 assert_equal([
@@ -75,6 +78,59 @@ const RELATIVE = Results.Diagnostics(ROOT, ROOT .. '/src', [
   '../../work #中文-other/bad.py:1: escaped', '../link/bad.py:1: escaped',
 ])
 assert_equal([ROOT .. '/shared.py', MAIN], mapnew(RELATIVE, (_, row) => row.filename))
+
+# Rust and JS runner frames often come from a shell below the project.
+# V8 uses UTF-16 units, including for a bare path with no function name.
+const RUST = ROOT .. '/src/单价 test.rs'
+const JS = ROOT .. '/src/单价 (test)+.ts'
+const URI = 'file://' .. DIR .. '/work%20%23%E4%B8%AD%E6%96%87/src/'
+const URL = URI .. '%E5%8D%95%E4%BB%B7%20(test)+.ts'
+const PANIC = "thread 'tests::price' (312) panicked at 单价 test.rs:2:4:"
+const OLD = "thread 'main' panicked at 'unexpected price', 单价 test.rs:1:2"
+const VITEST = '❯ 单价 (test)+.ts:1:4'
+const JEST = 'at Object.toBe (' .. JS .. ':1:4)'
+const NODE = 'at async ' .. URL .. ':1:4'
+writefile(['price', 'cost'], RUST)
+writefile(['文🙂x'], JS)
+const FRAMES = Results.Diagnostics(ROOT, ROOT .. '/src', [
+  "  \e[31m" .. PANIC .. "\e[0m\r", PANIC, OLD,
+  VITEST, JEST, NODE, 'at run (' .. URL .. ':1:3)',
+  'at main.ts:1:4', 'at main.ts:10:2:3', URL .. ':1:4', URI .. 'main.ts%3A10:2',
+  URI .. 'main.ts:10:2:3',
+])
+assert_equal([
+  [RUST, 2, 4, 'E', PANIC],
+  [RUST, 1, 2, 'E', OLD],
+  [JS, 1, 8, '', VITEST],
+  [JS, 1, 8, '', JEST],
+  [JS, 1, 8, '', NODE],
+  [JS, 1, 1, '', 'at run (' .. URL .. ':1:3)'],
+  [MAIN, 1, 8, '', 'at main.ts:1:4'],
+  [FRAME, 2, 3, '', 'at main.ts:10:2:3'],
+  [JS, 1, 8, '', URL .. ':1:4'],
+  [FRAME, 2, 1, '', URI .. 'main.ts%3A10:2'],
+  [FRAME, 2, 3, '', URI .. 'main.ts:10:2:3'],
+], mapnew(FRAMES, (_, row) => [row.filename, row.lnum, row.col, row.type, row.text]))
+const FAILURES = Tests.Failures({id: 28, root: ROOT, phase: 'failed', lines: [NODE, JEST],
+  test: {runner: 'jest'}})
+assert_equal([{filename: JS, lnum: 1, col: 8, type: 'E', text: NODE,
+  user_data: {task_id: 28, log_line: 2}}], FAILURES)
+assert_false(bufloaded(JS))
+assert_false(bufloaded(RUST))
+assert_equal([], Results.Diagnostics(ROOT, ROOT, [
+  'at run (link/bad.py:1:1)', 'at ' .. URI .. '../link/bad.py:1:1',
+  '❯ ' .. OTHER .. '/bad.py:1:1', "thread 'main' panicked at link/bad.py:1:2:",
+  'at ' .. substitute(URL, '^file://', 'file://remote', '') .. ':1:4',
+  'at ' .. URI .. 'main%00.ts:1:4', 'at ' .. URI .. 'main.ts?version:1:4',
+  'at ' .. URI .. 'main.ts#x:1:4', 'at ' .. URI .. 'main.ts%:1:4',
+  'at ' .. URI .. 'main%2fts:1:4', 'at ' .. URI .. 'main%1b.ts:1:4',
+  'at ' .. URI .. '%ff.ts:1:4', 'at src/main.ts:0:2', '❯ src/main.ts:1:0',
+  'at src/main.ts:1:4)', 'at ' .. URI .. 'main%252ets:1:4',
+  URI .. 'main%00.ts:1:4', URI .. '%2e%2e/link/bad.py:1:2',
+  'at src/main.ts:2147483648:1', 'at src/main.ts:1:2147483648',
+  "src/main.ts:1:4: \u009bC1", "src/main.ts:1:4: \xed\xa0\x80",
+  "src/main.ts:1:4: \xf4\x90\x80\x80",
+]))
 
 const QF = getqflist(META)
 setreg('"', ["\ufeff--> src/main.ts:2:3\r", 'src/main.ts:1:4 - warning: live'], 'V')

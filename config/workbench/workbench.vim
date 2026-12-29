@@ -1145,6 +1145,9 @@ def EditorReport(native: bool): list<string>
     endif
     if g:VimrcHasLocalSessions()
       add(rows, 'Hidden embedded shells: Space vT h  ·  :SimpleTerminalLocal')
+      if exists('*g:JVideSessionDiagnostics')
+        add(rows, 'Selected shell  ·  Ctrl-V (quickfix) / Ctrl-X (locations)  ·  :JVideDiagnostics @alias')
+      endif
     endif
     if g:VimrcLocalTerminal() && g:VimrcLocalProjectSource(false) && exists(':JVideDiagnostics') == 2
       if has('terminal') && exists(':SimpleTerminalNew') == 2

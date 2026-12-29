@@ -144,6 +144,10 @@ Requires Vim 9.1 with |+terminal| and |+popupwin|.
                 there is room. Long paths can be clipped in narrow previews.
 
                 Enter restores the selected running shell in job mode.
+                With |:JVideDiagnostics|, CTRL-V imports errors into
+                quickfix and CTRL-X into the source window's location
+                list. Both leave the current F8 target unchanged. The
+                shell must have started inside the source project.
                 Escape leaves all sessions hidden. If the selected shell
                 exits, changes alias or is reopened while the results are
                 saved, start a fresh search from the source window. The

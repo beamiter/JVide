@@ -590,12 +590,16 @@ def IsHiddenLocal(session: dict<any>): bool
     && empty(win_findbuf(session.bufnr))
 enddef
 
-export def HiddenLocal(): number
-  if s_current < 0 || s_current >= len(s_sessions) || TerminalPopup()
-    return 0
+def HiddenSession(index: number): dict<any>
+  if index < 0 || index >= len(s_sessions) || TerminalPopup()
+    return {}
   endif
-  var session = s_sessions[s_current]
-  return IsHiddenLocal(session) ? session.bufnr : 0
+  var session = s_sessions[index]
+  return IsHiddenLocal(session) ? session : {}
+enddef
+
+export def HiddenLocal(): number
+  return get(HiddenSession(s_current), 'bufnr', 0)
 enddef
 
 export def HiddenLocals(): list<dict<any>>
@@ -639,15 +643,20 @@ export def ResumeLocal(buf: number, visit: number = -1): bool
 enddef
 
 def LocalContext(): dict<any>
-  return {win: win_getid(), buf: bufnr(), path: expand('%:p'), cwd: getcwd()}
+  return {win: win_getid(), buf: bufnr(), path: expand('%:p'), cwd: getcwd(),
+    diagnostics: exists('*g:JVideSessionDiagnostics')}
 enddef
 
-def PickLocalSession(source: dict<any>, row: dict<any>, _openmode: string)
+def PickLocalSession(source: dict<any>, row: dict<any>, openmode: string)
   # Finder restores the source window before Accept, possibly running
   # BufEnter hooks. A resumed search can also belong to another file.
-  var index = IndexOfBuffer(row.terminal)
-  if index < 0 || source !=# LocalContext() || get(s_sessions[index], 'alias', '') !=# row.alias
-      || !ResumeLocal(row.terminal, row.visit)
+  var session = HiddenSession(IndexOfBuffer(row.terminal))
+  if empty(session) || source !=# LocalContext() || !LocalSource()
+      || get(session, 'alias', '') !=# row.alias || session.visit != row.visit
+    Warn('内嵌终端或来源窗口已变化，请重新选择')
+  elseif source.diagnostics && (openmode ==# 'vsplit' || openmode ==# 'split')
+    g:JVideSessionDiagnostics(row.terminal, row.visit, openmode ==# 'split')
+  elseif !ResumeLocal(row.terminal, row.visit)
     Warn('内嵌终端或来源窗口已变化，请重新选择')
   endif
 enddef
@@ -703,9 +712,11 @@ export def PickLocal(query: string = ''): bool
     Warn('没有可恢复的内嵌终端')
     return false
   endif
+  var source = LocalContext()
+  var extra = source.diagnostics ? ' ^V 报错 ^X 位置' : ''
   simplefinder#Pick({title: '内嵌终端 · 启动目录', query: query, items: rows,
     exact_key: 'keys', initial_preview: false,
-    hint: '⏎ 恢复  ^f 搜索  ^e 预览  Esc 取消', Accept: function(PickLocalSession, [LocalContext()])})
+    hint: '⏎ 恢复' .. extra .. '  ^f 搜索  ^e 预览  Esc 取消', Accept: function(PickLocalSession, [source])})
   return true
 enddef
 
@@ -1180,18 +1191,24 @@ def OutputLines(buf: number, limit: number = 0): list<string>
   return lines
 enddef
 
-# Only inspect the current, hidden embedded shell on explicit request.
-# Never prune an exited shell and accidentally read its neighbour.
-export def LocalOutput(): dict<any>
-  var buf = HiddenLocal()
-  if !buf || !LocalSource()
+# Read the current shell, an exact @alias or a picker snapshot without
+# selecting it, changing visit order or pruning a live neighbour into place.
+export def LocalOutput(alias: string = '', buf: number = 0, visit: number = -1): dict<any>
+  if !LocalSource() || (!empty(alias) && !AliasSelector(alias))
     return {}
   endif
-  var session = s_sessions[s_current]
-  if session.detached || !isdirectory(session.launch_dir) || !SessionAlive(session)
+  var snapshot = buf != 0 || visit != -1
+  if snapshot && (!empty(alias) || buf <= 0 || visit <= 0)
     return {}
   endif
-  return {bufnr: buf, cwd: session.launch_dir, lines: OutputLines(buf, 2000)}
+  var index = snapshot ? IndexOfBuffer(buf) : empty(alias) ? s_current : FindSession(alias)
+  var session = HiddenSession(index)
+  if empty(session) || (snapshot && session.visit != visit) || session.detached
+      || !isdirectory(session.launch_dir) || !SessionAlive(session)
+    return {}
+  endif
+  return {bufnr: session.bufnr, alias: get(session, 'alias', ''),
+    cwd: session.launch_dir, lines: OutputLines(session.bufnr, 2000)}
 enddef
 
 # Do not prune first: that could silently select a different terminal.
