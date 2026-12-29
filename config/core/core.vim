@@ -15,12 +15,15 @@ endif
 # A startup scroll region ending at the old bottom row can leave file text
 # behind the tabline and split separators. Defer this optimization for the
 # first layout, then give Vim its normal scroll-region capability back.
-if !v:vim_did_enter && g:VimrcNativeIde() && index(['Forge', 'Anvil'], g:VimrcTerminalHost()) >= 0
-    && !empty(&t_cs)
+if !v:vim_did_enter && index(['Forge', 'Anvil'], g:VimrcTerminalHost()) >= 0
+    && (g:VimrcNativeIde() || g:VimrcLocalTerminal()) && !empty(&t_cs)
   var startup_scroll_region = &t_cs
   &t_cs = ''
+  # OptionSet is suppressed during startup. Preserve even an explicit
+  # 'set t_cs=' from a later user script.
+  var deferred_region = execute('verbose set t_cs?')
   def RestoreScrollRegion()
-    if empty(&t_cs)
+    if empty(&t_cs) && execute('verbose set t_cs?') ==# deferred_region
       &t_cs = startup_scroll_region
     endif
   enddef

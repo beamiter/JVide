@@ -44,7 +44,7 @@ def read_until(master, marker=None):
 
 
 class TerminalCursor(unittest.TestCase):
-    def launch(self, host, before="", steps=(), *, columns=80, **overrides):
+    def launch(self, host, before="", steps=(), *, columns=80, local="", **overrides):
         with tempfile.TemporaryDirectory(prefix="jvide-cursor-") as directory:
             home = Path(directory)
             env = dict(PATH=os.environ["PATH"], HOME=directory, LANG="C.UTF-8",
@@ -52,6 +52,8 @@ class TerminalCursor(unittest.TestCase):
                        VIMRC_SKIP_UPDATE_CHECK="1")
             env.update(overrides)
             (home / ".vimrc.before").write_text(f"{before}\nlet g:initial = {CAPS}\n")
+            if local:
+                (home / ".vimrc.local").write_text(local)
             snapshot = f"call writefile([json_encode([g:initial, {CAPS}])], 'caps.json')"
             # A bare PTY never answers Vim's position, version or color
             # probes. Avoid pending replies during :! and :qa!, keeping the
@@ -85,6 +87,46 @@ class TerminalCursor(unittest.TestCase):
                     os.close(slave)
             original, configured = json.loads((home / "caps.json").read_text())
             return original, configured, output
+
+    def scroll_region(self, host, before="", local="", **env):
+        # Sample after core settings, then after JVide's VimEnter handler.
+        before += "\nlet g:original_region = &t_cs"
+        local = f"""let g:first_grid = &t_cs
+{local}
+autocmd VimEnter * ++once call echoraw('[region:' .. json_encode([g:original_region, g:first_grid, &t_cs]) .. ':end]')
+"""
+        _, _, data = self.launch(host, before, [(b"", b":end]")], local=local, **env)
+        startup, report = data.split(b"[region:", 1)
+        return json.loads(report.split(b":end]", 1)[0]), startup
+
+    def test_defer_scroll_region_only_in_local_anvil_and_forge(self):
+        for host in ("Anvil", "forge-kitty"):
+            with self.subTest(host=host):
+                (original, first, entered), startup = self.scroll_region(host)
+                self.assertTrue(original)
+                self.assertEqual((first, entered), ("", original))
+                # The pane can grow after Vim reads this PTY's initial 24 rows.
+                self.assertNotIn(b"\x1b[1;24r", startup)
+        for host, env in [("ember", {}), ("FROST", {}), ("aether-kitty", {}), ("other", {}),
+                          ("anvil", {"SSH_TTY": "tty"}), ("forge", {"TMUX": "tmux"}),
+                          ("anvil", {"STY": "screen"}), ("forge", {"VIM_TERMINAL": "1"}),
+                          ("anvil", {"NVIM": "nvim"}), ("forge", {"ZELLIJ": "1"})]:
+            with self.subTest(host=host, env=env):
+                (original, first, entered), _ = self.scroll_region(host, **env)
+                self.assertTrue(original)
+                self.assertEqual((first, entered), (original, original))
+
+    def test_scroll_region_respects_personal_settings(self):
+        regions, _ = self.scroll_region("forge", before="set t_cs=")
+        self.assertEqual(regions, ["", "", ""])
+        # The user can explicitly disable it while JVide has it suspended.
+        (original, first, entered), _ = self.scroll_region("forge", local="set t_cs=")
+        self.assertTrue(original)
+        self.assertEqual((first, entered), ("", ""))
+        custom = r'let &t_cs = "\e[%i%p1%02d;%p2%02dr"'
+        (original, first, entered), _ = self.scroll_region("anvil", local=custom)
+        self.assertNotEqual(original, entered)
+        self.assertEqual((first, entered), ("", "\x1b[%i%p1%02d;%p2%02dr"))
 
     def test_cursor_in_each_shell_and_restore_on_exit(self):
         steps = [(b"", BLOCK), (b"i", BAR), (b"\x1b", BLOCK), (b"R", UNDERLINE), (b"\x1b", BLOCK)]
