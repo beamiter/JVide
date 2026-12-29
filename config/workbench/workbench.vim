@@ -246,6 +246,13 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return g:VimrcCanPickTerminal()
   elseif scope ==# 'host-location'
     return g:VimrcCanCopyLocation()
+  elseif scope ==# 'host-directory'
+    return g:VimrcCanCopyDirectory()
+  elseif scope ==# 'host-output'
+    return g:VimrcCanResumeTerminal() && exists('*simpleterminal#HiddenLocal')
+      && simpleterminal#HiddenLocal() > 0
+  elseif scope ==# 'host-clipboard'
+    return g:VimrcCanResumeTerminal() && exists(':SimpleCopyPaste') == 2
   elseif scope ==# 'host-sessions'
     return g:VimrcHasLocalSessions()
   elseif scope ==# 'keys'
@@ -1133,8 +1140,20 @@ def EditorReport(native: bool): list<string>
     if g:VimrcCanCopyLocation()
       add(rows, 'Copy command for current location: Space vT y  ·  :JVideCopyLocation')
     endif
+    if g:VimrcCanCopyDirectory()
+      add(rows, 'Copy cd command: Space vT d  ·  :JVideCopyDirectory[!]')
+    endif
     if g:VimrcHasLocalSessions()
       add(rows, 'Hidden embedded shells: Space vT h  ·  :SimpleTerminalLocal')
+    endif
+    if g:VimrcLocalTerminal() && g:VimrcLocalProjectSource(false) && exists(':JVideDiagnostics') == 2
+      if has('terminal') && exists(':SimpleTerminalNew') == 2
+        add(rows, 'Shell errors after F8: Space vq (quickfix) / vQ (location list)  ·  :JVideDiagnostics[!]')
+      endif
+      if exists(':SimpleCopyPaste') == 2
+        add(rows, 'Clipboard errors: Space vD  ·  :JVideDiagnostics +')
+      endif
+      add(rows, 'Other sources: :JVideDiagnostics @ (unnamed register)  ·  :JVideDiagnostics build.log')
     endif
     return rows
   endif

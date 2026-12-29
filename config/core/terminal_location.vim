@@ -2,23 +2,35 @@ vim9script
 
 # Shared by the editor and read-only previews. Check the name and target
 # again at copy time. A file may have been replaced by a link meanwhile.
-export def Readable(path: string): bool
-  if !g:VimrcTerminalPath(path) || !filereadable(path)
-    return false
+export def PublicTarget(path: string): string
+  if !g:VimrcTerminalPath(path)
+    return ''
   endif
   try
     var target = resolve(path)
-    return getftype(target) ==# 'file' && (path ==# target || g:VimrcTerminalPath(target))
+    return path ==# target || g:VimrcTerminalPath(target) ? target : ''
   catch
-    return false
+    return ''
   endtry
 enddef
 
-# A POSIX shell must receive a single literal file argument, even if Vim's
-# 'shell' is set to csh or fish. Neither form runs a command or opens a file.
+export def Readable(path: string): bool
+  var target = PublicTarget(path)
+  return !empty(target) && filereadable(path) && getftype(target) ==# 'file'
+enddef
+
+# Use POSIX quoting even if Vim's 'shell' is set to csh or fish.
+def Quoted(path: string): string
+  return "'" .. join(split(path, "'", true), "'\"'\"'") .. "'"
+enddef
+
+export def CopyDirectory(path: string): string
+  return CopyText('cd ' .. Quoted(path))
+enddef
+
 export def Copy(path: string, row: number, column: number, command: bool): string
   var point = printf('%d:%d', row, column)
-  var value = command ? printf("jvide --tui --at %s -- '%s'", point, join(split(path, "'", true), "'\"'\"'"))
+  var value = command ? printf('jvide --tui --at %s -- %s', point, Quoted(path))
     : path .. ':' .. point
   return CopyText(value)
 enddef

@@ -102,27 +102,70 @@ def ExportColumn(item: dict<any>, path: string, cache: dict<any>): number
   return col
 enddef
 
-export def Collect(task: dict<any>): list<dict<any>>
+# Terminal scrollback may contain SGR colours, shell prompts and unrelated
+# output. Never interpret cursor movement, hyperlinks or control sequences.
+def Diagnostic(raw: string): dict<any>
+  if strlen(raw) > 8192
+    return {}
+  endif
+  var text = substitute(raw, '\m^\%uFEFF\|\r$', '', 'g')
+  text = substitute(text, '\m\e\[[0-9;:]*m', '', 'g')
+  text = substitute(text, '\t', ' ', 'g')
+  if text =~# '[[:cntrl:]]' || list2str(str2list(text)) !=# text
+    return {}
+  endif
+  text = trim(text)
+  var frame = matchlist(text, '\m^File "\(.\+\)", line \(\d\+\)\%(, .*\)\?$')
+  if empty(frame)
+    return Parse(text)
+  endif
+  # Never turn a literal traceback path ending in :digits into another
+  # file's line number by re-parsing it as colon-delimited tool output.
+  var lnum = str2nr(frame[2])
+  return lnum > 0 && lnum <= 2147483647
+    ? {path: frame[1], lnum: lnum, col: 1, utf16: false, text: text, type: ''} : {}
+enddef
+
+export def Collect(task: dict<any>, cwd: string = ''): list<dict<any>>
   var rows: list<dict<any>> = []
   var paths: dict<string> = {}
   var cache: dict<any> = {files: {}, columns: {}, budget: 8388608, scan: 8388608}
   var index = 0
   for raw in task.lines
     index += 1
-    var item = Parse(raw)
+    var item = empty(cwd) ? Parse(raw) : Diagnostic(raw)
     if empty(item)
       continue
     endif
     if !has_key(paths, item.path)
-      paths[item.path] = File(task.root, item.path)
+      var name = !empty(cwd) && item.path[0] !=# '/' ? cwd .. '/' .. item.path : item.path
+      paths[item.path] = File(task.root, name)
     endif
     var path = paths[item.path]
     if empty(path)
       continue
     endif
     var col = ExportColumn(item, path, cache)
-    add(rows, {filename: path, lnum: item.lnum, col: col, text: item.text,
-      type: item.type, user_data: {task_id: task.id, log_line: index + 1}})
+    var row: dict<any> = {filename: path, lnum: item.lnum, col: col, text: item.text, type: item.type}
+    if empty(cwd)
+      row.user_data = {task_id: task.id, log_line: index + 1}
+    endif
+    add(rows, row)
+  endfor
+  return rows
+enddef
+
+export def Diagnostics(root: string, cwd: string, lines: list<string>): list<dict<any>>
+  var seen: dict<bool> = {}
+  var rows: list<dict<any>> = []
+  for row in Collect({root: root, lines: lines}, cwd)
+    # Watch mode often emits the same message again. Retain multiple
+    # distinct problems at one address, in the order the tool printed them.
+    var key = string(row)
+    if !has_key(seen, key)
+      seen[key] = true
+      add(rows, row)
+    endif
   endfor
   return rows
 enddef

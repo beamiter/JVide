@@ -136,7 +136,42 @@ to see which launch mode will be used.
                         |:SimpleTerminalLocal| and |:SimpleTerminalToggle|.
                         Press y for |:JVideCopyLocation|, then choose a
                         host without leaving the picker.
-                        F1 shows help. Esc cancels the picker.
+                        Press d for |:JVideCopyDirectory| at the directory
+                        shown in the picker. F1 shows help. Esc cancels.
+
+                                                    *:JVideCopyDirectory*
+:JVideCopyDirectory[!]  Copy a POSIX cd command for the project root or,
+                        with !, the current file's directory. Space vT d
+                        uses the picker directory. Press Tab to change it.
+                        Review and paste in an existing shell. No command
+                        runs automatically. The same privacy checks as
+                        |:JVideCopyLocation| apply. A new file is fine if
+                        the destination directory already exists.
+
+                                                       *:JVideDiagnostics*
+:JVideDiagnostics[!] [file|@|+]
+                        Import terminal diagnostics to a new |quickfix|
+                        list or, with !, a |location-list|. Focus stays
+                        in the source window. Use :cfirst, ]q and [q or
+                        :lfirst, ]l and [l to visit results.
+                        With no argument, read the current embedded shell
+                        after hiding it with F8 (Space vq or Space vQ).
+                        For errors from another window use + (Space vD)
+                        to read the system clipboard via SimpleClipboard,
+                        @ for the unnamed register, or a saved log file.
+                        The clipboard shortcut and shell shortcuts require
+                        a direct local session in one of the five hosts.
+                        Use Space vA and search for "terminal errors" or
+                        "embedded shell" to find these actions.
+
+Use file:line[:column], Rust arrows, TypeScript, Pyright or Python stack
+frames. Only existing files inside the source project are eligible.
+Relative names use the project root or the embedded shell's launch
+directory, even after a later cd. The log file itself is relative to Vim's
+working directory. Identical diagnostics are merged. No matches leave
+the previous list intact. Reads are limited to 2 MiB and 2000 lines
+(the last 2000 screen rows for a running shell). Lines over 8192 bytes
+are ignored. For custom 'errorformat' use |:SimpleTerminalQuickfix|.
 
                                                      *:JVideCopyLocation*
 :JVideCopyLocation      Copy a command for a POSIX shell to open the
@@ -178,16 +213,18 @@ Without a valid local offer the default remains dark. Custom colorschemes
 can set their own background. See also :SpacemacsThemeToggle.
 
 Local shells offering JTERM_JVIDE_TUI=title-v1 can display the active
-filename and [+] for unsaved changes. On exit, Vim restores the shell
-title. Hidden paths, remote projections, special panels, common key files
-and unsafe labels fall back to JVide. Custom Vim title settings take
-precedence. This is display metadata only. No directory or command is
-inferred from a title. See :VimrcWorkbench for the current settings.
+filename and [+] for unsaved changes. A clean current file shows [*]
+when another eligible local file has unsaved changes. Only the current
+filename appears. On exit, Vim restores the shell title. Hidden paths,
+remote projections, special panels, common key files and unsafe labels
+fall back to JVide. Custom Vim title settings take precedence. This is
+display metadata only. No directory or command is inferred from a title.
+See :VimrcWorkbench for the current settings.
 
 An unmanaged local shell with this offer defaults to terminal Vim when
 there is no explicit route. In managed shells use --tui to bypass the
 native editor for one invocation. The offer is ignored across SSH and
-nested terminals. Set either option in ~/.vimrc.before and restart Vim.
+nested terminals. Set options in ~/.vimrc.before and restart Vim.
 
                                                   *g:jvide_terminal_theme*
     let g:jvide_terminal_theme = 0
@@ -197,6 +234,14 @@ nested terminals. Set either option in ~/.vimrc.before and restart Vim.
     let g:jvide_terminal_title = 0
         Disable filename updates. Set to 1 to opt in on an older known
         host with OSC 2 and window title save/restore support.
+                                            *g:jvide_terminal_title_others*
+    let g:jvide_terminal_title_others = 0
+        Hide [*] while keeping the current filename and [+] marker.
+
+On focus gain, Vim resume or return from an embedded shell, JVide checks
+visible, unmodified local files with 'autoread' in the current tab. The
+check runs in idle Normal mode without popups and preserves window focus.
+
                                                   *g:jvide_terminal_focus*
     let g:jvide_terminal_focus = 0
         Disable the missing focus termcodes fix for jterm-256color.

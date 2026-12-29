@@ -90,6 +90,35 @@ jvide --here README.org
 启动的交互式 shell 中，直接执行 =jvide 文件名= 会留在当前终端。要在其他
 环境中也强制用终端 Vim，使用 =--tui=。=--here= 则沿用 PATH 中 vim 的路由设置。
 
+*** 在普通终端里从报错回到源码
+
+在 Anvil、Forge、Ember、Frost 或 Aether 的本地 shell 中运行 =jvide --tui src/cart.py=。
+按 =Space vT s= 在项目根目录打开内嵌 shell，运行测试或构建。看到报错后按
+=F8= 隐藏终端，再按 =Space vq=。底部会打开 quickfix 列表，焦点留在源码。
+用 =:cfirst= 跳到第一条，=]q= / =[q= 逐条检查。再按 =F8= 可回到同一进程。
+如果报错来自另一个终端，直接复制输出，回到源码按 =Space vD=。
+也可以按 =Space vA= 搜索“终端报错”，或按 =Space vw= 查看可用入口。
+
+| 报错来源 | 导入 quickfix | 导入当前窗口的位置列表 |
+|-
+| 当前用 F8 隐藏的内嵌 shell | =Space vq= | =Space vQ= |
+| 系统剪贴板，需要 SimpleClipboard | =Space vD= | =:JVideDiagnostics! += |
+| Vim 无名寄存器 | =:JVideDiagnostics @= | =:JVideDiagnostics! @= |
+| 已保存的日志 | =:JVideDiagnostics build.log= | =:JVideDiagnostics! build.log= |
+
+位置列表用 =:lfirst=、=]l= 和 =[l= 跳转。导入只读取这次指定的来源，不向
+shell 发送文本。支持 =文件:行[:列]=、Rust 的 =-->=、TypeScript 的
+=文件(行,列):=、Pyright 和 Python 回溯。完全相同的报错只列一次，同一位置
+的不同消息都会保留。TypeScript 和 Pyright 的 UTF-16 列会转换为 Vim 字节列。
+
+日志文件名相对 Vim 当前目录。日志内的相对路径从项目根目录解析，内嵌终端
+则从启动目录解析，不跟踪之后的 =cd=。只收录项目内已有的普通文件，目录外
+的链接目标会被跳过。内嵌终端读取最近 2000 个屏幕行，长行折行可能影响识别。
+每次最多 2000 行、2 MiB，跳过超过 8192 字节的行。没有有效位置时保留原列表。
+需要自定义 ='errorformat'= 时，继续使用 =:SimpleTerminalQuickfix=。
+
+*** 传入多个文件和位置
+
 普通 shell 自动留在终端时，或显式使用 =--tui= 时，可一次传入多个文件。
 默认只开一个编辑窗。用 =:args= 查看列表，=:next=、=:previous= 和 =:3argument=
 切换。每个参数指定的行号和字节列只在首次访问该项时生效。文件名可以重复。
@@ -1700,6 +1729,11 @@ jvide --tui --at 4:5 -- '/home/me/购物车/cart.py'
 隐藏路径、常见密钥文件、加密缓冲区和远程投影不提供复制操作。
 Wayland 新窗口第一次粘贴为空时，可先切回原窗口，再聚焦目标窗口并重试。
 
+另一窗口已有运行中的 shell 时，可按 =Space vT d= 复制切到项目根目录的
+=cd= 命令，或先按 =Tab= 再按 =d= 复制文件目录的命令。也可用 =:JVideCopyDirectory=
+和 =:JVideCopyDirectory!=。在目标 POSIX shell 里粘贴并确认后才会切换目录。
+和复制定位一样，受保护的文件或目录无法复制。尚未保存的新文件也可以复制已有目录。
+
 按 =Space vT s= 在 Vim 中启动本地 shell，=F8= 隐藏。可以用
 =:SimpleTerminalAlias @build= 给它取名，再创建另一个会话。
 按 =Space vT h= 或点击文件栏「会话 2」，按别名或启动目录搜索，
@@ -1719,6 +1753,7 @@ Wayland 新窗口第一次粘贴为空时，可先切回原窗口，再聚焦目
 | 按 =Tab= 或点击标题里的目录名、路径或「切换」 | 在项目根目录和文件目录间切换，标题预览目标路径 |
 | =j= / =k=、方向键、滚轮、单击或数字 1–5 | 选中宿主，保留当前文件和光标 |
 | =a= / =f= / =e= | 按首字母循环选择。连续按 =f= 可在 Forge 和 Frost 间切换 |
+| =d= / =y= | 复制切换到面板所示目录的命令 / 复制定位当前文件的命令，保留面板选择 |
 | 按 =r= 或点击「刷新」 | 重新查找五个宿主的启动程序，保留所选宿主和目录 |
 | 回车、单击标题里的「新窗」或双击宿主 | 在选定目录新开所选宿主的普通 shell 窗口 |
 | 按 =s= 或单击「内嵌」 | 在当前 Vim 内新开一个本地 shell，使用面板中的目录 |
@@ -1795,13 +1830,17 @@ jvide src/cart.py:14:5
 #+end_src
 
 1. 编辑时，宿主标题会从 =JVide · cart.py= 变为 =JVide [+] · cart.py=。
-   保存或撤销到未修改状态后，标记消失。切换文件和分屏会更新标题。
+   当前文件已保存、其他本地文件仍有未保存修改时显示 =[*]=，只显示当前文件名。
+   所有修改都已保存或撤销时标记消失。要隐藏 =[*]=，可在 =~/.vimrc.before=
+   设置 ~let g:jvide_terminal_title_others = 0~。
    退出 Vim 后恢复原 shell 标题，宿主的手动命名和隐私设置仍优先。
 2. 在源码里按 =Space vt=，在同一宿主新开一个项目根目录的 shell 窗口。
    用 =:JVideTerminal! frost= 可改在 Frost 打开当前文件所在目录。
    宿主名可用 Tab 补全。这个操作只传目录，不写入文件，也不把选中文本送进 shell。
 3. 在新窗口里用外部工具修改文件，切回启用焦点上报的编辑窗时，
-   Vim 会依据 ='autoread'= 检查当前未修改文件。已编辑的内容保留在缓冲区。
+   JVide 会在普通模式空闲且没有弹窗时检查当前标签页各分屏中开启了 ='autoread'=
+   的未修改本地文件。恢复挂起的 Vim、按 =F8= 隐藏内嵌终端或关闭它也会触发检查。
+   已编辑的内容保留在缓冲区，焦点留在原分屏。
 4. 按 =Space vw= 查看标题和焦点状态。=jvide --doctor= 可在 shell 查看
    当前宿主、启动路由和实际可执行文件路径。
 

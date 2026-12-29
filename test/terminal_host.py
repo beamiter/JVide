@@ -110,11 +110,13 @@ command! JVideTerminal call echoraw('[personal-command]')
 nnoremap <Space>vt <Cmd>call echoraw('[personal-mapping]')<CR>
 command! JVideTerminals call echoraw('[personal-menu]')
 nnoremap <Space>vT <Cmd>call echoraw('[personal-picker]')<CR>
+command! JVideCopyDirectory call echoraw('[personal-copy-dir]')
 """)
         self.send(b":JVideReload\r:JVideTerminal\r", b"[personal-command]")
         self.send(b" vt", b"[personal-mapping]")
         self.send(b":JVideTerminals\r", b"[personal-menu]")
         self.send(b" vT", b"[personal-picker]")
+        self.send(b":JVideCopyDirectory\r", b"[personal-copy-dir]")
         self.quit()
         self.assertFalse(self.log.exists())
 
@@ -159,6 +161,57 @@ nnoremap <Space>vT <Cmd>call echoraw('[personal-picker]')<CR>
         self.assertEqual(argv[1:], ["--tui", "--at", "2:4", "--", str(path)])
         self.assertFalse((home / "BAD").exists())
         self.assertEqual(path.read_text(), "first\n中文\n")
+
+    def test_copy_directory_keeps_editor_in_place_and_quotes_for_posix_shell(self):
+        for host in HOSTS:
+            with self.subTest(host=host):
+                self.launch(host)
+                home = self.log.parent
+                folder = self.source.parent / "it's 中文; $(touch BAD)"
+                folder.mkdir()
+                # Directory handoff works before the first write of a new file.
+                self.send((':execute "edit " .. fnameescape(expand("%:p:h") .. "/' + folder.name
+                           + '/new.txt")\riunsaved\x1b vT4').encode(), "项目根目录".encode())
+                for command, target in ((b"d", self.project), (b" vT\td", folder),
+                                        (b":JVideCopyDirectory\r", self.project),
+                                        (b":JVideCopyDirectory!\r", folder)):
+                    self.send(command, "cd 命令已复制".encode())
+                    self.send(b"\x1b:call writefile([getreg('\"')], 'command') | "
+                              b"call echoraw('source=' .. getline(1) .. &modified .. (getcwd() ==# $HOME))\r",
+                              b"source=unsaved11")
+                    copied = (home / "command").read_text().removesuffix("\n")
+                    self.assertTrue(copied.startswith("cd '"))
+                    self.assertNotIn("\n", copied)
+                    run = subprocess.run(["/bin/sh", "-c", copied + " && pwd"], cwd=home,
+                                         check=True, timeout=5, capture_output=True, text=True)
+                    self.assertEqual(run.stdout, str(target) + "\n")
+                self.quit()
+                self.assertFalse(self.log.exists())
+                self.assertFalse((home / "BAD").exists())
+                self.assertFalse((folder / "new.txt").exists())
+                self.doCleanups()
+
+    def test_copy_directory_rechecks_root_and_privacy_without_overwriting_register(self):
+        self.launch("forge")
+        home = self.log.parent
+        self.send(b":call setreg('\"','safe')\r vT", "项目根目录".encode())
+        (self.source.parent / "pyproject.toml").touch()
+        self.send(b"d", "目标目录已变化".encode())
+        (home / ".private").mkdir()
+        (home / "alias").symlink_to(self.source.parent)
+        self.send(b"\x1b:edit alias/new.txt\r:JVideTerminals!\r", "文件目录".encode())
+        (home / "alias").unlink()
+        (home / "alias").symlink_to(".private")
+        # Depending on Vim's expansion of the parent symlink, the picker
+        # rejects a changed source or a sensitive destination.
+        self.send(b"d\x1b:call echoraw('kept=' .. getreg('\"'))\r", b"kept=safe")
+        self.send(b":JVideCopyDirectory!\r", "非敏感".encode())
+        self.send(b"\x1b:edit .env\r:JVideCopyDirectory!\r", "非敏感".encode())
+        self.send(b":buffer 1\r:let b:vimrc_remote_read = {'pending': 1}\r:JVideCopyDirectory\r",
+                  "非敏感".encode())
+        self.send(b":call echoraw('unchanged=' .. getreg('\"'))\r", b"unchanged=safe")
+        self.quit()
+        self.assertFalse(self.log.exists())
 
     def test_copy_location_rechecks_source_and_never_yanks_secrets(self):
         self.launch("forge")

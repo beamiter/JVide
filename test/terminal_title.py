@@ -12,13 +12,61 @@ SAVE, RESTORE = b"\x1b[22;2t", b"\x1b[23;2t"
 TITLE_EVENTS = re.compile(rb"\x1b(?:\[(?:22|23)[;\d]*t|\][012];[^\a\x1b]*(?:\a|\x1b\\))")
 
 
-def title(name="", modified=False):
-    text = "JVide" + (" [+]" if modified else "") + (" · " + name if name else "")
+def title(name="", modified=False, others=False):
+    mark = " [+]" if modified else " [*]" if others else ""
+    text = "JVide" + mark + (" · " + name if name else "")
     return b"\x1b]2;" + text.encode() + b"\x07"
 
 
 class TerminalTitle(unittest.TestCase):
     launch = tty.TerminalCursor.launch
+
+    def test_other_edits_survive_switch_undo_and_bulk_write(self):
+        first, changed = title("one.py"), title("one.py", True)
+        second = title("二.py")
+        other = title("二.py", others=True)
+        edited = title("二.py", True)
+        steps = [(b"", title()), (b":edit one.py\r", first), (b"ia\x1b", changed),
+                 (":vsplit 二.py\r".encode(), other), (b"ib\x1b", edited), (b"u", other),
+                 (b"\x17w", changed), (b"\x17w", other), (b":wall\r", second),
+                 (b":call setbufline('one.py', 1, 'changed')\r", other),
+                 (b":bdelete! one.py\r", second)]
+        for host in ("Anvil", "Forge-kitty", "ember", "FROST", "aether-kitty"):
+            with self.subTest(host=host):
+                _, _, output = self.launch(host, steps=steps, JTERM_JVIDE_TUI="title-v1")
+                self.assertEqual(TITLE_EVENTS.findall(output), [
+                    SAVE, SAVE, title(), first, changed, other, edited, other, changed,
+                    other, second, other, second, RESTORE, RESTORE,
+                ])
+
+    def test_other_edits_respect_privacy_and_the_old_title_preference(self):
+        steps = [(b"", title()), (b":edit .env\r:call setline(1, 'secret')\r"
+                  b":hide edit safe.py\r", title("safe.py")),
+                 (b":let b:vimrc_remote_read = {'pending': 1}\r", title()),
+                 (b":call setline(1, 'projection')\r:hide edit next.py\r", title("next.py")),
+                 (b":call setline(1, 'public')\r", title("next.py", True)),
+                 (b":hide edit private.pem\r", title())]
+        _, _, output = self.launch("forge", steps=steps, JTERM_JVIDE_TUI="title-v1")
+        self.assertEqual(TITLE_EVENTS.findall(output), [
+            SAVE, SAVE, title(), title("safe.py"), title(), title("next.py"),
+            title("next.py", True), title(), RESTORE, RESTORE,
+        ])
+        steps = [(b"", title()), (b":edit one.py\r", title("one.py")),
+                 (b"ia\x1b", title("one.py", True)), (b":hide edit two.py\r", title("two.py"))]
+        _, _, output = self.launch("ember", "let g:jvide_terminal_title_others = 0",
+                                   steps, JTERM_JVIDE_TUI="title-v1")
+        self.assertNotIn(b"JVide [*]", output)
+
+    def test_hidden_async_edit_is_noticed_at_idle(self):
+        steps = [(b"", title()), (b":set updatetime=600 | edit one.py\r", title("one.py")),
+                 (b":hide edit two.py\r", title("two.py")),
+                 (b":call timer_start(100, {_-> setbufline('one.py', 1, 'edited')})\r",
+                  title("two.py", others=True))]
+        _, _, output = self.launch("forge", steps=steps, JTERM_JVIDE_TUI="title-v1")
+        self.assertEqual(TITLE_EVENTS.findall(output), [
+            SAVE, SAVE, title(), title("one.py"), title("two.py"),
+            title("two.py", others=True), RESTORE, RESTORE,
+        ])
 
     def test_exit_before_vimenter(self):
         # Without interactive steps the PTY harness supplies +qa!.

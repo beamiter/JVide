@@ -41,6 +41,11 @@ nnoremap <leader>va :VimrcAction<Space>
 if empty(maparg(g:mapleader .. 'vA', 'n'))
   nnoremap <silent> <leader>vA <Cmd>VimrcActions<CR>
 endif
+const TERMINAL_KEYS = [
+  ['vq', 'JVideDiagnostics', 'terminal-quickfix'],
+  ['vQ', 'JVideDiagnostics!', 'terminal-locations'],
+  ['vD', 'JVideDiagnostics +', 'clipboard-diagnostics'],
+]
 const LOCAL_KEYS = [
   ['co', 'JVideColor', 'pick-color'],
   ['cO', 'JVideColorToggle', 'toggle-color-preview'],
@@ -127,7 +132,7 @@ const LOCAL_KEYS = [
   ['sP', 'JVidePeek', 'peek-project-text'],
   ['sH', 'JVidePeek!', 'resume-project-peek'],
   ['su', 'VimrcReplaceUndo', 'undo-project-replace'],
-]
+] + (g:VimrcLocalTerminal() ? TERMINAL_KEYS : [])
 # Compile the registry loops once, including the per-action binding checks.
 def InstallLocalKeys()
   for [key, cmd, _] in LOCAL_KEYS

@@ -73,6 +73,7 @@ if command -v python3 >/dev/null 2>&1; then
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_title.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_host.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_sessions.py"
+    VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_diagnostics.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_navigation.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_scroll.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_drag.py"
@@ -131,7 +132,7 @@ for suite in editing colors color_card color_swatches picker_mouse workflow sear
     workbench_services suite_actions list_history refine_results result_actions palette quick_open problems todos diagnostic_actions \
     call_request call_target call_view calls \
     peek_request peek_target peek_export peek_text peek_view peek peek_flow peek_checked peek_replace \
-    tasks task_results test_discovery test_runs \
+    tasks task_results terminal_results test_discovery test_runs \
     inspector inspector_card preview_search file_items test_index debug save save_ack buffers zoom batch_save remote_reopen; do
   mkdir -p "$tmp/$suite-home" "$tmp/$suite-state"
   if HOME="$tmp/$suite-home" \

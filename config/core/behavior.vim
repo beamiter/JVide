@@ -531,13 +531,59 @@ enddef
 command! -range=% -bang StripWhitespace
       \ call g:VimrcStripWhitespace(<line1>, <line2>, '<bang>' ==# '!')
 
-def CheckCurrentFile()
+def CheckCurrentFile(local_only: bool = false)
   # Without a buffer number :checktime stats every loaded file on each switch.
   # Hidden files are checked when entered; remote buffers own their transport.
-  if &buftype ==# '' && !empty(bufname()) && &autoread && !&modified
-    execute 'silent! checktime ' .. bufnr()
+  if !empty(&buftype) || empty(bufname()) || !&autoread || &modified
+    return
+  endif
+  if local_only && (!g:VimrcLocalProjectSource() || (exists('+key') && !empty(&key))
+      || !filereadable(expand('%:p')))
+    return
+  endif
+  execute 'silent! checktime ' .. bufnr()
+enddef
+
+# Returning from a shell is not a BufEnter for the other splits, and
+# Vim throttles its own timestamp scan on rapid focus changes.
+def CheckVisibleFiles()
+  # SafeState may also fire midway through a selection. Keep the request
+  # pending until the next ordinary editing pause. Hidden popups are inert.
+  if mode(1) !=# 'n' || (has('popupwin')
+      && indexof(popup_list(), (_, id) => get(popup_getpos(id), 'visible', 0)) >= 0)
+    return
+  endif
+  autocmd! jvide_terminal_refresh SafeState,SafeStateAgain
+  if !g:VimrcLocalTerminal()
+    return
+  endif
+  var checked: list<number> = []
+  for win in gettabinfo(tabpagenr())[0].windows
+    var buf = winbufnr(win)
+    if win_id2win(win) > 0 && empty(win_gettype(win)) && index(checked, buf) < 0
+        && !getwinvar(win, '&diff') && !getwinvar(win, '&previewwindow')
+      add(checked, buf)
+      win_execute(win, 'call ' .. expand('<SID>') .. 'CheckCurrentFile(v:true)')
+    endif
+  endfor
+enddef
+
+def ScheduleVisibleCheck(on_focus: bool = false)
+  if g:VimrcLocalTerminal()
+    # Wait for terminal mappings and popup switches to finish. Coalesce
+    # repeated events and never interrupt Visual, Insert or command input.
+    autocmd! jvide_terminal_refresh SafeState,SafeStateAgain * ++nested call CheckVisibleFiles()
+  elseif on_focus
+    CheckCurrentFile()
   endif
 enddef
+
+augroup jvide_terminal_refresh
+  autocmd!
+  autocmd FocusGained * call ScheduleVisibleCheck(true)
+  autocmd VimResume * call ScheduleVisibleCheck()
+  autocmd User SimpleTerminalLocalHidden call ScheduleVisibleCheck()
+augroup END
 
 def RefreshLargeFileEditing()
   SyncUnicodeCompletion()
@@ -567,7 +613,7 @@ augroup vimrc_core
   autocmd BufWinLeave * call RestoreCursorLine()
   autocmd FileType * call g:VimrcConfigureFiletype()
   autocmd BufReadPost * call RestoreCursor()
-  autocmd FocusGained,BufEnter * call CheckCurrentFile()
+  autocmd BufEnter * call CheckCurrentFile()
   autocmd BufEnter * call RefreshLargeFileEditing()
   autocmd OptionSet readonly,modifiable call RefreshLargeFileEditing()
   autocmd VimResized * call ResizeEditors()

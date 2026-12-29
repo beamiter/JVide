@@ -22,6 +22,9 @@ endfunction
 function! LocalBuffers() abort
   return map(simpleterminal#HiddenLocals(), {_, row -> row.bufnr})
 endfunction
+let g:local_returns = 0
+autocmd User SimpleTerminalLocalHidden let g:local_returns += 1
+autocmd User SimpleTerminalLocalHidden throw 'broken return observer'
 
 try
   call assert_false(simpleterminal#PickLocal())
@@ -54,6 +57,7 @@ try
   SimpleTerminalHide
   let s:all = simpleterminal#State().sessions
   call assert_equal(4, len(s:all))
+  call assert_equal(2, g:local_returns, 'only embedded shells announce a local return')
   call assert_true(s:all[-1].remote)
   call assert_equal(0, simpleterminal#HiddenLocal())
   call assert_equal([s:second, s:first], LocalBuffers())

@@ -61,6 +61,8 @@ var label = ''
 var watched = 0
 var listener = 0
 var pending = -1
+var stale = true
+var other_changes = false
 
 def g:VimrcTerminalTitle(): bool
   return active && !&title && empty(&titlestring) && get(g:, 'jvide_terminal_title', true)
@@ -93,6 +95,50 @@ def Watch(buf: number)
   listener = buf > 0 ? listener_add(Schedule, buf) : 0
 enddef
 
+# Only publish the existence of another edit, never its name or count.
+# The foreground file already passed the workspace and privacy gates.
+def OtherChanges(): bool
+  for info in getbufinfo({bufmodified: 1, buflisted: 1, bufloaded: 1})
+    var buf = info.bufnr
+    if buf != bufnr() && info.changed && info.listed && info.loaded
+        && empty(getbufvar(buf, '&buftype')) && empty(getbufvar(buf, '&key', ''))
+        && bufname(buf) !~# '^\a[[:alnum:]+.-]*://' && g:VimrcProjectBuffer(buf)
+        && g:VimrcTerminalPath(info.name)
+      return true
+    endif
+  endfor
+  return false
+enddef
+
+def Invalidate()
+  stale = true
+enddef
+
+# Background jobs and batch edits may use setbufline() in hidden files.
+# Vim has no TextChanged event for them. Recheck at rest or focus change.
+def Recheck()
+  stale = true
+  if has('timers')
+    Schedule(bufnr())
+  endif
+enddef
+
+def Marker(): string
+  if &modified
+    return ' [+]'
+  endif
+  if !get(g:, 'jvide_terminal_title_others', $JTERM_JVIDE_TUI ==# 'title-v1')
+    return ''
+  endif
+  # SafeState also fires on cursor motion. Scan modified buffers only
+  # after a switch or an operation that could affect another buffer.
+  if stale
+    other_changes = OtherChanges()
+    stale = false
+  endif
+  return other_changes ? ' [*]' : ''
+enddef
+
 def Refresh()
   if !g:VimrcTerminalTitle()
     Watch(0)
@@ -106,11 +152,12 @@ def Refresh()
   if path !=# source
     source = path
     label = FileLabel(path)
+    stale = true
   endif
   Watch(!empty(label) && !&modified ? bufnr() : 0)
   var text = 'JVide'
   if !empty(label)
-    text ..= (&modified ? ' [+] · ' : ' · ') .. label
+    text ..= Marker() .. ' · ' .. label
   endif
   if text !=# previous
     echoraw("\e]2;" .. text .. "\x07")
@@ -142,9 +189,10 @@ def Start()
     augroup jvide_terminal_title
       autocmd!
       autocmd SafeState * call Refresh()
-      if has('timers')
-        autocmd BufWritePost * call Schedule(str2nr(expand('<abuf>')))
-      endif
+      autocmd BufEnter,BufDelete,BufFilePost * call Invalidate()
+      autocmd OptionSet modified,buflisted,buftype,binary,key call Invalidate()
+      autocmd CmdlineLeave : call Invalidate()
+      autocmd CursorHold,FocusLost,FocusGained,BufWritePost * call Recheck()
       autocmd ShellCmdPost,VimResume * call Resume()
       autocmd OptionSet title,titlestring call YieldTitle()
     augroup END

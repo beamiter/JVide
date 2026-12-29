@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise multiple hidden shells in real Vim, Finder and child PTYs."""
+"""Exercise hidden shells, editor focus and child PTYs in real Vim."""
 import unittest
 
 import terminal_host
@@ -25,6 +25,82 @@ function! SessionProbe(timer) abort
 endfunction
 autocmd VimEnter * call timer_start(80, function('SessionProbe'), {'repeat': -1})
 """
+
+
+class ReturnToEditor(unittest.TestCase):
+    launch = terminal_host.Host.launch
+    send = terminal_host.Host.send
+    quit = terminal_host.Host.quit
+
+    def split(self, host):
+        self.launch(host, "let g:simpleterminal_shell = '/bin/sh'", VIMRC_SKIP_PLUGINS="0",
+                    local=r"""
+function! ReadSplits(timer) abort
+  if mode(1) ==# 'n' && exists('g:source') && win_getid() == g:source
+    call echoraw(printf('[read:%s:%s:%d:%d:%s]', getline(1), getbufline(g:other, 1)[0],
+          \ &modified, col('.'), v:errmsg))
+  endif
+endfunction
+autocmd VimEnter * call timer_start(60, function('ReadSplits'), {'repeat': -1})
+""")
+        self.other = self.log.parent / "other.txt"
+        self.other.write_text("split\n")
+        self.send(b":vsplit other.txt | let g:other = bufnr() | wincmd p | let g:source = win_getid()\r"
+                  b"A local\x1b", b"[read:initial local:split:1:13:]")
+
+    def test_focus_and_resume_refresh_the_other_split(self):
+        for host in terminal_host.HOSTS:
+            with self.subTest(host=host):
+                self.split(host)
+                # Vim throttles its own all-buffer timestamp scan on rapid
+                # focus changes. The second return must still see this edit.
+                self.send(b"\x1b[O\x1b[I", b"[focus-in]")
+                self.send(b"\x1b[O", b"[focus-out]")
+                self.other.write_text("formatted\n")
+                self.send(b"\x1b[I", b"[read:initial local:formatted:1:13:]")
+                self.other.write_text("after-resume\n")
+                self.send(b":doautocmd VimResume\r", b"[read:initial local:after-resume:1:13:]")
+                self.quit()
+                self.doCleanups()
+
+    def test_shell_return_refreshes_splits_without_overwriting_local_edits(self):
+        self.split("forge")
+        self.send(b" vTs", "F8 隐藏".encode())
+        self.source.write_text("external change\n")
+        self.send(b"echo saved-from-shell > ~/other.txt && echo write-'done'\r", b"write-done")
+        self.send(HIDE, b"[read:initial local:saved-from-shell:1:13:]")
+        self.send(HIDE, "F8 隐藏".encode())
+        self.send(b"echo final > ~/other.txt && exit 0\r", b"[read:initial local:final:1:13:]")
+        self.assertEqual(self.source.read_text(), "external change\n")
+        self.quit()
+
+    def test_resume_skips_hidden_remote_and_noautoread_files(self):
+        self.split("ember")
+        protected = [self.log.parent / f"{name}.txt" for name in ("hidden", "remote", "manual")]
+        for path in protected:
+            path.write_text(f"{path.stem}\n")
+        self.send(b":badd hidden.txt | call bufload('hidden.txt')\r"
+                  b":split remote.txt | let b:vimrc_remote_read = {'pending': 1}\r"
+                  b":split manual.txt | setlocal noautoread\r"
+                  b":call win_gotoid(g:source) | call echoraw('[protected-' .. 'ready]')\r",
+                  b"[protected-ready]")
+        for path in protected + [self.other]:
+            path.write_text("external edit\n")
+        self.send(b":doautocmd VimResume\r", b"[read:initial local:external edit:1:13:]")
+        self.send(b":call echoraw(join(map(['hidden', 'remote', 'manual'],"
+                  b" {_, n -> getbufline(n .. '.txt', 1)[0]}), '/'))\r",
+                  b"hidden/remote/manual")
+        self.quit()
+
+    def test_resume_leaves_the_visual_selection_alone(self):
+        self.split("aether")
+        self.send(b":xnoremap R <Cmd>doautocmd VimResume<CR><Cmd>call echoraw('[resumed]')<CR>\r"
+                  b":call echoraw('[map-' .. 'ready]')\r", b"[map-ready]")
+        self.other.write_text("external edit\n")
+        self.send(b"0v3lR", b"[resumed]")
+        self.send(b"y", b"[read:initial local:external edit:1:1:]")
+        self.send(b":call echoraw('selected=' .. getreg('\"'))\r", b"selected=init")
+        self.quit()
 
 
 class Sessions(unittest.TestCase):

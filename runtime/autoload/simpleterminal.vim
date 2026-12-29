@@ -722,12 +722,14 @@ export def Hide()
   # here is unchanged either way -- popup_close() on a stale id is a silent
   # no-op and s_popup lands on zero regardless -- but Displayed() now leans on
   # that question being answered in one place, and two spellings of it drift.
+  var embedded = false
   if PopupAlive()
     # Reentering the source can grow an intentionally narrow split to
     # 'winwidth' or 'winheight'. Snapshot just before the close so any
     # resizing while the shell was up is retained.
     var index = IndexOfBuffer(winbufnr(s_popup))
-    var preserve = index >= 0 && s_sessions[index].embedded && winnr('$') > 1
+    embedded = index >= 0 && s_sessions[index].embedded
+    var preserve = embedded && winnr('$') > 1
     var layout = preserve ? winlayout() : []
     var sizes = preserve ? winrestcmd() : ''
     popup_close(s_popup)
@@ -736,6 +738,13 @@ export def Hide()
     endif
   endif
   s_popup = 0
+  if embedded && !v:dying && exists('#User#SimpleTerminalLocalHidden')
+    try
+      silent doautocmd <nomodeline> User SimpleTerminalLocalHidden
+    catch
+      # A broken observer must not abort a shell switch halfway through.
+    endtry
+  endif
 enddef
 
 export def Show()
@@ -1154,6 +1163,37 @@ def ParseOutput(lines: list<string>, cwd: string): dict<any>
   return parsed
 enddef
 
+def OutputLines(buf: number, limit: number = 0): list<string>
+  var lines: list<string> = []
+  if term_getstatus(buf) =~# 'running'
+    var scrolled = term_getscrolled(buf)
+    var height = term_getsize(buf)[0]
+    if scrolled > 0 && (limit == 0 || height < limit)
+      lines = getbufline(buf, limit > 0 ? max([1, scrolled + height - limit + 1]) : 1, scrolled)
+    endif
+    for row in range(limit > 0 ? max([1, height - limit + 1]) : 1, height)
+      add(lines, term_getline(buf, row))
+    endfor
+  else
+    lines = getbufline(buf, limit > 0 ? max([1, getbufinfo(buf)[0].linecount - limit + 1]) : 1, '$')
+  endif
+  return lines
+enddef
+
+# Only inspect the current, hidden embedded shell on explicit request.
+# Never prune an exited shell and accidentally read its neighbour.
+export def LocalOutput(): dict<any>
+  var buf = HiddenLocal()
+  if !buf || !LocalSource()
+    return {}
+  endif
+  var session = s_sessions[s_current]
+  if session.detached || !isdirectory(session.launch_dir) || !SessionAlive(session)
+    return {}
+  endif
+  return {bufnr: buf, cwd: session.launch_dir, lines: OutputLines(buf, 2000)}
+enddef
+
 # Do not prune first: that could silently select a different terminal.
 export def Quickfix(location: bool = false)
   var owner = win_getid()
@@ -1173,18 +1213,7 @@ export def Quickfix(location: bool = false)
     Warn('terminal working directory no longer exists')
     return
   endif
-  var lines: list<string> = []
-  if term_getstatus(buf) =~# 'running'
-    var scrolled = term_getscrolled(buf)
-    if scrolled > 0
-      lines = getbufline(buf, 1, scrolled)
-    endif
-    for row in range(1, term_getsize(buf)[0])
-      add(lines, term_getline(buf, row))
-    endfor
-  else
-    lines = getbufline(buf, 1, '$')
-  endif
+  var lines = OutputLines(buf)
   var entries: list<dict<any>> = []
   try
     var parsed = ParseOutput(lines, cwd)

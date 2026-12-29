@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Real Vim, nested shell and quickfix handoff in each plain terminal."""
+import json
+import unittest
+
+import terminal_host
+
+
+class Diagnostics(unittest.TestCase):
+    send = terminal_host.Host.send
+    launch = terminal_host.Host.launch
+    quit = terminal_host.Host.quit
+
+    def test_hidden_shell_to_source_and_back(self):
+        for host in terminal_host.HOSTS:
+            with self.subTest(host=host):
+                self.launch(host, "let g:simpleterminal_shell = '/bin/sh'\nlet g:simplecc_prompt_install = 0",
+                            VIMRC_SKIP_PLUGINS="0", local=r"""
+autocmd SafeState * if mode() ==# 'n' | call echoraw(printf('[here:%s:%d]', getline(1), col('.'))) | endif
+function! Snapshot() abort
+  let rows = map(getqflist(), {_, r -> [fnamemodify(bufname(r.bufnr), ':t'), r.lnum, r.col, r.type, r.text]})
+  call writefile([json_encode([rows, getline(1), &modified, getcwd() ==# $HOME, v:errmsg])], $HOME .. '/rows')
+  call echoraw('[snapshot]')
+endfunction
+""")
+                (self.project / "main.ts").write_text("中🙂x\n")
+                self.send(b"A dirty\x1b vTs", "F8 隐藏".encode())
+                self.send(b"pid=$$; PS1=ready-'here>'\r", b"ready-here>")
+                # Include scrollback, a repeated message, an outside path
+                # and the live screen. Do not type a second shell command
+                # until the first one has actually finished.
+                self.send(b"printf '%s\\n' 'main.ts(1,4): error TS1' 'main.ts(1,4): error TS1'; "
+                          b"seq 40; echo '/etc/hosts:1: denied'; echo 'src/text.txt:1:2: warning: check'; "
+                          b"echo done-'now'\r", b"done-now")
+                self.send(b"\x1b[19~ vq:call Snapshot()\r", b"[snapshot]")
+                rows = json.loads((self.log.parent / "rows").read_text())
+                self.assertEqual(rows, [[["main.ts", 1, 8, "E", "error TS1"],
+                                         ["text.txt", 1, 2, "W", "warning: check"]],
+                                       "initial dirty", 1, 1, ""])
+                self.send(b":cfirst\r", "[here:中🙂x:8]".encode())
+                self.send(b"]q", b"[here:initial dirty:2]")
+                self.send(b"\x1b[19~", "F8 隐藏".encode())
+                self.send(b'test "$pid" = "$$" && echo same-\'shell\'\r', b"same-shell")
+                self.send(b"exit 0\r", b"text.txt")
+                self.quit()
+                self.assertEqual(self.source.read_text(), "initial\n")
+                self.assertFalse(self.log.exists())
+                self.doCleanups()
+
+    def test_file_shell_resolves_parent_inside_project_and_keeps_quickfix(self):
+        self.launch("frost", "let g:simpleterminal_shell = '/bin/sh'", VIMRC_SKIP_PLUGINS="0")
+        (self.project / "root.txt").write_text("root\n")
+        self.send(b":call setqflist([{'text':'keep'}])\r vT\ts", "F8 隐藏".encode())
+        self.send(b"printf '%s\\n' '../root.txt:1:1: root' 'text.txt:1:2: local'; echo done-'now'\r",
+                  b"done-now")
+        self.send(b"\x1b[19~ vQ:call echoraw(json_encode([getqflist()[0].text, "
+                  b"map(getloclist(0), {_, r -> fnamemodify(bufname(r.bufnr), ':t')})]))\r",
+                  b'["keep",["root.txt","text.txt"]]')
+        self.send(b":SimpleTerminalKill\r:call echoraw('killed:' .. v:errmsg .. '!')\r", b"killed:!")
+        self.quit()
+
+    def test_actions_follow_the_current_shell_and_keep_personal_keys(self):
+        self.launch("ember", r"""
+let g:simpleterminal_shell = '/bin/sh'
+nnoremap <silent> <Space>vq <Cmd>call echoraw('[my-key]')<CR>
+""", VIMRC_SKIP_PLUGINS="0", local=r"""
+function! Actions() abort
+  let ids = ['simple_host_quickfix', 'simple_host_locations', 'simple_host_clipboard']
+  call echoraw('[actions:' .. join(VimrcWorkbenchCapabilities(ids), ',') .. ']')
+endfunction
+""")
+        self.send(b":call Actions()\r", b"[actions:simple_host_clipboard]")
+        self.send(b" vTs", "F8 隐藏".encode())
+        self.send(b"echo src/text.txt:1:2: error: 'action'; echo wait-'ok'\r", b"wait-ok")
+        self.send(b"\x1b[19~:call Actions()\r",
+                  b"[actions:simple_host_quickfix,simple_host_locations,simple_host_clipboard]")
+        self.send(b" vq", b"[my-key]")
+        self.send(b":VimrcAction simple_host_quickfix\r:call echoraw('got=' .. getqflist()[0].text)\r",
+                  b"got=error: action")
+        self.send(b":SimpleTerminalKill\r:call Actions()\r", b"[actions:simple_host_clipboard]")
+        self.quit()
+
+    def test_clipboard_never_pastes_and_rejects_a_late_result(self):
+        self.launch("aether-kitty", r"""
+let g:simpleclipboard_paste_command = ['/bin/sh', '-c', 'sleep 0.1; cat "$HOME/clipboard"']
+""", VIMRC_SKIP_PLUGINS="0", local=r"""
+autocmd User SimpleResultsChanged call echoraw('[published:' .. getqflist()[0].text .. ']')
+function! CheckLate(_) abort
+  call echoraw(printf('[late:%s:%s:%s:%s]', getqflist()[0].text, getline(1), getreg('"'), v:errmsg))
+endfunction
+""")
+        clip = self.log.parent / "clipboard"
+        clip.write_bytes(b"\x1b[31msrc/text.txt:1:2: error: bad\x1b[0m\r\n")
+        self.send(b":let @\" = 'kept'\r vD", b"[published:error: bad]")
+        clip.write_text("src/text.txt:1:3: stale\n")
+        self.send(b" vD:call setqflist([{'text':'new'}]) | call timer_start(500, 'CheckLate')\r",
+                  b"[late:new:initial:kept:]")
+        self.quit()
+
+
+if __name__ == "__main__":
+    unittest.main()

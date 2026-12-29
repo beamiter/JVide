@@ -11,10 +11,12 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :JVideColor	jvide.txt	/*:JVideColor*
 :JVideColorRefresh	jvide.txt	/*:JVideColorRefresh*
 :JVideColorToggle	jvide.txt	/*:JVideColorToggle*
+:JVideCopyDirectory	jvide.txt	/*:JVideCopyDirectory*
 :JVideCopyLocation	jvide.txt	/*:JVideCopyLocation*
 :JVideDaemonRestart	jvide.txt	/*:JVideDaemonRestart*
 :JVideDaemonStatus	jvide.txt	/*:JVideDaemonStatus*
 :JVideDebug	jvide.txt	/*:JVideDebug*
+:JVideDiagnostics	jvide.txt	/*:JVideDiagnostics*
 :JVideFile	jvide.txt	/*:JVideFile*
 :JVideFollowTheme	jvide.txt	/*:JVideFollowTheme*
 :JVideHealth	jvide.txt	/*:JVideHealth*
@@ -572,6 +574,7 @@ g:jvide_daemon_path	jvide.txt	/*g:jvide_daemon_path*
 g:jvide_terminal_focus	jvide.txt	/*g:jvide_terminal_focus*
 g:jvide_terminal_theme	jvide.txt	/*g:jvide_terminal_theme*
 g:jvide_terminal_title	jvide.txt	/*g:jvide_terminal_title*
+g:jvide_terminal_title_others	jvide.txt	/*g:jvide_terminal_title_others*
 g:jvide_terminal_views	simpleline.txt	/*g:jvide_terminal_views*
 g:simplecc_auto_complete	simplecc.txt	/*g:simplecc_auto_complete*
 g:simplecc_auto_install	simplecc.txt	/*g:simplecc_auto_install*

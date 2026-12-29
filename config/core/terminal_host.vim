@@ -38,26 +38,33 @@ def g:VimrcCanCopyLocation(): bool
     && Location.Readable(expand('%:p'))
 enddef
 
-# An explicit yank, independent of launching a window. No text, clipboard
-# data or cursor position is passed to the child process by Launch().
+# A new file need not exist yet. Only its directory must be on disk.
+def g:VimrcCanCopyDirectory(): bool
+  return g:VimrcLocalTerminal() && g:VimrcLocalProjectSource(false) && (!exists('+key') || empty(&key))
+    && (empty(bufname()) || !empty(Location.PublicTarget(expand('%:p'))))
+enddef
+
+def Copied(label: string, outcome: string, disk: bool = false)
+  var message = label .. '命令已复制到寄存器'
+  if outcome ==# 'success'
+    message = label .. '命令已复制到剪贴板'
+  elseif index(['pending', 'queued'], outcome) >= 0
+    message ..= '，剪贴板写入中'
+  endif
+  if &columns >= 64
+    g:VimrcInfo(message .. (disk ? '，仅打开磁盘版本' : ''))
+  else
+    # Keep the picker usable without Vim's hit-enter prompt.
+    echo disk ? '已复制 · 磁盘版' : '已复制' .. trim(label)
+  endif
+enddef
+
 def CopyLocation()
   if !g:VimrcCanCopyLocation()
     g:VimrcWarn('只可复制非敏感的本地磁盘文件位置')
     return
   endif
-  var outcome = Location.Copy(expand('%:p'), line('.'), col('.'), true)
-  var message = '定位命令已复制到寄存器'
-  if outcome ==# 'success'
-    message = '定位命令已复制到剪贴板'
-  elseif index(['pending', 'queued'], outcome) >= 0
-    message ..= '，剪贴板写入中'
-  endif
-  if &columns >= 64
-    g:VimrcInfo(message .. (&modified ? '，仅打开磁盘版本' : ''))
-  else
-    # Keep the picker usable without Vim's hit-enter prompt.
-    echo &modified ? '已复制 · 磁盘版' : '已复制定位'
-  endif
+  Copied('定位', Location.Copy(expand('%:p'), line('.'), col('.'), true), &modified)
 enddef
 
 def CompleteHost(prefix: string, _line: string, _pos: number): list<string>
@@ -79,18 +86,42 @@ def Destination(directory: bool): string
   return directory ? (empty(bufname()) ? getcwd() : expand('%:p:h')) : g:VimrcProjectRoot('', true)
 enddef
 
-# The working directory is the only project data a new shell needs. Never
-# send buffer contents or construct an Ex or shell command from a filename.
-def Launch(name: string, directory: bool, expected: string = '', embedded: bool = false)
+def CheckedDirectory(directory: bool, expected: string): string
   var path = Destination(directory)
   if empty(path)
-    return
+    return ''
   elseif !empty(expected) && path !=# expected
     g:VimrcWarn('目标目录已变化，请重新选择终端')
-    return
+    return ''
   endif
   if !isdirectory(path) || path =~# '[[:cntrl:]]'
     g:VimrcWarn('当前目录不存在或名称含控制字符')
+    return ''
+  endif
+  return path
+enddef
+
+# Only copy on an explicit request. Never feed a running shell.
+def CopyDirectory(directory: bool, expected: string = '')
+  if !g:VimrcCanCopyDirectory()
+    g:VimrcWarn('只可复制非敏感的本地终端目录')
+    return
+  endif
+  var path = CheckedDirectory(directory, expected)
+  if empty(path)
+    return
+  elseif path[0] !=# '/' || empty(Location.PublicTarget(path))
+    g:VimrcWarn('只可复制非敏感的本地终端目录')
+    return
+  endif
+  Copied('cd ', Location.CopyDirectory(path))
+enddef
+
+# The working directory is the only project data a new shell needs. Never
+# send buffer contents or construct an Ex or shell command from a filename.
+def Launch(name: string, directory: bool, expected: string = '', embedded: bool = false)
+  var path = CheckedDirectory(directory, expected)
+  if empty(path)
     return
   endif
   if embedded
@@ -138,9 +169,14 @@ def Heading(menu: dict<any>)
   var actions = 'Tab 切换  Enter 新窗' .. (menu.embedded ? '  s 内嵌' : '')
   var compact = menu.embedded ? 'Tab  Enter  s 内嵌' : 'Tab  Enter'
   var extra = (menu.sessions ? '  h 会话' : '') .. (menu.location ? '  y 复制定位' : '')
-  # Reserve both actions, the 1/5 counter and its padding before
+  # Reserve the main actions, the 1/5 counter and its padding before
   # clipping the path. Prefer whole folder names over a partial parent.
   var budget = menu.width - strwidth(compact) - 8
+  # Keep the directory legible and existing shortcuts visible on narrow screens.
+  var copy_hint = '  d 复制 cd'
+  if menu.copy_dir && budget >= 18 + strwidth(extra .. copy_hint)
+    extra ..= copy_hint
+  endif
   if budget >= 12 + strwidth(extra)
     budget -= strwidth(extra)
   endif
@@ -211,12 +247,14 @@ def Activate(menu: dict<any>, id: number, action: string)
     SwitchDirectory(menu, id)
     return
   endif
-  if action ==# 'y' || action ==# 'h'
+  if action ==# 'y' || action ==# 'h' || action ==# 'd'
     if menu.source !=# [win_getid(), bufnr(), expand('%:p')]
       popup_close(id)
       g:VimrcWarn('来源窗口已变化，请重新选择终端')
     elseif action ==# 'y' && menu.location
       CopyLocation()
+    elseif action ==# 'd' && menu.copy_dir
+      CopyDirectory(menu.directory, menu.path)
     elseif action ==# 'h' && menu.sessions
       popup_close(id)
       simpleterminal#PickLocal()
@@ -272,6 +310,7 @@ def HandleKey(menu: dict<any>, id: number, event: string): bool
       endif
     endfor
   elseif key ==# 'r' || (key ==# 'h' && menu.sessions) || (key ==# 'y' && menu.location)
+      || (key ==# 'd' && menu.copy_dir)
     Activate(menu, id, key)
   elseif key ==# 's' && menu.embedded
     Activate(menu, id, 's')
@@ -310,7 +349,12 @@ def Pick(directory: bool)
   menu.embedded = has('terminal') && exists(':SimpleTerminalNew') == 2 && g:VimrcLocalTerminal()
   menu.sessions = g:VimrcHasLocalSessions()
   menu.location = g:VimrcCanCopyLocation()
+  menu.copy_dir = g:VimrcCanCopyDirectory()
   menu.help = copy(GUIDE)
+  if menu.copy_dir
+    add(menu.controls, ['d', ' 复制 cd'])
+    insert(menu.help, 'd      复制所选目录的 cd 命令', 4)
+  endif
   if menu.location
     add(menu.controls, ['y', ' 复制定位'])
     insert(menu.help, 'y      复制在新窗口定位到当前文件行列的命令', 4)
@@ -335,6 +379,10 @@ enddef
 CloseMenu()
 if exists(':JVideCopyLocation') != 2
   command JVideCopyLocation call CopyLocation()
+endif
+
+if exists(':JVideCopyDirectory') != 2
+  command -bang JVideCopyDirectory call CopyDirectory('<bang>' ==# '!')
 endif
 
 if exists(':JVideTerminals') != 2

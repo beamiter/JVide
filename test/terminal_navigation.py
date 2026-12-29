@@ -42,7 +42,7 @@ function! Watch(timer) abort
   let snap.views = map(getwininfo(), {_, w -> [w.winid, w.bufnr, getcurpos(w.winid)[1:2]]})
   let snap.text = getline(5)
   if get(b:, 'vimrc_workbench_report', 0)
-    let snap.report = getline(1, 15)
+    let snap.report = getline(1, 20)
   endif
   for id in popup_list()
     let kind = getwinvar(id, 'vimrc_go', 0) ? 'go' : getwinvar(id, 'vimrc_actions', 0) ? 'actions'
@@ -159,6 +159,11 @@ class Navigation(unittest.TestCase):
         self.assertIn("Vertical wheel: one row per report", report)
         self.assertIn("Horizontal wheel: use :setlocal nowrap to pan", report)
         self.assertIn("Arguments: 2 files  ·  :JVideArgs", "\n".join(report))
+        self.assertIn("Copy cd command: Space vT d", "\n".join(report))
+        self.assertNotIn("Space vq", "\n".join(report))  # Plugins are disabled here.
+        self.assertNotIn("Space vD", "\n".join(report))
+        self.assertIn(":JVideDiagnostics @ (unnamed register)", "\n".join(report))
+        self.assertIn(":JVideDiagnostics build.log", "\n".join(report))
         self.send("q:setlocal nowrap\r:nnoremap <buffer> <ScrollWheelUp> <Nop>\r vw")
         changed = self.wait(lambda s: "Horizontal wheel: one cell per report" in s.get("report", []))
         self.assertIn("Vertical wheel: Vim or user mapping", changed["report"])
@@ -181,6 +186,18 @@ class Navigation(unittest.TestCase):
         path = self.state.parent / "location"
         self.wait(lambda s: "kind" not in s and path.is_file() and path.stat().st_size)
         self.assertEqual(path.read_text().strip(), f"jvide --tui --at 5:4 -- '{self.state.parent}/text'")
+
+    def test_click_copy_directory_keeps_the_selected_host_and_directory(self):
+        self.resize(25, 100)
+        self.send(" vT3\t")
+        menu = self.wait(lambda s: s.get("at") == 3 and "文件目录" in s["title"] and "c" in s["border"])
+        self.click_title(menu, "cd", 1)
+        copied = self.wait(lambda s: "cd 命令已复制" in s.get("message", ""))
+        self.assertEqual((copied["at"], copied["title"], copied["source"]), (3, menu["title"], self.origin))
+        self.send("\x1b:call writefile([getreg('\"')], 'copied')\r")
+        path = self.state.parent / "copied"
+        self.wait(lambda s: "kind" not in s and path.is_file() and path.stat().st_size)
+        self.assertEqual(path.read_text().strip(), f"cd '{self.state.parent}'")
 
     def test_choose_a_shell_with_the_mouse_and_keep_the_edited_source(self):
         # An isolated bundle takes precedence even if the developer has
