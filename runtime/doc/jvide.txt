@@ -148,6 +148,27 @@ to see which launch mode will be used.
                         |:JVideCopyLocation| apply. A new file is fine if
                         the destination directory already exists.
 
+                                                 *jvide-build-log*
+Run a build from the directory its relative paths refer to. For example >
+    cargo test 2>&1 | jvide --diagnostics -
+    pytest --tb=short 2>&1 | jvide --diagnostics -
+    jvide --diagnostics build.log
+<
+JVide reads the complete output, starts terminal Vim and jumps to the
+first project location. Use ]q and [q to visit other results. Input must
+be nonempty text up to 2000 lines and 2 MiB. Supply a regular file or
+use - to read stdin. A file argument cannot be a symlink. This option
+implies --tui. For a running job use |:JVideDiagnostics| instead.
+
+                                                       *:JVideBuildLog*
+:JVideBuildLog          Return to the read-only log captured at startup.
+                        Space vB selects the line for the current result.
+                        Press Enter on a line marked E (error), W (warning)
+                        or > (other location) to open its source. Only the
+                        first instance of a repeated result is marked.
+                        Replacing the original list disables these jumps.
+                        With no matches the log opens for reading.
+
                                                        *:JVideDiagnostics*
 :JVideDiagnostics[!] [file|@alias|@|+]
                         Import terminal diagnostics to a |quickfix|
@@ -172,8 +193,10 @@ to see which launch mode will be used.
                         Use Space vA and search for "terminal errors" or
                         "embedded shell" to find these actions.
 
-Use file:line[:column], Rust arrows and panics, TypeScript, Pyright,
-Python tracebacks or Node, Jest and Vitest stack frames. Local file:///
+Use file:line[:column], GCC and Clang colour diagnostics, Rust arrows
+and panics, TypeScript, Pyright, Python tracebacks, short pytest output
+or Node, Jest and Vitest stack frames. A Rust error or warning on the
+line before an arrow supplies the diagnostic message. Local file:///
 URLs in JavaScript stacks are decoded. JavaScript, TypeScript and Pyright
 UTF-16 columns are converted to byte offsets. Only existing files inside
 the source project are eligible.
@@ -225,11 +248,13 @@ can set their own background. See also :SpacemacsThemeToggle.
 
 Local shells offering JTERM_JVIDE_TUI=title-v1 can display the active
 filename and [+] for unsaved changes. A clean current file shows [*]
-when another eligible local file has unsaved changes. Only the current
-filename appears. On exit, Vim restores the shell title. Hidden paths,
-remote projections, special panels, common key files and unsafe labels
-fall back to JVide. Custom Vim title settings take precedence. This is
-display metadata only. No directory or command is inferred from a title.
+when another eligible local file has unsaved changes. Otherwise [RO]
+marks a 'readonly' or non-'modifiable' file. Only the current filename
+appears. Symlink targets are checked too. On exit, Vim restores the
+shell title. Hidden paths, remote projections, special panels, common
+key files and unsafe labels fall back to JVide. Custom Vim title
+settings take precedence. Titles are for display only. The host never
+uses them to choose a directory or run a command.
 See :VimrcWorkbench for the current settings.
 
 An unmanaged local shell with this offer defaults to terminal Vim when
@@ -248,6 +273,9 @@ nested terminals. Set options in ~/.vimrc.before and restart Vim.
                                             *g:jvide_terminal_title_others*
     let g:jvide_terminal_title_others = 0
         Hide [*] while keeping the current filename and [+] marker.
+                                          *g:jvide_terminal_title_readonly*
+    let g:jvide_terminal_title_readonly = 0
+        Hide [RO] while keeping both edit indicators.
 
 On focus gain, Vim resume or return from an embedded shell, JVide checks
 visible, unmodified local files with 'autoread' in the current tab. The

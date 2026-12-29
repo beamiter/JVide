@@ -5,6 +5,7 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :JVideArgPrev	jvide.txt	/*:JVideArgPrev*
 :JVideArgs	jvide.txt	/*:JVideArgs*
 :JVideBuild	jvide.txt	/*:JVideBuild*
+:JVideBuildLog	jvide.txt	/*:JVideBuildLog*
 :JVideBuildStatus	jvide.txt	/*:JVideBuildStatus*
 :JVideBuildStop	jvide.txt	/*:JVideBuildStop*
 :JVideCalls	jvide.txt	/*:JVideCalls*
@@ -575,6 +576,7 @@ g:jvide_terminal_focus	jvide.txt	/*g:jvide_terminal_focus*
 g:jvide_terminal_theme	jvide.txt	/*g:jvide_terminal_theme*
 g:jvide_terminal_title	jvide.txt	/*g:jvide_terminal_title*
 g:jvide_terminal_title_others	jvide.txt	/*g:jvide_terminal_title_others*
+g:jvide_terminal_title_readonly	jvide.txt	/*g:jvide_terminal_title_readonly*
 g:jvide_terminal_views	simpleline.txt	/*g:jvide_terminal_views*
 g:simplecc_auto_complete	simplecc.txt	/*g:simplecc_auto_complete*
 g:simplecc_auto_install	simplecc.txt	/*g:simplecc_auto_install*
@@ -904,6 +906,7 @@ jvide-argument-count	jvide.txt	/*jvide-argument-count*
 jvide-argument-history	jvide.txt	/*jvide-argument-history*
 jvide-argument-slice	jvide.txt	/*jvide-argument-slice*
 jvide-argument-summary	jvide.txt	/*jvide-argument-summary*
+jvide-build-log	jvide.txt	/*jvide-build-log*
 jvide-color-mouse	jvide.txt	/*jvide-color-mouse*
 jvide-colors	jvide.txt	/*jvide-colors*
 jvide-daemon	jvide.txt	/*jvide-daemon*

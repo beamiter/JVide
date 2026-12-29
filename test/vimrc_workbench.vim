@@ -33,6 +33,8 @@ enddef
 assert_equal(2, exists(':VimrcWorkbench'))
 assert_equal(2, exists(':VimrcAction'))
 assert_equal('<Cmd>VimrcWorkbench<CR>', maparg(g:mapleader .. 'vw', 'n'))
+assert_equal('<Cmd>JVideBuildLog<CR>', maparg(g:mapleader .. 'vB', 'n'))
+assert_match('unavailable', Act('simple_build_log'))
 assert_equal(':VimrcAction ', maparg(g:mapleader .. 'va', 'n'))
 assert_equal('<Cmd>VimrcAction simple_plugin_status<CR>', maparg(g:mapleader .. 'Ps', 'n'))
 assert_equal('<Cmd>VimrcAction simple_plugin_stop<CR>', maparg(g:mapleader .. 'Px', 'n'))
@@ -524,6 +526,41 @@ setlocal nomodified readonly
 assert_match('unavailable', Act('simple_git_undo_hunk'))
 assert_equal('', Act('simple_lsp_status'))
 setlocal noreadonly
+
+# The startup log is available from local sources. Closing it permanently
+# or switching to a scratch window must invalidate the action immediately.
+enew
+const LOG_BUFFER = bufnr()
+b:jvide_build_directory = PROJECT .. '/src'
+setline(1, ['compiling example', 'example.vim:2:1: error: failed'])
+g:JVideOpenDiagnostics()
+assert_equal(source_buffer, bufnr())
+assert_equal(['simple_build_log'], getcompletion('VimrcAction simple_build_', 'cmdline'))
+VimrcWorkbench
+assert_match('Build log.*Space vB.*:JVideBuildLog', join(getline(1, '$')))
+assert_match('unavailable', Act('simple_build_log'))
+feedkeys('q', 'xt')
+feedkeys(g:mapleader .. 'vB', 'xt')
+assert_equal([LOG_BUFFER, 2], [bufnr(), line('.')])
+feedkeys("\<CR>", 'xt')
+assert_equal([source_buffer, 2], [bufnr(), line('.')])
+VimrcActions 构建日志
+var panel = filter(popup_list(), (_, id) => getwinvar(id, 'vimrc_actions', false))[0]
+assert_match('JVideBuildLog\s\+Space vB', join(getbufline(winbufnr(panel), 1, '$')))
+feedkeys("\<CR>", 'xt')
+assert_equal(LOG_BUFFER, bufnr())
+feedkeys("\<CR>", 'xt')
+
+nnoremap <leader>vB <Cmd>echo 'personal'<CR>
+execute 'source ' .. fnameescape(ROOT .. '/config/workbench/mappings.vim')
+assert_equal("<Cmd>echo 'personal'<CR>", maparg(g:mapleader .. 'vB', 'n'))
+VimrcWorkbench
+assert_match('Build log  ·  :JVideBuildLog', join(getline(1, '$')))
+assert_notmatch('Space vB', join(getline(1, '$')))
+feedkeys('q', 'xt')
+execute 'bwipeout ' .. LOG_BUFFER
+assert_equal([], getcompletion('VimrcAction simple_build_', 'cmdline'))
+assert_match('unavailable', Act('simple_build_log'))
 
 delete(PROJECT, 'rf')
 if !empty(v:errors)

@@ -74,6 +74,7 @@ if command -v python3 >/dev/null 2>&1; then
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_host.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_sessions.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_diagnostics.py"
+    VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_build_log.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_navigation.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_scroll.py"
     VIM9_TEST_VIM="$(command -v vim)" python3 -B "$repo_root/test/terminal_drag.py"

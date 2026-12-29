@@ -253,6 +253,8 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
       && simpleterminal#HiddenLocal() > 0
   elseif scope ==# 'host-clipboard'
     return g:VimrcCanResumeTerminal() && exists(':SimpleCopyPaste') == 2
+  elseif scope ==# 'build-log'
+    return exists('*g:JVideHasBuildLog') && g:JVideHasBuildLog()
   elseif scope ==# 'host-sessions'
     return g:VimrcHasLocalSessions()
   elseif scope ==# 'keys'
@@ -1243,6 +1245,13 @@ def g:VimrcWorkbenchReport()
     'Press Enter on a row to review it in the source window.',
     '',
   ]
+  if index(action_ids, 'simple_build_log') >= 0
+    var binding = maparg(g:mapleader .. 'vB', 'n', false, true)
+    var leader = g:mapleader ==# ' ' ? 'Space ' : keytrans(g:mapleader)
+    var key = !empty(binding) && !binding.expr && binding.rhs ==# '<Cmd>JVideBuildLog<CR>'
+      ? leader .. 'vB  ·  ' : ''
+    insert(lines, 'Build log  ·  ' .. key .. ':JVideBuildLog', 5)
+  endif
   # The render protocol is independent of Quick Open support. A disconnected
   # or remote session can still use the ordinary Vim pickers above.
   if state.native && !state.remote.connected && Flag('jterm_vim9_quick_results', false)

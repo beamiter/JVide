@@ -381,6 +381,7 @@ export const ACTIONS = [
   {id: 'simple_host_quickfix', command: 'JVideDiagnostics', label: '导入内嵌终端报错到快速修复列表', title: 'Import embedded shell errors into quickfix', scope: 'host-output'},
   {id: 'simple_host_locations', command: 'JVideDiagnostics', bang: '!', label: '导入内嵌终端报错到窗口位置列表', title: 'Import embedded shell errors into locations', scope: 'host-output'},
   {id: 'simple_host_clipboard', command: 'JVideDiagnostics', argument: '+', label: '导入剪贴板中的终端报错', title: 'Import terminal errors from clipboard', scope: 'host-clipboard'},
+  {id: 'simple_build_log', command: 'JVideBuildLog', label: '返回启动时的构建日志', title: 'Return to the build log', scope: 'build-log'},
   {id: 'simple_host_sessions', command: 'SimpleTerminalLocal', label: '恢复隐藏的内嵌终端', title: 'Resume a hidden local shell', scope: 'host-sessions', requires: 'finder'},
   {id: 'simple_host_theme', command: 'JVideFollowTheme', label: '重新跟随宿主明暗', title: 'Follow terminal background again', scope: 'host-theme'},
   {id: 'simple_copy_snippet', command: 'SimpleCopySnippet', label: '复制带位置的代码片段', title: 'Copy code snippet with source location', scope: 'file'},

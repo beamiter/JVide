@@ -12,14 +12,80 @@ SAVE, RESTORE = b"\x1b[22;2t", b"\x1b[23;2t"
 TITLE_EVENTS = re.compile(rb"\x1b(?:\[(?:22|23)[;\d]*t|\][012];[^\a\x1b]*(?:\a|\x1b\\))")
 
 
-def title(name="", modified=False, others=False):
-    mark = " [+]" if modified else " [*]" if others else ""
+def title(name="", modified=False, others=False, readonly=False):
+    mark = " [+]" if modified else " [*]" if others else " [RO]" if readonly else ""
     text = "JVide" + mark + (" · " + name if name else "")
     return b"\x1b]2;" + text.encode() + b"\x07"
 
 
+def profile(host):
+    env = {"JTERM_JVIDE_TUI": "title-v1"}
+    core = Path(os.getenv("JTERM_CORE_ROOT", tty.ROOT.parent / "jterm_core"))
+    entry = core / "crates/jterm_runtime/terminfo/jterm-256color.bin"
+    if host == "aether-kitty" and entry.is_file():
+        env.update(TERM="jterm-256color", TERMINFO="hex:" + entry.read_bytes().hex())
+    return env
+
+
 class TerminalTitle(unittest.TestCase):
     launch = tty.TerminalCursor.launch
+
+    def test_readonly_priority_and_reload_in_each_host(self):
+        clean, locked = title("cart.py"), title("cart.py", readonly=True)
+        dirty = title("cart.py", modified=True)
+        other, view = title("查看.py", others=True), title("查看.py", readonly=True)
+        steps = [(b"", title()), (b":edit cart.py\r", clean),
+                 (b":setlocal readonly\r", locked), (b":JVideReload\r:setlocal noreadonly\r", clean),
+                 (b":setlocal nomodifiable\r", locked), (b":setlocal modifiable\r", clean),
+                 (b":call setline(1, 'unsaved') | setlocal readonly\r", dirty),
+                 (":vsplit 查看.py | setlocal nomodifiable\r".encode(), other),
+                 (b"\x17w", dirty), (b"\x17w", other), (b":bdelete! cart.py\r", view)]
+        for host in ("Anvil", "Forge-kitty", "ember", "FROST", "aether-kitty"):
+            with self.subTest(host=host):
+                _, _, output = self.launch(host, steps=steps, **profile(host))
+                self.assertEqual(TITLE_EVENTS.findall(output), [
+                    SAVE, SAVE, title(), clean, locked, clean, locked, clean, dirty,
+                    other, dirty, other, view, RESTORE, RESTORE,
+                ])
+
+    def test_idle_option_changes_and_readonly_preferences(self):
+        clean, locked = title("view.rs"), title("view.rs", readonly=True)
+        steps = [(b"", title()), (b":set updatetime=100 | edit view.rs\r", clean),
+                 (b":call timer_start(400, {_-> execute('setlocal readonly')})\r", locked),
+                 (b":call timer_start(400, {_-> execute('setlocal noreadonly')})\r", clean),
+                 (b":call timer_start(400, {_-> execute('setlocal nomodifiable')})\r", locked),
+                 (b":let g:jvide_terminal_title_readonly = 0\r", clean)]
+        _, _, output = self.launch("ember", steps=steps, **profile("ember"))
+        self.assertEqual(TITLE_EVENTS.findall(output), [
+            SAVE, SAVE, title(), clean, locked, clean, locked, clean, RESTORE, RESTORE])
+        for before, env in [("let g:jvide_terminal_title_readonly = 0", profile("forge")),
+                            ("let g:jvide_terminal_title = 1", {})]:
+            with self.subTest(before=before):
+                _, _, output = self.launch("forge", before, [
+                    (b"", title()), (b":edit view.rs | setlocal readonly\r", clean)], **env)
+                self.assertNotIn(b"JVide [RO]", output)
+
+    def test_symlink_targets_are_checked_on_idle_and_for_hidden_changes(self):
+        before = r"""
+call writefile(['visible'], 'plain.py')
+" Same inode, so this tests a name change without Vim's W12 conflict dialog.
+call system('ln plain.py .env')
+call system('ln -s plain.py alias.py')
+"""
+        locked = title("alias.py", readonly=True)
+        next_file = title("next.py", readonly=True)
+        steps = [(b"", title()), (b":set updatetime=600 | edit alias.py | setlocal readonly\r", locked),
+                 # Replace the link after the command has finished. No user
+                 # input or change to the buffer name invalidates the cache.
+                 (b":call timer_start(100, {_-> system('ln -sfn .env alias.py')})\r", title()),
+                 (b":setlocal noreadonly | call setline(1, 'edit')\r"
+                  b":hide edit next.py | setlocal readonly\r", next_file),
+                 (b":buffer alias.py\r", title()),
+                 (b":call system('ln -sfn plain.py alias.py') | doautocmd FocusGained\r",
+                  title("alias.py", True))]
+        _, _, output = self.launch("anvil", before, steps, **profile("anvil"))
+        self.assertEqual(TITLE_EVENTS.findall(output), [
+            SAVE, SAVE, title(), locked, title(), next_file, title(), title("alias.py", True), RESTORE, RESTORE])
 
     def test_other_edits_survive_switch_undo_and_bulk_write(self):
         first, changed = title("one.py"), title("one.py", True)
@@ -102,12 +168,7 @@ class TerminalTitle(unittest.TestCase):
                  (b"\x17w", clean)]
         for host in ("Anvil", "Forge-kitty", "ember", "FROST", "aether-kitty"):
             with self.subTest(host=host):
-                env = {"JTERM_JVIDE_TUI": "title-v1"}
-                core = Path(os.getenv("JTERM_CORE_ROOT", tty.ROOT.parent / "jterm_core"))
-                profile = core / "crates/jterm_runtime/terminfo/jterm-256color.bin"
-                if host == "aether-kitty" and profile.is_file():
-                    env.update(TERM="jterm-256color", TERMINFO="hex:" + profile.read_bytes().hex())
-                _, _, output = self.launch(host, steps=steps, **env)
+                _, _, output = self.launch(host, steps=steps, **profile(host))
                 # The child replaces its own title. The outer save still
                 # restores the pre-Vim shell. Reload and typing do not push.
                 self.assertEqual(TITLE_EVENTS.findall(output), [

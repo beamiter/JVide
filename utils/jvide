@@ -8,6 +8,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --vsplit src/app.py:42:8 tests/test_app.py:15
     jvide --split src/app.py:10 src/app.py:120
     jvide --tabs README.org src/app.py
+    cargo test 2>&1 | jvide --diagnostics -
+    jvide --diagnostics build.log
     jvide --tabs --files-from locations.txt
     git diff --name-only --diff-filter=ACMR -z | jvide -0 --files-from -
     jvide --grep 'TODO|FIXME' --path src --exclude-path src/generated
@@ -74,6 +76,9 @@ File lists use the same locations relative to the current directory.
 Empty records are skipped. Spaces and duplicate paths are preserved.
 Use :JVideArgs to filter the list and CTRL-L to preview a location.
 Even with --null each path must fit on one line.
+Use --diagnostics FILE or - to jump to the first project diagnostic
+and browse the rest in quickfix. Run from the build directory. Read
+up to 2000 lines and 2 MiB. :JVideBuildLog returns to the captured log.
 Use --print-locations with --grep, --rg-json or --git-changes to save
 each jump as PATH:LINE:BYTE. Keep duplicates in result order. Reopen
 from the same directory with --locations-from FILE or - for stdin.
@@ -228,6 +233,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import unicodedata
 import venv
 from bisect import bisect_right
@@ -1930,6 +1936,50 @@ def terminal_environment(env):
     env["JTERM_VIM9_AUTO_GUI"] = "0"
 
 
+def open_diagnostics(source, env):
+    """Use Vim's stdin reader, which returns the keyboard to the terminal."""
+    limit = 2 * 1024 * 1024
+    if source == "-":
+        if sys.stdin.isatty():
+            raise ValueError("Pipe build output to --diagnostics - or specify a log file")
+        data = sys.stdin.buffer.read(limit + 1)
+    else:
+        # Do not block opening a FIFO or follow a link to another file.
+        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("--diagnostics needs a regular file or -")
+            data = stream.read(limit + 1)
+    # Vim can detect DOS or classic Mac files even on stdin. Treat CRLF
+    # as one break and include an unterminated final line.
+    lines = data.count(b"\n") + data.count(b"\r") - data.count(b"\r\n")
+    if len(data) > limit or lines + int(not data.endswith((b"\r", b"\n"))) > 2000:
+        raise ValueError("--diagnostics accepts at most 2000 lines and 2 MiB")
+    if not data.strip():
+        raise ValueError("--diagnostics needs non-empty build output")
+    if b"\0" in data or data.removeprefix(codecs.BOM_UTF8).startswith(b"VimCrypt~"):
+        raise ValueError("--diagnostics needs a plain text log")
+    if not sys.stdout.isatty():
+        raise ValueError("--diagnostics needs an interactive terminal for Vim")
+    vim = shutil.which("vim")
+    if not vim:
+        raise ValueError("Install Vim 9.1 or newer")
+    terminal_environment(env)
+    env.pop("JVIDE_OPEN_AT", None)
+    # No user data in Ex commands, argv or the environment. Vim '-' reads
+    # its keystrokes on stderr and duplicates it onto stdin for :! commands.
+    argv = [vim, "-N", "-u", str(VIMRC), "--cmd", "let g:jvide_diagnostic_cwd = getcwd()",
+            "+call JVideOpenDiagnostics()", "-"]
+    with tempfile.TemporaryFile() as log:
+        log.write(data)
+        log.seek(0)
+        os.dup2(log.fileno(), 0)
+        if not sys.stderr.isatty():
+            with open(os.ttyname(1), "r+b", buffering=0) as terminal:
+                os.dup2(terminal.fileno(), 2)
+        os.execve(vim, argv, env)
+
+
 def in_place(files, layout, env, *, search=False, counts=None):
     vim = shutil.which("vim")
     if not vim:
@@ -2017,7 +2067,7 @@ COMPLETION_FLAGS = (
     "-H", "--host", "--here", "--tui", "--terminal", "--workspace",
     "--vsplit", "--split", "--tabs", "--literal", "--at",
     "--session", "--last-session",
-    "--files-from", "--locations-from", "--review-from", "--rg-json", "--grep", "--git-changes",
+    "--diagnostics", "--files-from", "--locations-from", "--review-from", "--rg-json", "--grep", "--git-changes",
     "--changed-lines", "--changed-files", "--change-context",
     "--fixed-strings", "--ignore-case", "--word-regexp", "--multiline", "--hidden",
     "--type", "--type-not", "--glob", "--exclude-glob", "--max-depth",
@@ -2235,6 +2285,8 @@ def main():
 
     search_grp = parser.add_argument_group("Input Sources & Search")
     sources = search_grp.add_mutually_exclusive_group()
+    sources.add_argument("--diagnostics", metavar="FILE",
+                         help="jump to build errors from a log or - for stdin (implies --tui)")
     sources.add_argument("--files-from", metavar="FILE",
                          help="read one path or location per line, or use - for stdin (implies --tui)")
     sources.add_argument("--locations-from", metavar="FILE",
@@ -2374,7 +2426,8 @@ def main():
     if args.version or args.completion:
         # Never send a version or completion script to a result pipeline.
         if (args.paths or args.host or args.mode or args.layout or has_session or filterable or args.export
-                or args.files_from is not None or args.locations_from is not None or args.at is not None):
+                or args.files_from is not None or args.locations_from is not None or args.at is not None
+                or args.diagnostics is not None):
             flag = "--version" if args.version else "--completion"
             parser.error(f"Run {flag} separately from an editor launch or export")
         if args.version:
@@ -2383,7 +2436,7 @@ def main():
             emit_completion(args.completion)
         return
     if has_session:
-        if (filterable or args.files_from is not None or args.locations_from is not None
+        if (filterable or args.files_from is not None or args.locations_from is not None or args.diagnostics is not None
                 or args.paths or args.at is not None or args.layout or args.host
                 or args.mode not in (None, "tui") or args.doctor or args.setup_debug or args.export):
             parser.error("--session and --last-session open a saved session in this terminal without other inputs")
@@ -2475,6 +2528,17 @@ def main():
     if args.null and not (args.files_from is not None or args.locations_from is not None
                           or path_lists or args.export in ("--print-paths", "--print-locations")):
         parser.error("--null needs a file, path or location list")
+    if args.diagnostics is not None:
+        if (args.mode not in (None, "tui") or args.host or args.paths or args.literal or args.layout
+                or args.at is not None or args.doctor or args.setup_debug):
+            parser.error("--diagnostics replaces paths and opens in this terminal")
+        if not VIMRC.is_file():
+            parser.error(f"JVide checkout missing at {ROOT}")
+        try:
+            open_diagnostics(args.diagnostics, env)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
     if input_source is not None or filterable:
         if (args.mode not in (None, "tui") or args.host or args.paths
                 or args.at is not None or args.doctor or args.setup_debug):

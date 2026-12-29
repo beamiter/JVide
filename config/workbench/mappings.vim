@@ -51,6 +51,7 @@ const LOCAL_KEYS = [
   ['cO', 'JVideColorToggle', 'toggle-color-preview'],
   ['vt', 'JVideTerminal', 'open-project-shell-window'],
   ['vT', 'JVideTerminals', 'choose-terminal-host'],
+  ['vB', 'JVideBuildLog', 'return-to-build-log'],
   ['vf', 'JVideFile', 'browse-this-file'],
   ['vi', 'VimrcInspector', 'toggle-file-inspector'],
   ['vI', 'VimrcInspectorFocus', 'focus-file-inspector'],

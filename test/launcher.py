@@ -52,7 +52,12 @@ class Launcher(unittest.TestCase):
 import os, sys, json
 env = {k:os.getenv(k) for k in ('JTERM_VIM9_VIMRC','VIMINIT','JVIDE_OPEN_AT')}
 env.update((k,v) for k,v in os.environ.items() if k.startswith(('JTERM_VIM9_', 'JTERM_JVIDE_', 'JVIDE_')))
-print(json.dumps([sys.argv, os.getcwd(), env]))
+result = [sys.argv, os.getcwd(), env]
+if '+call JVideOpenDiagnostics()' in sys.argv:
+    import hashlib
+    ttys = [os.isatty(fd) for fd in range(3)]
+    result.extend([ttys, None if ttys[0] else hashlib.sha256(sys.stdin.buffer.read()).hexdigest()])
+print(json.dumps(result))
 """)
         path.chmod(0o700)
 
@@ -63,7 +68,7 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
         self.assertEqual(proc.returncode == 0, ok, proc.stderr)
         return json.loads(proc.stdout) if ok else proc.stderr
 
-    def tty(self, *args, stdin=True, stdout=True, payload=None):
+    def tty(self, *args, stdin=True, stdout=True, payload=None, status=0):
         # Exercise isatty() on both descriptors. Each probe writes a single
         # short line, small enough to fit in the PTY until the child exits.
         master, slave = pty.openpty()
@@ -73,8 +78,10 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
                                   stdin=source if payload is None else None, input=payload,
                                   stdout=slave if stdout else subprocess.PIPE,
                                   stderr=subprocess.PIPE, timeout=12, check=False)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, status, proc.stderr)
             self.assertFalse((self.cwd / "BAD").exists())
+            if status:
+                return proc.stderr
             os.set_blocking(master, False)
             return os.read(master, 4096) if stdout else proc.stdout
         finally:
@@ -233,6 +240,88 @@ print(json.dumps([sys.argv, os.getcwd(), env]))
             self.invoke(*mode, "a", "b", ok=False)
         for bad in (("a", "."), (".", "a"), ("a", self.source.name + ":0"), ("a", "b\n")):
             self.invoke("--tui", *bad, ok=False)
+
+    def diagnostics(self, data, *args, payload=None):
+        argv, cwd, env, ttys, digest = json.loads(self.tty(*args, payload=payload))
+        self.assertEqual(argv, [str(self.bin / "vim"), "-N", "-u", str(self.profile),
+                                "--cmd", "let g:jvide_diagnostic_cwd = getcwd()",
+                                "+call JVideOpenDiagnostics()", "-"])
+        self.assertEqual(cwd, str(self.cwd))
+        # Vim reads the log from stdin and uses stderr for the keyboard.
+        self.assertEqual(ttys, [False, True, True])
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        return env
+
+    def test_diagnostics_stays_in_each_terminal_and_isolates_the_log(self):
+        self.env.update(JVIDE_HOST="frost", JTERM_JVIDE_TUI="title-v1", JTERM_JVIDE_BACKGROUND="light",
+                        JTERM_VIM9_AUTO_GUI="1", JTERM_VIM9_VIMRC="old", VIMINIT=PROFILE_INIT,
+                        JTERM_VIM9_ROOT="old", JTERM_VIM9_ADDR="old", JTERM_VIM9_TOKEN="private-test",
+                        JTERM_VIM9_CONFIG="old", JTERM_VIM9_FRONTEND="old", JTERM_VIM9_SHIM_DIR="old",
+                        JTERM_VIM9_HOST_SOCKET="old", JTERM_VIM9_HOST_TOKEN="private-test",
+                        JVIDE_OPEN_AT="old", JVIDE_MATCH_LENGTHS="old", JVIDE_MATCH_RANGES="old",
+                        JVIDE_HUNK_DIGESTS="old")
+        # Both a source and a log with a location-like suffix exist.
+        log = self.cwd / (self.source.name + ":2:4")
+        data = f"\x1b[31m{self.source.name}:2:4: error: 私有信息\x1b[0m\r\n:!touch BAD".encode()
+        log.write_bytes(data)
+        for host in HOSTS:
+            self.env["TERM_PROGRAM"] = host + "-kitty"
+            for source, payload in ((log.name, None), ("-", data)):
+                with self.subTest(host=host, source=source):
+                    env = self.diagnostics(data, "--diagnostics", source, payload=payload)
+                    self.assertEqual(env, {"JTERM_VIM9_VIMRC": None, "VIMINIT": None, "JVIDE_OPEN_AT": None,
+                                           "JTERM_VIM9_AUTO_GUI": "0", "JVIDE_HOST": "frost",
+                                           "JTERM_JVIDE_TUI": "title-v1", "JTERM_JVIDE_BACKGROUND": "light"})
+
+    def test_diagnostics_distinguishes_literal_names_from_stdin(self):
+        self.env["VIMINIT"] = "personal setting"
+        for path in ("-", "--terminal"):
+            (self.cwd / path).write_bytes(b"log on disk")
+        for args in (("--diagnostics", "./-"), ("--diagnostics=--terminal",)):
+            env = self.diagnostics(b"log on disk", "--tui", *args, payload=b"unrelated stdin")
+            self.assertEqual(env["VIMINIT"], "personal setting")
+        self.diagnostics(b"piped log", "--diagnostics", "-", payload=b"piped log")
+
+    def test_diagnostics_enforces_byte_and_line_limits_on_files_and_stdin(self):
+        limit = 2 * 1024 * 1024
+        log = self.cwd / "build.log"
+        cases = [(b"x" * limit, None), (b"x" * (limit + 1), b"2 MiB"),
+                 (b"", b"non-empty"), (b" \t\r\n", b"non-empty"),
+                 (b"x\0y", b"plain text"), (b"VimCrypt~03!test", b"plain text"),
+                 (b"\xef\xbb\xbfVimCrypt~03!test", b"plain text")]
+        for eol in (b"\n", b"\r\n", b"\r"):
+            line = b"x" + eol
+            cases.extend([(line * 2000, None), (line * 1999 + b"x", None),
+                          (line * 2000 + eol, b"2000 lines"), (line * 2000 + b"x", b"2000 lines")])
+        for data, reason in cases:
+            log.write_bytes(data)
+            for source, payload in ((log.name, None), ("-", data)):
+                with self.subTest(source=source, size=len(data), ending=data[-4:]):
+                    if reason is None:
+                        self.diagnostics(data, "--diagnostics", source, payload=payload)
+                    else:
+                        error = self.tty("--diagnostics", source, payload=payload, status=2)
+                        self.assertIn(reason, error)
+
+    def test_diagnostics_requires_a_terminal_and_a_regular_log_or_pipe(self):
+        (self.cwd / "link").symlink_to(self.source)
+        os.mkfifo(self.cwd / "fifo")
+        for source in ("link", "fifo", ".", "missing"):
+            with self.subTest(source=source):
+                self.tty("--diagnostics", source, status=2)
+        self.assertIn(b"Pipe build output", self.tty("--diagnostics", "-", status=2))
+        self.assertIn(b"interactive terminal", self.exported("--diagnostics", "-", payload=b"x", status=2))
+        self.assertIn(b"interactive terminal", self.exported("--diagnostics", self.source, status=2))
+
+    def test_diagnostics_rejects_conflicting_inputs_and_modes(self):
+        self.tty("--diagnostics", status=2)
+        for extra in (("--here",), ("--workspace",), ("--terminal",), ("--host", "anvil"), ("--literal",),
+                      ("--split",), ("--at", "1:2"), ("--doctor",), ("--setup-debug",), ("--session", "test"),
+                      ("--last-session",), ("--version",), ("--completion", "bash"), ("--files-from", "-"),
+                      ("--locations-from", "-"), ("--review-from", "-"), ("--rg-json", "-"), ("--grep", "x"),
+                      ("--git-changes",), ("--print-paths",), ("--null",), (self.source.name,)):
+            with self.subTest(extra=extra):
+                self.tty("--diagnostics", self.source, *extra, status=2)
 
     def test_file_list_keeps_order_spaces_locations_and_literal_names(self):
         self.env.update(JVIDE_HOST="frost", JTERM_VIM9_HOST_TOKEN="old", JVIDE_OPEN_AT="old")
@@ -2961,6 +3050,7 @@ autocmd VimEnter * call writefile([json_encode([expand('%:p'), line('.'), col('.
         for shell, token in (("bash", "_jvide_complete"), ("zsh", "#compdef jvide"), ("fish", "complete -c jvide")):
             out = self.tty("--completion", shell).decode()
             self.assertIn(token, out)
+            self.assertIn("diagnostics", out)
             self.assertIn("group-size", out)
             self.assertIn("group-by", out)
             self.assertIn("item position line file", out)

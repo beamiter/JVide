@@ -196,6 +196,17 @@ if !empty($JVIDE_OPEN_AT)
 endif
 execute 'source ' .. fnameescape(g:jvide_root .. '/config/init.vim')
 
+# Only --diagnostics treats stdin as a build log. Protect it before the
+# first read, even with personal StdinRead hooks or 'eventignore'. The
+# startup callback restores the modeline count before opening source files.
+if !v:vim_did_enter && exists('g:jvide_diagnostic_cwd')
+  b:jvide_build_directory = g:jvide_diagnostic_cwd
+  unlet g:jvide_diagnostic_cwd
+  g:jvide_log_modelines = &modelines
+  set modelines=0
+  setlocal nomodeline noswapfile noundofile
+endif
+
 # Ordinary multi-file launches may have neither a layout nor any initial
 # line numbers, so no JVideOpen* callback is guaranteed. Follow the review
 # default after loading personal settings and before SimpleCC's VimEnter.

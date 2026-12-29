@@ -117,8 +117,8 @@ export def StackFrame(line: string, rust: bool): dict<any>
   if empty(parts)
     return {}
   endif
-  var path = parts[1]
   if !rust
+    var path = parts[1]
     # Only strip a function label around a parenthesized location.
     # A bare Vitest path can itself contain spaces and parentheses.
     if line[-1] ==# ')'
@@ -126,14 +126,18 @@ export def StackFrame(line: string, rust: bool): dict<any>
     elseif line =~# '\m^at '
       path = substitute(path, '\m^async \ze\%(/\|\.\.\?/\|file://\)', '', '')
     endif
-    path = FramePath(path)
+    parts[1] = FramePath(path)
   endif
+  return Frame(parts, line, rust ? 'E' : '', !rust)
+enddef
+
+def Frame(parts: list<string>, text: string, kind: string, utf16: bool): dict<any>
   var lnum = str2nr(parts[2])
   var col = empty(parts[3]) ? 1 : str2nr(parts[3])
-  if empty(path) || lnum < 1 || lnum > 2147483647 || col < 1 || col > 2147483647
+  if empty(parts[1]) || lnum < 1 || lnum > 2147483647 || col < 1 || col > 2147483647
     return {}
   endif
-  return {path: path, lnum: lnum, col: col, utf16: !rust, text: line, type: rust ? 'E' : ''}
+  return {path: parts[1], lnum: lnum, col: col, utf16: utf16, text: text, type: kind}
 enddef
 
 # C1 controls and UTF-8 encodings of surrogate code points can survive
@@ -161,20 +165,63 @@ def FramePath(path: string): string
   return Plain(decoded) ? decoded : ''
 enddef
 
-# Terminal scrollback may contain SGR colours, shell prompts and unrelated
-# output. Never interpret cursor movement, hyperlinks or control sequences.
-def Diagnostic(raw: string): dict<any>
-  if strlen(raw) > 8192
-    return {}
-  endif
+# GCC appends ESC[K to SGR. Only remove a clear paired with a colour
+# change. Keep line numbers stable in both the parser and the log view.
+export def LogText(raw: string): string
   var text = substitute(raw, '\m^\%uFEFF\|\r$', '', 'g')
-  text = substitute(text, '\m\e\[[0-9;:]*m', '', 'g')
-  text = substitute(text, '\t', ' ', 'g')
-  if !Plain(text)
-    return {}
+  return substitute(text, '\m\e\[[0-9;:]*m\%(\e\[K\)\?', '', 'g')
+enddef
+
+# Keep invalid lines as empty separators so messages cannot cross them.
+def DiagnosticLine(raw: string): string
+  if strlen(raw) > 8192
+    return ''
   endif
-  text = trim(text)
-  if text =~? '^file://'
+  var text = substitute(LogText(raw), '\t', ' ', 'g')
+  return Plain(text) ? text : ''
+enddef
+
+# pytest --tb=short prints the failing expression, sometimes a caret
+# underline, then the exception. Do not search past another stack frame.
+def PytestMessage(item: dict<any>, lines: list<string>, index: number)
+  if item.text !~# '\m^in \S\+$'
+    # --tb=line repeats the E summary after the file and line number.
+    if index > 0 && trim(lines[index - 1], ' ', 2) ==# 'E   ' .. item.text
+      item.type = 'E'
+    endif
+    return
+  endif
+  var offset = index + 1
+  var next = get(lines, offset, '')
+  if next =~# '\m^    \s*\S' && empty(Parse(next))
+    offset += 1
+    if get(lines, offset, '') =~# '\m^    [ ~^]*\^[ ~^]*$'
+      offset += 1
+    endif
+  endif
+  var summary = get(lines, offset, '')
+  if summary =~# '\m^E   \S'
+    item.text ..= ': ' .. trim(strpart(summary, 4))
+    item.type = 'E'
+  endif
+enddef
+
+def Diagnostic(lines: list<string>, index: number): dict<any>
+  var text = trim(lines[index])
+  if empty(text)
+    return {}
+  elseif text =~# '\m^-->\s'
+    # rustc's primary span follows its header directly. Preserve standalone
+    # arrows and take the final two numbers even for paths ending in :digits.
+    var span = matchlist(text, '\m^-->\s\+\(\S.*\):\(\d\+\):\(\d\+\)$')
+    if !empty(span)
+      var header = index > 0 ? trim(lines[index - 1]) : ''
+      if header =~# '\m^\%(error\|warning\)\%(\[E\d\{4}\]\)\?:\s\+\S'
+        return Frame(span, header, toupper(header[0]), false)
+      endif
+      return Frame(span, trim(strpart(text, 3)), '', false)
+    endif
+  elseif text =~? '^file://'
     return StackFrame(text, false)
   elseif text =~# '\m^\%(thread\|at\|❯\)\s'
     var item = StackFrame(text, text =~# '^thread ')
@@ -184,23 +231,24 @@ def Diagnostic(raw: string): dict<any>
   endif
   var frame = matchlist(text, '\m^File "\(.\+\)", line \(\d\+\)\%(, .*\)\?$')
   if empty(frame)
-    return Parse(text)
+    var item = Parse(text)
+    if !empty(item) && item.path =~# '\m\.py$' && text =~# '\m\.py:\d\+: '
+      PytestMessage(item, lines, index)
+    endif
+    return item
   endif
   # Never turn a literal traceback path ending in :digits into another
   # file's line number by re-parsing it as colon-delimited tool output.
-  var lnum = str2nr(frame[2])
-  return lnum > 0 && lnum <= 2147483647
-    ? {path: frame[1], lnum: lnum, col: 1, utf16: false, text: text, type: ''} : {}
+  return Frame(frame, text, '', false)
 enddef
 
 export def Collect(task: dict<any>, cwd: string = ''): list<dict<any>>
   var rows: list<dict<any>> = []
   var paths: dict<string> = {}
   var cache: dict<any> = {files: {}, columns: {}, budget: 8388608, scan: 8388608}
-  var index = 0
-  for raw in task.lines
-    index += 1
-    var item = empty(cwd) ? Parse(raw) : Diagnostic(raw)
+  var lines: list<string> = empty(cwd) ? task.lines : mapnew(task.lines, (_, raw) => DiagnosticLine(raw))
+  for index in range(len(lines))
+    var item = empty(cwd) ? Parse(lines[index]) : Diagnostic(lines, index)
     if empty(item)
       continue
     endif
@@ -214,21 +262,24 @@ export def Collect(task: dict<any>, cwd: string = ''): list<dict<any>>
     endif
     var col = ExportColumn(item, path, cache)
     var row: dict<any> = {filename: path, lnum: item.lnum, col: col, text: item.text, type: item.type}
+    # Task views prepend a title. A piped log preserves the original lines.
     if empty(cwd)
-      row.user_data = {task_id: task.id, log_line: index + 1}
+      row.user_data = {task_id: task.id, log_line: index + 2}
+    elseif get(task, 'indexed', false)
+      row.user_data = {log_line: index + 1}
     endif
     add(rows, row)
   endfor
   return rows
 enddef
 
-export def Diagnostics(root: string, cwd: string, lines: list<string>): list<dict<any>>
+export def Diagnostics(root: string, cwd: string, lines: list<string>, indexed: bool = false): list<dict<any>>
   var seen: dict<bool> = {}
   var rows: list<dict<any>> = []
-  for row in Collect({root: root, lines: lines}, cwd)
+  for row in Collect({root: root, lines: lines, indexed: indexed}, cwd)
     # Watch mode often emits the same message again. Retain multiple
-    # distinct problems at one address, in the order the tool printed them.
-    var key = string(row)
+    # distinct problems at one address, keeping each first physical log line.
+    var key = string([row.filename, row.lnum, row.col, row.type, row.text])
     if !has_key(seen, key)
       seen[key] = true
       add(rows, row)

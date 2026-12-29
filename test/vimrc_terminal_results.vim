@@ -92,6 +92,91 @@ const JEST = 'at Object.toBe (' .. JS .. ':1:4)'
 const NODE = 'at async ' .. URL .. ':1:4'
 writefile(['price', 'cost'], RUST)
 writefile(['文🙂x'], JS)
+
+# GCC emits EL immediately after each colour change. Clang uses SGR alone.
+# Neither cursor movement nor a standalone erase sequence is a colour.
+const CFILE = ROOT .. '/src/单价 test.c'
+writefile(['int main(void) { int x; return missing; }'], CFILE)
+const GCC = "\e[01m\e[K单价 test.c:1:32:\e[m\e[K \e[01;31m\e[Kerror: \e[m\e[K"
+const CLANG = "\e[1m单价 test.c:1:22: \e[0m\e[0;1;35mwarning: \e[0m\e[1munused 'x'\e[0m"
+const COMPILE = Results.Diagnostics(ROOT, ROOT .. '/src', [
+  GCC .. "‘\e[01m\e[Kmissing\e[m\e[K’ undeclared\r",
+  '单价 test.c:1:32: error: ‘missing’ undeclared',
+  CLANG, "\e[01m\e[K单价 test.c:1:32:\e[m\e[K \e[01;36m\e[Knote: \e[m\e[Ksee here",
+  "\e[K单价 test.c:1:1: error: erase", GCC .. "\e[2Kfull erase", GCC .. "\e[3Cmove",
+  "\e[1m\e[K../link/bad.py:1:32:\e[m\e[K error: outside",
+])
+assert_equal([
+  [CFILE, 1, 32, 'E', 'error: ‘missing’ undeclared'],
+  [CFILE, 1, 22, 'W', "warning: unused 'x'"],
+  [CFILE, 1, 32, 'I', 'note: see here'],
+], mapnew(COMPILE, (_, row) => [row.filename, row.lnum, row.col, row.type, row.text]))
+assert_false(bufloaded(CFILE))
+
+# A rustc header belongs only to the immediately following primary span.
+# Invalid lines and spans outside the project must break the association.
+const ARROW = '  --> 单价 test.rs:2:4'
+const CARGO = Results.Diagnostics(ROOT, ROOT .. '/src', [
+  "\e[1m\e[91merror[E0308]\e[0m\e[1m: mismatched types\e[0m\r",
+  " \e[1m\e[94m--> \e[0m单价 test.rs:2:4\r", 'error[E0308]: mismatched types', ARROW,
+  'warning: unused import', ARROW, 'error: missing lifetime', ARROW,
+  'error: stale', 'warning: new', ' --> 单价 test.rs:1:3',
+  ' --> 单价 test.rs:1:2', 'error: stale', ' --> ../link/bad.py:1:2', ARROW,
+  'error: colon in name', ' --> main.ts:10:2:3',
+  'error: invalid column', ' --> 单价 test.rs:1:0',
+  'error: overflow', ' --> 单价 test.rs:2147483648:2',
+])
+assert_equal([
+  [RUST, 2, 4, 'E', 'error[E0308]: mismatched types'],
+  [RUST, 2, 4, 'W', 'warning: unused import'],
+  [RUST, 2, 4, 'E', 'error: missing lifetime'],
+  [RUST, 1, 3, 'W', 'warning: new'],
+  [RUST, 1, 2, '', '单价 test.rs:1:2'],
+  [RUST, 2, 4, '', '单价 test.rs:2:4'],
+  [FRAME, 2, 3, 'E', 'error: colon in name'],
+], mapnew(CARGO, (_, row) => [row.filename, row.lnum, row.col, row.type, row.text]))
+for gap in ['', ' |', '   Compiling example', "\e[2J", repeat('x', 8193),
+    "error: bad \xff", 'error[E30]: bad code', 'warning:', 'prefix error: message']
+  const stale = Results.Diagnostics(ROOT, ROOT .. '/src', ['error: wrong', gap, ARROW])
+  assert_equal([['', '单价 test.rs:2:4']], mapnew(stale, (_, row) => [row.type, row.text]))
+endfor
+
+# With pytest --tb=short only the failing frame gets the E summary, even
+# when several frames appear consecutively. --tb=line repeats the message.
+const PYFILE = ROOT .. '/shared.py'
+const SHORT = Results.Diagnostics(ROOT, ROOT, [
+  'shared.py:1: in test_price', '    check()',
+  "\e[1m\e[31mshared.py\e[0m:2: in check", "    \e[94massert\e[0m 1 == 2",
+  "\e[31mE   assert 1 == 2\e[0m", 'E    +  where 1 = cost()',
+  'shared.py:3: in test_one_line', '    def test_one_line(): assert False',
+  '                         ^^^^^^^^^^^^', 'E   assert False',
+  'shared.py:4: in test_no_source', 'E   RuntimeError: oops',
+  'E   RuntimeError: failure', PYFILE .. ':5: RuntimeError: failure',
+  'shared.py:6: in interrupted', '    call()', '', 'E   wrong',
+  'shared.py:7: in unrelated', '    link/bad.py:9: in helper', 'E   outside',
+  'shared.py:8: in invalid', "    \e[2J", 'E   wrong',
+  'shared.py:9: in invalid_error', "E   invalid\e[2J",
+])
+assert_equal([
+  [1, '', 'in test_price'], [2, 'E', 'in check: assert 1 == 2'],
+  [3, 'E', 'in test_one_line: assert False'], [4, 'E', 'in test_no_source: RuntimeError: oops'],
+  [5, 'E', 'RuntimeError: failure'], [6, '', 'in interrupted'],
+  [7, '', 'in unrelated'], [8, '', 'in invalid'], [9, '', 'in invalid_error'],
+], mapnew(SHORT, (_, row) => [row.lnum, row.type, row.text]))
+assert_false(bufloaded(PYFILE))
+
+# Indexed logs use the physical location line, not the message line. The
+# first occurrence wins even if a watcher reprints identical diagnostics.
+const MIXED = [
+  'running tests', 'error[E0308]: mismatch', ARROW, 'error[E0308]: mismatch', ARROW,
+  '  --> ../link/bad.py:1:2', '../shared.py:5: in test_price', '    check()', 'E   failed',
+  '', CLANG, '../shared.py:5: in test_price', 'E   failed', CLANG,
+]
+const INDEXED = Results.Diagnostics(ROOT, ROOT .. '/src', MIXED, true)
+assert_equal([{log_line: 3}, {log_line: 7}, {log_line: 11}], mapnew(INDEXED, (_, row) => row.user_data))
+assert_equal(Results.Diagnostics(ROOT, ROOT .. '/src', MIXED),
+  mapnew(INDEXED, (_, row) => filter(copy(row), (key, _) => key !=# 'user_data')))
+
 const FRAMES = Results.Diagnostics(ROOT, ROOT .. '/src', [
   "  \e[31m" .. PANIC .. "\e[0m\r", PANIC, OLD,
   VITEST, JEST, NODE, 'at run (' .. URL .. ':1:3)',

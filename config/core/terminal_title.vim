@@ -1,5 +1,7 @@
 vim9script
 
+import './terminal_location.vim' as Location
+
 # A local shell advertises the host's title stack. Never use this capability
 # in a nested terminal, or take over a user's title (including :set notitle).
 def UserSet(option: string): bool
@@ -46,7 +48,7 @@ endif
 &t_te = restore .. leave
 
 def FileLabel(path: string): string
-  if !g:VimrcTerminalPath(path)
+  if empty(Location.PublicTarget(path))
     return ''
   endif
   var name = fnamemodify(path, ':t')
@@ -57,6 +59,7 @@ enddef
 var active = true
 var previous = ''
 var source = ''
+var source_modified = false
 var label = ''
 var watched = 0
 var listener = 0
@@ -103,7 +106,7 @@ def OtherChanges(): bool
     if buf != bufnr() && info.changed && info.listed && info.loaded
         && empty(getbufvar(buf, '&buftype')) && empty(getbufvar(buf, '&key', ''))
         && bufname(buf) !~# '^\a[[:alnum:]+.-]*://' && g:VimrcProjectBuffer(buf)
-        && g:VimrcTerminalPath(info.name)
+        && !empty(Location.PublicTarget(info.name))
       return true
     endif
   endfor
@@ -111,13 +114,17 @@ def OtherChanges(): bool
 enddef
 
 def Invalidate()
+  # The same absolute name can now point at a protected file. Resolve
+  # both the label and other edits again on the next refresh.
+  source = ''
+  label = ''
   stale = true
 enddef
 
 # Background jobs and batch edits may use setbufline() in hidden files.
 # Vim has no TextChanged event for them. Recheck at rest or focus change.
 def Recheck()
-  stale = true
+  Invalidate()
   if has('timers')
     Schedule(bufnr())
   endif
@@ -127,16 +134,19 @@ def Marker(): string
   if &modified
     return ' [+]'
   endif
-  if !get(g:, 'jvide_terminal_title_others', $JTERM_JVIDE_TUI ==# 'title-v1')
-    return ''
+  var offered = $JTERM_JVIDE_TUI ==# 'title-v1'
+  if get(g:, 'jvide_terminal_title_others', offered)
+    # SafeState also fires on cursor motion. Scan modified buffers only
+    # after a switch or an operation that could affect another buffer.
+    if stale
+      other_changes = OtherChanges()
+      stale = false
+    endif
+    if other_changes
+      return ' [*]'
+    endif
   endif
-  # SafeState also fires on cursor motion. Scan modified buffers only
-  # after a switch or an operation that could affect another buffer.
-  if stale
-    other_changes = OtherChanges()
-    stale = false
-  endif
-  return other_changes ? ' [*]' : ''
+  return (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered) ? ' [RO]' : ''
 enddef
 
 def Refresh()
@@ -149,8 +159,11 @@ def Refresh()
     return
   endif
   var path = g:VimrcLocalProjectSource() && !(exists('+key') && !empty(&key)) ? expand('%:p') : ''
-  if path !=# source
+  # Verify the link before publishing an edit, without statting the
+  # path on every keypress or subsequent change to the same dirty file.
+  if path !=# source || &modified != source_modified
     source = path
+    source_modified = &modified
     label = FileLabel(path)
     stale = true
   endif
@@ -172,6 +185,7 @@ enddef
 
 def Resume()
   previous = ''
+  Invalidate()
   Refresh()
 enddef
 
@@ -191,6 +205,7 @@ def Start()
       autocmd SafeState * call Refresh()
       autocmd BufEnter,BufDelete,BufFilePost * call Invalidate()
       autocmd OptionSet modified,buflisted,buftype,binary,key call Invalidate()
+      autocmd OptionSet readonly,modifiable call Recheck()
       autocmd CmdlineLeave : call Invalidate()
       autocmd CursorHold,FocusLost,FocusGained,BufWritePost * call Recheck()
       autocmd ShellCmdPost,VimResume * call Resume()
