@@ -2618,11 +2618,20 @@ autocmd VimEnter * call Record()
             self.assertEqual(json.loads(result.read_text()), [prompt, 0, 2])
             result.unlink()
 
+        check(0, "--tui", source.name)  # forge-kitty
+        self.env["TERM_PROGRAM"] = "other"
         check(1, "--tui", source.name)
         check(0, "--tui", source.name, self.source.name)
         check(0, "--tabs", source.name, self.source.name)
         check(0, "--git-changes")
+        for host in HOSTS:
+            self.env["TERM_PROGRAM"] = host
+            check(0, "--tui", source.name)
+        self.env["SSH_CONNECTION"] = "remote"
+        check(1, "--tui", source.name)
+        del self.env["SSH_CONNECTION"]
         (self.home / ".vimrc.before").write_text("let g:simplecc_prompt_install = 1\n")
+        check(1, "--tui", source.name)
         check(1, "--tui", source.name, self.source.name)
         check(1, "--tabs", source.name, self.source.name)
         check(1, "--git-changes")

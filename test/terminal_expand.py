@@ -27,7 +27,7 @@ class Expand(unittest.TestCase):
                     self.skipTest("Preview clicks require KeyInputPre")
                 self.pty.send("80G0i改\x1b08l:SimpleFinderBuffers text\r")
                 menu = self.pty.wait(lambda s: "80:11 [+]" in s["finder_title"])
-                self.assertIn("F4 放大", menu["finder_note"])
+                self.assertIn("[放大]", menu["finder_note"])
                 pos = menu["finder_pos"]
                 row = pos["core_line"] + menu["finder_rows"].index(self.pty.source[80])
                 col = pos["core_col"] + 10  # Right half of 文.
@@ -36,7 +36,7 @@ class Expand(unittest.TestCase):
                 self.pty.wait(lambda s: "选中 81:11" in s["finder_title"])
                 self.pty.send(f"\x1b[<65;{col};{row}M")
                 picked = self.pty.wait(lambda s: s["finder_rows"][0] == menu["finder_rows"][1])
-                self.pty.send(F4)
+                self.pty.finder_click(picked, "放大")
                 big = self.preview("81:11")
                 self.assertEqual((big["marked"], big["popups"]), ("文", 2))
                 self.pty.send("/083\r")

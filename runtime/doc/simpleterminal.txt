@@ -142,7 +142,15 @@ Requires Vim 9.1 with |+terminal| and |+popupwin|.
                 A star marks the current session. Search by #buffer, @alias
                 or launch directory. The path stays the same if you run cd
                 in the shell. Press CTRL-E to preview session details when
-                there is room. Long paths can be clipped in narrow previews.
+                there is room. The details preview wraps long paths and
+                never shows terminal output. Home directories may appear
+                as ~ in the list. The absolute path is still searchable.
+
+                With direct terminal mouse support, select a row and
+                click [详情] for details or [恢复] to resume it. [返回]
+                dismisses the list. Use [导入报错] for quickfix or
+                [位置列表] for the current window's location list.
+                Narrow panels show only the controls that fit.
 
                 Enter restores the selected running shell in job mode.
                 With |:JVideDiagnostics|, CTRL-V imports errors into

@@ -157,6 +157,11 @@ Default('simpletreesitter_max_buffer_bytes', 5 * 1024 * 1024)
 # SimpleCC：统一接管键位，禁用自动下载语言服务器。
 Default('simplecc_no_default_maps', 1)
 Default('simplecc_auto_install', 0)
+if g:VimrcLocalTerminal()
+  # Asynchronous install dialogs can be covered by a terminal redraw
+  # while still consuming the next click or Enter intended for the file.
+  Default('simplecc_prompt_install', 0)
+endif
 Default('simplecc_auto_start', 1)
 Default('simplecc_auto_complete', 1)
 Default('simplecc_native_completion', 1)

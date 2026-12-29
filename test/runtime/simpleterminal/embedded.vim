@@ -97,6 +97,7 @@ try
   endfor
   call assert_true(simpleterminal#PickLocal())
   call assert_notmatch('报错', g:picker.hint, 'standalone picker has no diagnostics provider')
+  call assert_equal({'edit': '恢复', 'preview': '详情'}, g:picker.buttons)
   let g:reads = []
   function! JVideSessionDiagnostics(buf, visit, location) abort
     let output = simpleterminal#LocalOutput('', a:buf, a:visit)
@@ -104,6 +105,8 @@ try
   endfunction
   call assert_true(simpleterminal#PickLocal('@first'))
   call assert_match('\^V 报错 \^X 位置', g:picker.hint)
+  call assert_equal('导入报错', g:picker.buttons.vsplit)
+  call assert_equal('位置列表', g:picker.buttons.split)
   call assert_equal('@first', g:picker.query)
   call assert_equal(v:false, g:picker.initial_preview)
   call assert_equal(2, len(g:picker.items))

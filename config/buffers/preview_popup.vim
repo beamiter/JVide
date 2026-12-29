@@ -56,7 +56,8 @@ def Render(id: number, menu: dict<any>, current: number = 1)
   # into a shorter file. Position the largest possible card first, then
   # trim the bottom without recentering or covering Vim's cursor.
   var height = max([1, min([17, &lines - 5])])
-  var fixed = Header.DiagnosticButtons(menu) && has_key(menu.browse, 'Move')
+  var diagnostic = Header.DiagnosticButtons(menu)
+  var fixed = diagnostic && has_key(menu.browse, 'Move')
   menu.height = View.MenuFrame(id, menu.width, height, fixed ? height : count, false, true)
   if fixed && count < menu.height
     popup_setoptions(id, {line: popup_getpos(id).line, minheight: count, maxheight: count})
@@ -73,10 +74,11 @@ def Render(id: number, menu: dict<any>, current: number = 1)
   var buf = menu.buf > 0 && getbufvar(menu.buf, 'changedtick', -1) == menu.tick ? menu.buf : 0
   var start = min([menu.anchor, menu.lnum])
   var stop = max([menu.anchor, menu.lnum])
+  var origin = diagnostic && menu.selected && menu.anchor == 0 ? menu.original[0] : 0
   for n in range(menu.first, last)
     var target = n == menu.lnum
     var selected = menu.anchor > 0 && n >= start && n <= stop
-    var marker = target ? '>' : selected ? '+' : ' '
+    var marker = target ? '>' : selected ? '+' : n == origin ? '!' : ' '
     var prefix = printf('%s %*d │ ', marker, digits, n)
     # Leave room for a wide glyph and clipped text on both sides, even
     # with five-digit line numbers in a narrow vertical split.

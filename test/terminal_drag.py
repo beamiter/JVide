@@ -150,6 +150,13 @@ function! Watch(timer) abort
       let s.finder_messages = execute('messages')
     endif
     let s.finder_note = empty(s.results) ? '' : getline('$')
+    let s.finder_buttons = {}
+    for name in ['打开', '放大', '左右分屏', '上下分屏', '预览', '收起', '返回']
+      let start = stridx(s.finder_note, '[' .. name .. ']')
+      if start >= 0
+        let s.finder_buttons[name] = screenpos(win_getid(), line('$'), start + 2)
+      endif
+    endfor
     if exists('g:watch_finder_colors')
       let s.finder_picker = !empty(filter(popup_list(), {_, p -> getwinvar(p, 'jvide_color_picker', 0)}))
       let s.finder_swatches = []
@@ -792,6 +799,64 @@ runtime plugin/simplefinder.vim
 let g:watch_finder = 1
 let g:simplefinder_preview = 1
 """
+
+    def finder_click(self, state, action):
+        cell = state["finder_buttons"][action]
+        self.mouse("down", cell["row"], cell["endcol"])
+        self.mouse("up", cell["row"], cell["endcol"])
+
+    def test_finder_footer_works_from_another_split_without_scrolling(self):
+        setup = self.finder_setup + "set sidescrolloff=8\nlet g:simplefinder_preview = 0\n"
+        with self.editor("Ember", setup) as source:
+            if not source["key_input"]:
+                self.skipTest("Finder clicks require KeyInputPre")
+            self.send("80Gzz07l:SimpleFinderBuffers text\r")
+            menu = self.wait(lambda s: "返回" in s.get("finder_buttons", {}))
+            self.mouse("down", 8, 12)
+            self.mouse("up", 8, 12)
+            before = self.wait(lambda s: s["name"] == "text" and s["windows"] == 2)
+            self.finder_click(menu, "返回")
+            after = self.wait(lambda s: s["windows"] == 1)
+            self.assertEqual((after["line"], after["col"]), (before["line"], before["col"]))
+
+    def test_finder_footer_double_click_does_not_reach_the_editor(self):
+        for action in ("打开", "返回", "左右分屏", "上下分屏"):
+            with self.subTest(action=action), self.editor("forge", self.finder_setup + "set mousetime=1000\n") as source:
+                if not source["key_input"]:
+                    self.skipTest("Finder clicks require KeyInputPre")
+                self.send("80Gzz07l:SimpleFinderBuffers text\r")
+                menu = self.wait(lambda s: action in s.get("finder_buttons", {}))
+                self.finder_click(menu, action)
+                self.finder_click(menu, action)
+                self.pump(.1)
+                editor = self.wait(lambda s: not s["results"])
+                self.assertEqual((editor["line"], editor["col"], editor["mode"]), (80, 8, "n"))
+                self.assertEqual(editor["windows"], 2 if "分屏" in action else 1)
+                # A subsequent, unrelated click still belongs to Vim.
+                self.mouse("down", editor["row"] - 1, editor["left"] + 3)
+                self.mouse("up", editor["row"] - 1, editor["left"] + 3)
+                self.wait(lambda s: s["line"] == 79)
+
+    def test_finder_footer_split_uses_the_selected_character(self):
+        for action in ("左右分屏", "上下分屏"):
+            with self.subTest(action=action), self.editor("Anvil", self.finder_setup) as source:
+                if not source["key_input"]:
+                    self.skipTest("Finder clicks require KeyInputPre")
+                self.send("80G0i改\x1b08l:SimpleFinderBuffers text\r")
+                menu = self.wait(lambda s: "80:11 [+]" in s["finder_title"])
+                self.assertIn("[打开] [放大] [左右分屏] [上下分屏]", menu["finder_note"])
+                y = menu["finder_pos"]["core_line"] + menu["finder_rows"].index(self.source[80])
+                x = menu["finder_pos"]["core_col"] + 10
+                self.mouse("down", y, x)
+                self.mouse("up", y, x)
+                chosen = self.wait(lambda s: "选中 81:11" in s["finder_title"])
+                self.finder_click(chosen, action)
+                split = self.wait(lambda s: not s["results"] and s["windows"] == 2)
+                self.assertEqual((split["name"], split["line"], split["col"]), ("text", 81, 11))
+                self.assertTrue(split["modified"])
+                self.assertEqual(split["peers"][0][0], source["origin"])
+                self.assertEqual(split["peers"][0][-1], [80, 11])
+                self.assertEqual(split["peers"][0][1] == split["first_row"], action == "左右分屏")
 
     def test_finder_preview_select_scroll_reset_and_split(self):
         for host in ("Anvil", "Forge-kitty", "Ember", "Frost", "Aether-kitty"):

@@ -1496,6 +1496,13 @@ simplefinder#Pick({spec})
                   CTRL-E to toggle the preview while picking.
           hint    optional single-line key hints, shown below the results.
                   Notices and errors take priority. Resume keeps this text.
+          buttons optional dictionary of captions for edit, vsplit, split,
+                  tabedit and preview. With direct local terminal mouse
+                  support, these replace the key hints and include a
+                  return button. Only whole buttons that fit are shown.
+                  The first four act on the selected row using the same
+                  checks as the corresponding keys. Preview toggles
+                  the side pane. Captions are never executed.
           Validate
                   Optional predicate Validate({item}). Return true if the
                   row is still current. A false result or exception keeps
@@ -1525,7 +1532,9 @@ simplefinder#Pick({spec})
         An optional nonempty `preview_lines` list supplies literal text
         instead of a file preview. Set `preview_title` to label it and
         `preview_syntax` to "diff" for patch highlighting. Other values
-        use plain text. Page keys scroll within the snapshot.
+        use plain text. Set the row's `preview_wrap` to v:true to wrap
+        long lines in a short text preview. Page keys scroll within
+        the snapshot.
 
         A colour-scheme picker, in full: >
 

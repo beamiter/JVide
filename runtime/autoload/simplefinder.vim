@@ -18,6 +18,7 @@ var s_next_id: number = 0
 var s_panel_winid: number = 0
 var s_panel_bufnr: number = -1
 var s_panel_snapshot: list<string> = []
+var s_footer: list<dict<any>> = []
 # changedtick captured after the panel's own writes; a different tick on the
 # next keystroke means the buffer was edited outside the render path (paste).
 var s_panel_tick: number = 0
@@ -1670,13 +1671,18 @@ def TakePanelLayout(): dict<any>
   return saved.visible ==# LayoutStamp() && saved.sizes ==# winrestcmd() ? saved : {}
 enddef
 
-def EnsurePanel()
-  var width = ConfigNumber('panel_width', 50)
+def PanelWidth(preferred: number): number
   # A 52-column panel otherwise suppresses the preview completely on an
   # 80-column terminal. Reserve its 30 text cells and the border/gutters.
   var local_files = FileSource() && empty(s_remote_workspace)
-  var room = (s_mode ==# 'buffers' || local_files) && s_preview_on && ConfigFlag('terminal_ui', false) ? 35 : 10
-  width = min([max([width, 24]), max([&columns - room, 24])])
+  var details = s_mode ==# 'list' && has_key(get(s_list_hooks, 'buttons', {}), 'preview')
+  var room = ((s_mode ==# 'buffers' || local_files) && s_preview_on || details)
+    && ConfigFlag('terminal_ui', false) ? 35 : 10
+  return min([preferred, max([&columns - room, 24])])
+enddef
+
+def EnsurePanel()
+  var preferred = max([ConfigNumber('panel_width', 50), 24])
 
   if s_panel_bufnr <= 0 || !bufexists(s_panel_bufnr)
     s_panel_bufnr = bufadd('SimpleFinder')
@@ -1707,10 +1713,13 @@ def EnsurePanel()
     layout = TakePanelLayout()
   endif
 
-  execute 'vertical resize ' .. width
+  execute 'vertical resize ' .. PanelWidth(preferred)
   s_eff_width = winwidth(0)
+  w:simplefinder_size = {columns: &columns, width: s_eff_width, preferred: preferred}
   s_eff_height = winheight(0)
-  setlocal nowrap nonumber norelativenumber signcolumn=no foldcolumn=0
+  # Every row is already fitted to the viewport. Do not horizontally
+  # scroll the return button away when a click focuses this split.
+  setlocal nowrap sidescrolloff=0 nonumber norelativenumber signcolumn=no foldcolumn=0
   setlocal nobuflisted noswapfile buftype=nofile bufhidden=hide
   # Terminal bracketed paste bypasses Normal mappings and writes literally.
   # Keep the scratch buffer writable so the delta can be captured below; all
@@ -1860,6 +1869,44 @@ def TruncDisplay(str: string, maxwidth: number): string
     out ..= ch
   endfor
   return out .. "…"
+enddef
+
+# Captions are display text only. Reuse the same fixed actions as the
+# keyboard, including validation after the original window is restored.
+const FILE_BUTTONS = {edit: '打开', expand: '放大', vsplit: '左右分屏', split: '上下分屏', preview: '预览'}
+const FOOTER_KEYS = {edit: "\<CR>", expand: "\<F4>", vsplit: "\<C-v>", split: "\<C-x>",
+  tabedit: "\<C-t>", preview: "\<C-e>", cancel: "\<Esc>"}
+
+def ButtonRow(width: number, buttons: dict<any>): string
+  var back = width >= 13 ? '[返回]' : '[×]'
+  var space = width - strwidth(back)
+  if space < 0
+    return ''
+  endif
+  var row = ''
+  if !empty(s_items)
+    for action in ['edit', 'expand', 'vsplit', 'split', 'tabedit', 'preview']
+      if !has_key(buttons, action) || (action ==# 'preview' && &columns - width < 35)
+        continue
+      endif
+      # Keep both split directions together. At smaller widths leave the
+      # room for a preview instead of showing just one orientation.
+      if buttons is FILE_BUTTONS && width < 42 && (action ==# 'vsplit' || action ==# 'split')
+        continue
+      endif
+      var label = '[' .. (action ==# 'preview' && s_preview_on ? '收起' : buttons[action]) .. ']'
+      var cells = strwidth(label)
+      if cells + 1 > space
+        continue
+      endif
+      add(s_footer, {start: strlen(row) + 1, end: strlen(row .. label), action: action})
+      row ..= label .. ' '
+      space -= cells + 1
+    endfor
+  endif
+  row ..= repeat(' ', space)
+  add(s_footer, {start: strlen(row) + 1, end: strlen(row .. back), action: 'cancel'})
+  return row .. back
 enddef
 
 def PanelRender()
@@ -2135,6 +2182,16 @@ def PanelRender()
     endif
     if s_filter_tree_hint !=# '' && !empty(s_mark_order) && exists('*simpletree#FilterAllPaths')
       help = s_filter_tree_hint .. help
+    endif
+  endif
+  s_footer = []
+  if empty(s_remote_workspace) && empty(s_mark_order) && empty(s_mark_history)
+      && empty(s_notice) && empty(s_error) && !s_loading && empty(s_review)
+      && exists('#SimpleFinderMouse#KeyInputPre') && exists('*g:VimrcLocalTerminal') && g:VimrcLocalTerminal()
+    if s_mode ==# 'list' && has_key(s_list_hooks, 'buttons')
+      help = ButtonRow(width, s_list_hooks.buttons)
+    elseif s_expand_key && FileSource()
+      help = ButtonRow(width, FILE_BUTTONS)
     endif
   endif
   add(lines, TruncDisplay(help, width))
@@ -3091,6 +3148,7 @@ def PreviewUpdate()
     s_expand_start = strwidth(title) + 1
     title ..= ' ' .. EXPAND_HINT .. ' '
   endif
+  var wrap_text = supplied && type(get(item, 'preview_wrap', 0)) == v:t_bool && item.preview_wrap
   if s_preview_winid <= 0 || empty(popup_getpos(s_preview_winid))
     s_preview_winid = popup_create(lines, {
       line: 2,
@@ -3103,12 +3161,13 @@ def PreviewUpdate()
       borderchars: ['─', '│', '─', '│', '╭', '╮', '╯', '╰'],
       borderhighlight: ['SFinderBorder'],
       title: title,
-      wrap: false,
+      wrap: wrap_text,
       zindex: 60,
     })
   else
     popup_settext(s_preview_winid, lines)
     popup_setoptions(s_preview_winid, {
+      wrap: wrap_text,
       line: 2,
       col: col,
       minwidth: width,
@@ -3185,6 +3244,7 @@ var s_click: list<number> = []
 const PREVIEW_HEADER = -1
 const PREVIEW_CODE = -2
 const PREVIEW_EXPAND = -3
+const FOOTER = -4
 
 def PanelHit(): list<number>
   var point = getmousepos()
@@ -3226,6 +3286,17 @@ def PanelHit(): list<number>
     endif
     return [PREVIEW_CODE, point.screenrow, point.screencol, s_panel_tick, s_preview_frame, point.line, col]
   endif
+  if point.winid == s_panel_winid && point.line == len(s_panel_snapshot) && !empty(s_footer)
+      && s_eff_width == winwidth(s_panel_winid) && g:VimrcFinderClicks() && g:VimrcLocalTerminal()
+    # A click on a gap, a clipped label, or text pasted over this line
+    # must never act on the current row. Columns here are byte offsets.
+    for [i, button] in items(s_footer)
+      if point.column >= button.start && point.column <= button.end
+        return [FOOTER, point.screenrow, point.screencol, s_panel_tick, i, s_cursor_idx]
+      endif
+    endfor
+    return []
+  endif
   var idx = s_scroll_off + point.line - 4
   if point.winid != s_panel_winid || point.line < 4 || point.line > len(s_panel_snapshot) - 1
       || idx >= len(s_items) || point.column < 1 || point.column > strlen(s_panel_snapshot[point.line - 1])
@@ -3250,6 +3321,11 @@ def MouseKey()
     s_pending_key = ''
     s_click = []
     s_press = getcharmod() == 0 ? PanelHit() : []
+    if !empty(s_press) && s_press[0] == FOOTER && win_getid() == s_panel_winid
+      # Keep the result selected on a cancelled press. From a sibling
+      # split let Vim focus the panel so its release handler can run.
+      v:char = "\<Ignore>"
+    endif
   elseif v:char ==# "\<LeftDrag>" || (get(v:event, 'typed', false) && v:char !=# "\<LeftRelease>")
     s_press = []
     s_click = []
@@ -3268,6 +3344,26 @@ export def PanelWheel(delta: number)
   endif
 enddef
 
+var s_return_cell: list<number> = []
+var s_return_time: list<number> = []
+
+# Closing the panel resets Vim's multi-click count. The next press in the
+# same cell can otherwise move the cursor in the newly exposed editor.
+def ProtectReturn()
+  if !get(v:event, 'typed', false) || v:char ==# "\<CursorHold>"
+    return
+  endif
+  var point = getmousepos()
+  if v:char ==# "\<LeftMouse>" && index([0, 32, 64, 96], getcharmod()) >= 0
+      && [point.screenrow, point.screencol] == s_return_cell
+      && reltimefloat(reltime(s_return_time)) * 1000 < &mousetime
+      && empty(mapcheck('<LeftMouse>', mode())) && empty(mapcheck('<2-LeftMouse>', mode()))
+    v:char = "\<Ignore>"
+    return
+  endif
+  autocmd! SimpleFinderReturn
+enddef
+
 export def PanelRelease(second: bool = false)
   var pressed = s_press
   var repeated = !empty(s_click)
@@ -3279,6 +3375,21 @@ export def PanelRelease(second: bool = false)
   endif
   if empty(pressed) || second != repeated || pressed != PanelHit()
     SyncCursorLine()
+    return
+  endif
+  if pressed[0] == FOOTER
+    var action = s_footer[pressed[4]].action
+    SyncCursorLine()
+    PanelHandleKey(0, FOOTER_KEYS[action])
+    if &mousetime > 0 && (s_panel_winid != win_getid() || s_panel_bufnr != bufnr())
+      s_return_cell = pressed[1 : 2]
+      s_return_time = reltime()
+      augroup SimpleFinderReturn
+        autocmd!
+        autocmd KeyInputPre n,t call ProtectReturn()
+        autocmd FocusLost,WinLeave,VimResized,VimSuspend * autocmd! SimpleFinderReturn
+      augroup END
+    endif
     return
   endif
   if pressed[0] == PREVIEW_EXPAND
@@ -4090,7 +4201,11 @@ def PanelHandleKey(winid: number, key: string, literal: bool = false): bool
   endif
   if k ==# "\<C-e>"
     s_preview_on = !s_preview_on
-    PreviewUpdate()
+    if !empty(s_footer)
+      PanelRender()
+    else
+      PreviewUpdate()
+    endif
     return true
   endif
   if k ==# "\<PageDown>"
@@ -7534,6 +7649,7 @@ enddef
 #   query   string                 initial filter             (default '')
 #   initial_preview bool           start with preview open    (default: config)
 #   hint    string                 optional one-line footer for picker keys
+#   buttons dict<string>           optional captions for terminal mouse actions
 #   Accept  func(item, openmode)   what <CR> and friends do   (default: jump to
 #                                  the item's location)
 export def Pick(spec: dict<any>)
@@ -7591,6 +7707,19 @@ export def Pick(spec: dict<any>)
   var hint = AsString(get(spec, 'hint', ''))
   if hint !=# ''
     s_list_hooks.hint = strtrans(hint)
+  endif
+  var buttons = get(spec, 'buttons', {})
+  if type(buttons) == v:t_dict
+    var captions: dict<string> = {}
+    for [action, value] in items(buttons)
+      if index(['edit', 'vsplit', 'split', 'tabedit', 'preview'], action) >= 0 && type(value) == v:t_string
+          && !empty(trim(value)) && value !~# '[[:cntrl:]\[\]]'
+        captions[action] = value
+      endif
+    endfor
+    if !empty(captions)
+      s_list_hooks.buttons = captions
+    endif
   endif
   var Validate = get(spec, 'Validate', null_function)
   if type(Validate) == v:t_func && Validate != null_function
@@ -8660,7 +8789,27 @@ def AcceptItem(mode: string, chosen: dict<any> = {}, matches: list<dict<any>> = 
 enddef
 
 export def Reflow()
-  if s_panel_winid > 0 && win_id2win(s_panel_winid) > 0
+  if s_panel_winid > 0 && win_id2win(s_panel_winid) > 0 && winbufnr(s_panel_winid) == s_panel_bufnr
+    var size = getwinvar(s_panel_winid, 'simplefinder_size', {})
+    var details = s_mode ==# 'list' && has_key(get(s_list_hooks, 'buttons', {}), 'preview')
+    if !empty(size) && size.columns != &columns && ConfigFlag('terminal_ui', false)
+        && empty(s_remote_workspace) && (FileSource() || details)
+      # winfixwidth keeps even a temporarily squeezed width on expansion.
+      # Keep a user's divider adjustment unless Vim had to shrink the
+      # panel to fit the screen or enlarged it to 'winwidth'.
+      var current = winwidth(s_panel_winid)
+      var room = min([size.columns, &columns]) - (winnr('$') - 1) * (1 + &winminwidth)
+      if current != size.width && size.width >= &winwidth && max([current, size.width]) < room
+        size.preferred = current
+      endif
+      var wanted = PanelWidth(size.preferred)
+      # Do not steal room for a side preview behind a full preview.
+      if wanted != current && empty(filter(popup_list(), (_, id) => getwinvar(id, 'vimrc_text_preview', false)))
+        win_execute(s_panel_winid, 'vertical resize ' .. wanted)
+      endif
+      size.width = winwidth(s_panel_winid)
+      size.columns = &columns
+    endif
     PanelRender()
   endif
 enddef

@@ -223,7 +223,10 @@ its output again from the source window.
 In the preview, click ‹ or › to compare results. The title stays in
 place even when the next file is shorter. Click [返回] to cancel or
 [打开] to open the selection. On wider screens, [左右分屏] opens a
-vertical split and [上下分屏] opens a horizontal split.
+vertical split and [上下分屏] opens a horizontal split. [新页] opens a
+new tab page. Click a character to select the destination or double-click
+to open it. A ! marks the original diagnostic line after moving away.
+After scrolling off the selection, [回看] brings it back into view.
 
 [关闭] hides the list. [清除] also clears the current diagnostics and
 keeps the previous results in list history. The buttons adapt to the

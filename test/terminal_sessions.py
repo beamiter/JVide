@@ -26,6 +26,16 @@ function! SessionProbe(timer) abort
     let names = map(rows, {_, r -> r.alias})
     call echoraw(printf('[source:%s:%d:%d:%s]', join(names, ','), &modified, getcwd() ==# $HOME, v:errmsg))
   elseif &buftype ==# 'nofile' && getline(4) =~# '@'
+    let state = {'row': line('.'), 'help': getline('$'), 'err': v:errmsg, 'popup': len(popup_list()),
+          \ 'first': screenpos(win_getid(), 4, 1), 'last': screenpos(win_getid(), 5, 1),
+          \ 'mouse': exists('#SimpleFinderMouse#KeyInputPre')}
+    for name in ['恢复', '导入报错', '位置列表', '详情', '收起', '返回']
+      let start = stridx(state.help, '[' .. name .. ']')
+      if start >= 0
+        let state[name] = screenpos(win_getid(), line('$'), start + 2)
+      endif
+    endfor
+    call writefile([json_encode(state)], $HOME .. '/picker')
     call echoraw('[picker:' .. matchstr(getline(4), '@\w\+') .. ']')
   endif
 endfunction
@@ -348,6 +358,20 @@ class Sessions(unittest.TestCase):
     send = terminal_host.Host.send
     quit = terminal_host.Host.quit
 
+    def panel(self, keys, row=b"@file"):
+        marker = b"[picker:" + row + b"]"
+        self.send(keys, marker)
+        self.send(b"", marker)
+        state = json.loads((self.log.parent / "picker").read_text())
+        self.assertEqual(state["err"], "")
+        return state
+
+    def click(self, state, name, release=None):
+        down, up = state[name], state[release or name]
+        # Include the second cell of a wide character in a button.
+        return (TitleButton.mouse((down["endcol"], down["row"]))
+                + TitleButton.mouse((up["endcol"], up["row"]), "m"))
+
     def setUp(self):
         self.launch("frost", "let g:simpleterminal_shell = '/bin/sh'", local=PROBE,
                     VIMRC_SKIP_PLUGINS="0", JTERM_JVIDE_BACKGROUND="dark")
@@ -368,6 +392,61 @@ class Sessions(unittest.TestCase):
             self.send(f":setlocal {option} | call echoraw('available=' .. !!VimrcHasLocalSessions())\r".encode(),
                       f"available={enabled}".encode())
         self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_pick_and_inspect_a_running_session_by_mouse(self):
+        # Separate clicks on the same toggle, even when the PTY is fast.
+        panel = self.panel(b":set mouse=a ttymouse=sgr mousetime=0\r vTh")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        self.assertEqual(panel["popup"], 0)
+        self.assertIn("[恢复] [导入报错] [位置列表] [详情]", panel["help"])
+        panel = self.panel(self.click(panel, "恢复", "导入报错"))
+        self.assertEqual(panel["row"], 4)
+        panel = self.panel(self.click(panel, "last"))
+        self.assertEqual(panel["row"], 5)
+        panel = self.panel(self.click(panel, "详情"))
+        self.assertEqual((panel["row"], panel["popup"]), (5, 1))
+        panel = self.panel(self.click(panel, "收起"))
+        self.assertEqual((panel["row"], panel["popup"]), (5, 0))
+        self.send(self.click(panel, "恢复"), b"[pending-input]")
+        self.send(b"'input'\r", b"saved-input")
+        self.send(b'test "$root" = "$$" && echo resumed-\'root\'\r', b"resumed-root")
+        self.send(HIDE + b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_narrow_picker_and_mouse_opt_out(self):
+        panel = self.panel(b":let g:simplefinder_panel_width = 24\r:set mouse=a ttymouse=sgr\r vTh")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        self.assertEqual(panel["help"], "[恢复] [导入报错] [返回]")
+        self.send(self.click(panel, "返回"), b"[source:@file,@root:1:1:]")
+        panel = self.panel(b":set mouse=\r:SimpleTerminalLocal\r")
+        self.assertIn("^V 报错", panel["help"])
+        self.assertFalse(panel["mouse"])
+        self.send(b"\x1b:SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_mouse_imports_leave_the_other_shell_and_source_untouched(self):
+        self.send(HIDE, b"[shell ")
+        self.send(b"echo 'text.txt:1:3: error: failed'; echo output-'ready'\r", b"output-ready")
+        self.send(HIDE + b":SimpleTerminalLocal @root\r", b"[picker:@root]")
+        self.send(b"\r", b"[pending-input]")
+        self.send(HIDE, b"[source:@root,@file:1:1:]")
+        for action, check in (
+            ("导入报错", b":cclose\r:call echoraw('qf=' .. getqflist()[0].text)\r"),
+            ("位置列表", b":lclose\r:call echoraw('loc=' .. getloclist(0)[0].text)\r"),
+        ):
+            panel = self.panel(b":set mouse=a ttymouse=sgr\r vTh", b"@root")
+            if not panel["mouse"]:
+                self.skipTest("Finder clicks require KeyInputPre")
+            panel = self.panel(self.click(panel, "last"), b"@root")
+            self.send(self.click(panel, action), b"[source:@root,@file:1:1:]")
+            self.send(check, b"=error: failed")
+        self.send(HIDE, b"[pending-input]")
+        self.send(b"'input'\r", b"saved-input")
+        self.send(HIDE + b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.send(b":call echoraw('kept=' .. getline(1))\r", b"kept=initial dirty")
         self.quit()
 
     def test_query_restore_and_exit(self):
@@ -479,6 +558,37 @@ class Sessions(unittest.TestCase):
         self.send(b":SimpleTerminalLocal @file\r", b"[picker:@file]")
         self.send(b"\r", b"[shell ")
         self.send(b"exit 0\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_session_picker_recovers_controls_after_resize(self):
+        def resize(columns):
+            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+            os.kill(self.proc.pid, signal.SIGWINCH)
+            self.send(b"", f"[reflow:{columns}]".encode())
+            panel = self.panel(b"")
+            self.assertEqual(panel["row"], 5)
+            return panel
+
+        panel = self.panel(b":let g:simplefinder_panel_width = 48\r:set mouse=a ttymouse=sgr mousetime=0\r"
+                           b":autocmd VimResized * call echoraw('[reflow:' .. &columns .. ']')\r"
+                           b":nnoremap <F11> <Cmd>vertical resize 32<CR>\r vTh")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        panel = self.panel(self.click(panel, "last"))
+        wide = self.panel(self.click(panel, "详情"))
+        small = resize(24)
+        self.assertNotIn("导入报错", small["help"])
+        self.assertEqual(small["popup"], 0)
+        normal = resize(80)
+        self.assertIn("[位置列表] [收起]", normal["help"])
+        self.assertEqual(normal["popup"], 1)
+        self.assertEqual(resize(106)["help"], wide["help"])
+        # A manual divider adjustment takes precedence over the configured width.
+        self.panel(b"\x1b[23~")
+        manual = resize(110)
+        self.assertEqual(manual["first"]["col"], 110 - 32 + 1)
+        self.send(self.click(manual, "返回"), b"[source:@file,@root:1:1:]")
+        self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
         self.quit()
 
 

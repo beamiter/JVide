@@ -60,7 +60,10 @@ export def Guide(menu: dict<any>): list<string>
     add(extra, 'Ctrl-L 带回文件列表')
   endif
   if has_key(menu.browse, 'Move')
-    add(extra, '[ ]    上个或下个文件')
+    add(extra, get(menu.browse, 'diagnostic', false) ? '[ ]    上条或下条诊断' : '[ ]    上个或下个文件')
+  endif
+  if DiagnosticButtons(menu)
+    add(extra, '行首 ! 标记原诊断行')
   endif
   if menu.local_terminal
     if !empty(get(menu.browse, 'hunk', []))
@@ -233,9 +236,23 @@ def Include(actions: list<list<string>>, group: list<list<string>>, room: number
   return left
 enddef
 
+# Use only spare title space. When scrolling off the selection, point
+# back to the target and show which part of the file is in view.
+def DiagnosticHint(menu: dict<any>, away: bool, visible: string, spare: number): string
+  var side = menu.lnum < menu.first ? '↑' : '↓'
+  var hints = away ? [side .. ' ' .. visible, side]
+    : &mousetime > 0 ? ['单击选字  双击打开', '双击打开'] : ['单击选字']
+  for hint in hints
+    if strwidth(hint) + 4 <= spare
+      return '  ' .. hint
+    endif
+  endfor
+  return ''
+enddef
+
 # Keep navigation on the left and acceptance on the right, independent of
 # the length of a filename. Protect the line number on compact displays.
-def DiagnosticTitle(menu: dict<any>, location: string, away: bool): string
+def DiagnosticTitle(menu: dict<any>, location: string, away: bool, visible: string): string
   menu.field = {}
   menu.buttons = {}
   var width = menu.width
@@ -273,8 +290,12 @@ def DiagnosticTitle(menu: dict<any>, location: string, away: bool): string
   if width >= 68
     room = Include(actions, [['[左右分屏]', '^V'], ['[上下分屏]', '^X']], room, min([16, strwidth(menu.name)]))
   endif
+  if width >= 80
+    room = Include(actions, [['[新页]', '^T']], room, strwidth(menu.name))
+  endif
   var name = Card.Clip(menu.name, room, true)
-  title ..= View.Pad(name .. address .. changed, room + strwidth(address .. changed))
+  var hint = DiagnosticHint(menu, away, visible, room - strwidth(name))
+  title ..= View.Pad(name .. address .. changed .. hint, room + strwidth(address .. changed))
   for [label, key] in actions
     title = Button(menu, title .. ' ', key, label)
   endfor
@@ -332,7 +353,7 @@ export def Title(menu: dict<any>, last: number): string
   var away = menu.lnum < menu.first || menu.lnum > last
   if DiagnosticButtons(menu) && empty(term)
       && (empty(menu.chip) || (!menu.selected && !menu.chip.copied && menu.chip.value ==# menu.chip.token.text))
-    return DiagnosticTitle(menu, location, away)
+    return DiagnosticTitle(menu, location, away, range)
   endif
   if away && (find.total > 0 || empty(term))
     var side = menu.lnum < menu.first ? '↑ ' : '↓ '

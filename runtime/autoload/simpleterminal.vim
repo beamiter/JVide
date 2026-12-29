@@ -931,16 +931,18 @@ export def PickLocal(query: string = ''): bool
     var id = '#' .. item.bufnr
     var title = empty(item.alias) ? id : id .. '  ' .. item.alias
     var directory = strtrans(item.cwd)
+    var shown = strtrans(fnamemodify(item.cwd, ':~'))
     var label = (item.current ? '* ' : '  ') .. title .. '  '
     # A 24-column Finder leaves 20 cells after its marker and ellipsis.
-    if strwidth(label .. directory) > 20
+    if strwidth(label .. shown) > 20
       label ..= DirectoryLabel(paths[index], paths) .. '  '
     endif
-    label ..= directory
+    label ..= shown
     # Keep terminal output out of the picker. In particular, a Finder
     # "bufnr" would enable buffer previews and unrelated buffer actions.
-    add(rows, {display: label, terminal: item.bufnr, visit: item.visit, alias: item.alias,
-      keys: [id, item.alias], preview_title: '内嵌终端',
+    add(rows, {display: label, search: shown ==# directory ? label : label .. '  ' .. directory,
+      terminal: item.bufnr, visit: item.visit, alias: item.alias,
+      keys: [id, item.alias], preview_title: '内嵌终端', preview_wrap: true,
       preview_lines: [title, '', '启动目录', directory]})
   endfor
   if empty(rows)
@@ -949,8 +951,13 @@ export def PickLocal(query: string = ''): bool
   endif
   var source = LocalContext()
   var extra = source.diagnostics ? ' ^V 报错 ^X 位置' : ''
+  var buttons = {edit: '恢复', preview: '详情'}
+  if source.diagnostics
+    buttons.vsplit = '导入报错'
+    buttons.split = '位置列表'
+  endif
   simplefinder#Pick({title: '内嵌终端 · 启动目录', query: query, items: rows,
-    exact_key: 'keys', initial_preview: false,
+    key: 'search', exact_key: 'keys', initial_preview: false, buttons: buttons,
     hint: '⏎ 恢复' .. extra .. '  ^f 搜索  ^e 预览  Esc 取消', Accept: function(PickLocalSession, [source])})
   return true
 enddef

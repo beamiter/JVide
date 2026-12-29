@@ -611,7 +611,7 @@ def g:VimrcTaskHistory(): bool
     return false
   endif
   if exists(':SimpleFinderFiles') == 2 || exists('*simplefinder#Pick')
-    simplefinder#Pick({title: '项目任务历史', items: rows, Accept: ChooseHistory,
+    simplefinder#Pick({title: '项目任务历史', items: rows, Accept: ChooseHistory, buttons: {edit: '查看日志'},
       hint: 'Enter 查看日志  :VimrcTaskRerun 编号 重跑  Esc 取消'})
     return true
   endif

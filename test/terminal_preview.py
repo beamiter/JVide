@@ -81,6 +81,67 @@ call writefile(['text:80:8: error: one', 'other:1:2: warning: two'], 'build.log'
                 self.assertEqual((opened["line"], opened["col"]), (1, 2))
                 self.assertEqual(opened["localidx" if bang else "qfidx"], 2)
 
+    def test_diagnostic_body_selection_scroll_and_double_click(self):
+        lines = [f"{i:03d} aaa中文" for i in range(1, 201)]
+        lines[80] = "\t中e\u0301文"
+        for bang in ("", "!"):
+            with self.subTest(local=bool(bang)), self.pty.editor("forge", self.diagnostic_setup(), lines=lines):
+                self.pty.send(f":JVideDiagnostics{bang} build.log\r\x17jP")
+                first = self.pty.wait(lambda s: "双击打开" in s.get("peek_title", ""))
+                self.pty.resize(112)
+                wide = self.pty.wait(lambda s: "单击选字" in s.get("peek_title", ""))
+                self.click(wide, 81, 3)  # The gutter skips indentation.
+                gutter = self.pty.wait(lambda s: "text:81:2" in s.get("peek_title", ""))
+                self.assertEqual(gutter["marked"], "中")
+                self.assertTrue(gutter["preview"][80 - gutter["peek_top"]].startswith("!"))
+                self.pty.send("\x07")
+                guide = self.pty.wait(lambda s: "按键" in s.get("peek_title", ""))
+                self.assertIn("标记原诊断行", "".join(guide["preview"]))
+                self.pty.send("\x1b")
+                gutter = self.pty.wait(lambda s: "text:81:2" in s.get("peek_title", ""))
+                self.click(gutter, 81, 8 + 2 + 2)
+                chosen = self.pty.wait(lambda s: "text:81:5" in s.get("peek_title", ""))
+                self.assertEqual(chosen["marked"], "e\u0301")
+                self.click(chosen, 81, 34, count=2)  # Padding cannot confirm a previous click.
+                for wheel, delta, arrow in ((65, 10, "↑"), (64, -10, "↓")):
+                    frame = chosen["peek_panel"]
+                    top = chosen["peek_top"] + delta
+                    self.pty.send(f"\x1b[<{wheel};{frame['core_col'] + 8};{frame['core_line'] + 2}M" * abs(delta))
+                    away = self.pty.wait(lambda s: s.get("peek_top") == top)
+                    self.assertIn(f"{arrow} {top}–{top + len(away['preview']) - 1}/200", away["peek_title"])
+                    self.title_click(away, "[回看]", 2)
+                    chosen = self.pty.wait(lambda s: s.get("marked") == "e\u0301")
+                    for key in ("win", "line", "col", "localidx", "qfidx"):
+                        self.assertEqual(chosen[key], first[key], key)
+                # Second cell of 文 after a tab, 中 and a combining sequence.
+                self.click(chosen, 81, 8 + 2 + 2 + 1 + 1, count=2)
+                opened = self.pty.wait(lambda s: s["name"] == "text" and not s["preview"])
+                self.assertEqual((opened["line"], opened["col"], opened["localidx" if bang else "qfidx"]), (81, 8, 1))
+
+    def test_diagnostic_tab_rechecks_the_source_and_respects_disabled_double_click(self):
+        for bang in ("", "!"):
+            with self.subTest(local=bool(bang)), self.pty.editor("aether-kitty", self.diagnostic_setup()):
+                self.pty.resize(102)
+                self.pty.send(f":set mousetime=0\r:JVideDiagnostics{bang} build.log\r\x17jP]")
+                first = self.pty.wait(lambda s: "other:1:2" in s.get("peek_title", ""))
+                self.assertIn("单击选字", first["peek_title"])
+                self.assertNotIn("双击打开", first["peek_title"])
+                self.click(first, 1, 6 + 2, count=2)
+                picked = self.pty.wait(lambda s: "other:1:3" in s.get("peek_title", ""))
+                (self.pty.state.parent / "other").write_text("天清\n")
+                self.title_click(picked, "[新页]", 2)
+                cancelled = self.pty.wait(lambda s: not s["preview"])
+                for key in ("win", "tabs", "line", "col", "qfidx", "localidx"):
+                    self.assertEqual(cancelled[key], first[key], key)
+                self.pty.send("P]")
+                refreshed = self.pty.wait(lambda s: s.get("marked") == "天")
+                self.click(refreshed, 1, 6 + 3)
+                picked = self.pty.wait(lambda s: s.get("marked") == "清")
+                self.title_click(picked, "[新页]", 2)
+                opened = self.pty.wait(lambda s: s["name"] == "other" and not s["preview"])
+                self.assertEqual((opened["tabs"], opened["line"], opened["col"]), (first["tabs"] + 1, 1, 4))
+                self.assertEqual(opened["localidx" if bang else "qfidx"], 1)
+
     def test_diagnostic_log_preview_split_buttons(self):
         def launch(home):
             (home / ".vimrc.before").write_text("set t_u7= t_RV= t_RF= t_RB=\n")
@@ -89,18 +150,25 @@ call writefile(['text:80:8: error: one', 'other:1:2: warning: two'], 'build.log'
             return [terminal_drag.ROOT / "utils/jvide", "--diagnostics", "check.log"]
 
         path = os.path.dirname(terminal_drag.VIM) + os.pathsep + os.environ["PATH"]
-        for label in ("[左右分屏]", "[上下分屏]"):
+        for label in ("[左右分屏]", "[上下分屏]", "[新页]"):
             with self.subTest(label=label), self.pty.editor(
                     "anvil", self.pty.file_setup + "\nlet g:watch_arguments = 1\n", launch=launch, PATH=path):
+                if label == "[新页]":
+                    self.pty.resize(106)
                 self.pty.send(" vBP")
                 log = self.pty.wait(lambda s: label in s.get("peek_title", ""))
                 self.title_click(log, "›")
                 chosen = self.pty.wait(lambda s: "other:1:2" in s.get("peek_title", ""))
+                self.click(chosen, 1, 6 + 2)
+                chosen = self.pty.wait(lambda s: "other:1:3" in s.get("peek_title", ""))
                 self.title_click(chosen, label, 2)
                 opened = self.pty.wait(lambda s: s["name"] == "other" and not s["preview"])
-                self.assertEqual((opened["line"], opened["col"], opened["qfidx"]), (1, 2, 2))
-                self.assertEqual(opened["windows"], log["windows"] + 1)
-                self.assertEqual(any(peer[2] != opened["left"] for peer in opened["peers"]), label == "[左右分屏]")
+                self.assertEqual((opened["line"], opened["col"], opened["qfidx"]), (1, 3, 2))
+                if label == "[新页]":
+                    self.assertEqual(opened["tabs"], log["tabs"] + 1)
+                else:
+                    self.assertEqual(opened["windows"], log["windows"] + 1)
+                    self.assertEqual(any(peer[2] != opened["left"] for peer in opened["peers"]), label == "[左右分屏]")
 
     def test_diagnostic_title_keeps_the_file_and_exit_on_narrow_displays(self):
         with self.pty.editor("ember", self.diagnostic_setup()):
@@ -110,6 +178,8 @@ call writefile(['text:80:8: error: one', 'other:1:2: warning: two'], 'build.log'
             tiny = self.pty.wait(lambda s: "[×]" in s.get("peek_title", ""))
             self.assertIn("text:80", tiny["peek_title"])
             self.assertNotIn("分屏", tiny["peek_title"])
+            self.assertNotIn("新页", tiny["peek_title"])
+            self.assertNotIn("双击", tiny["peek_title"])
             self.title_click(tiny, "›")
             other = self.pty.wait(lambda s: "other:1" in s.get("peek_title", ""))
             self.title_click(other, "[×]", 1)
