@@ -951,6 +951,13 @@ g:simpletree_terminal_ui
         tree selection or [打开] to open the file. The same area offers
         [展开] or [折叠] for directories and [路径] for truncated names.
 
+        Select a local project directory and click [终端] to open a new
+        embedded shell there. Click [隐藏] to return to the source while
+        keeping the directory selected. [导入报错] resolves output paths
+        relative to the selected directory. No existing shell changes its
+        working directory. Hidden or sensitive paths, symbolic links and
+        remote workspaces are excluded. See |jvide-terminal|.
+
         Opening the tree from src/cart.py in a local project shows the
         project root and expands src/ to reveal cart.py. JVide uses its
         usual root markers, such as .git and pyproject.toml. An explicit

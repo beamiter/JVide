@@ -28,6 +28,15 @@ call writefile(['checkout', 'Item A', 'Item B', 'Item C'], 'src/checkout.txt')
 """
 
 
+SHELL = SETUP + r"""
+runtime plugin/simpleterminal.vim
+set mousetime=0 shell=/bin/sh
+autocmd User SimpleTerminalLocalShown let g:links = [popup_getpos(win_getid()), popup_getoptions(win_getid()).title]
+call mkdir("src/quotes ' 报价 $(touch BAD)", 'p')
+call mkdir('src/credentials/private', 'p')
+"""
+
+
 class TreePreview(unittest.TestCase):
     def setUp(self):
         self.pty = terminal_drag.Drag()
@@ -140,6 +149,96 @@ set mousetime=0
             result = self.pty.wait(lambda s: s["seq"] > down["seq"] + 3)
             for field in ("name", "origin", "windows", "peers"):
                 self.assertEqual(result[field], selected[field])
+
+    def test_directory_shell_starts_at_the_selection_and_returns_to_its_editor(self):
+        for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):
+            with self.subTest(host=host), self.pty.editor(host, SHELL):
+                home = self.pty.state.parent
+                tree = self.open_tree(buttons=True)
+                editor = tree["peers"][0][0]
+                self.pty.send(":call setbufline(winbufnr(t:simpletree_target_winid), 2, 'draft')\r"
+                              ":call search('quotes')\r")
+                selected = self.pty.wait(lambda s: "quotes" in s["text"] and "[终端]" in s["bar"])
+                self.button(selected, "终端")
+                shell = self.pty.wait(lambda s: s["mode"] == "t" and s["popups"] == 1)
+                frame, title = shell["links"]
+                self.assertIn("[导入报错]", title)
+                self.assertIn("隐藏", title)
+                self.pty.send('pwd > "$HOME/where"\r')
+                self.pty.wait(lambda s: (home / "where").exists() and (home / "where").stat().st_size)
+                self.assertEqual((home / "where").read_text().strip(), str(home / "src/quotes ' 报价 $(touch BAD)"))
+                self.assertFalse(list(home.rglob("BAD")))
+                row, col = frame["line"], frame["col"] + frame["width"] - 5
+                self.pty.mouse("down", row, col)
+                self.pty.mouse("up", row, col)
+                back = self.pty.wait(lambda s: s["mode"] == "n" and not s["popups"])
+                self.assertEqual((back["origin"], back["text"], back["modified"]), (editor, "draft", 1))
+                self.assertEqual((back["line"], back["col"]), (2, 3))
+                self.pty.send(":SimpleTerminalKill\r\x17h")
+                returned = self.pty.wait(lambda s: s["origin"] == tree["origin"])
+                self.assertEqual(returned["text"], selected["text"])
+                self.assertEqual(returned["peers"], selected["peers"])
+
+    def test_directory_shell_imports_relative_diagnostics_into_the_source_project(self):
+        with self.pty.editor("frost", SHELL + "\nlet g:watch_arguments = 1\n"):
+            tree = self.open_tree(buttons=True)
+            self.pty.send(":call search('nested')\r")
+            folder = self.pty.wait(lambda s: "nested" in s["text"] and "[终端]" in s["bar"])
+            self.button(folder, "终端")
+            shell = self.pty.wait(lambda s: s["mode"] == "t")
+            frame, title = shell["links"]
+            self.pty.send("echo 'other.txt:1:3: error: needs review'; : > ~/ready\r")
+            self.pty.wait(lambda s: (self.pty.state.parent / "ready").exists())
+            self.button({"peek_panel": frame, "peek_title": title}, "导入报错", popup=True)
+            back = self.pty.wait(lambda s: s["exported"] and s["mode"] == "n")
+            self.assertEqual(back["origin"], tree["peers"][0][0])
+            self.assertEqual(len(back["exported"]), 1)
+            name, line, col = back["exported"][0]
+            home = self.pty.state.parent
+            self.assertEqual((home / name, line, col), (home / "src/nested/other.txt", 1, 3))
+            self.pty.send(":SimpleTerminalKill\r")
+
+    def test_directory_shell_refuses_stale_selection_and_projection(self):
+        with self.pty.editor("forge", SHELL):
+            home = self.pty.state.parent
+            self.open_tree(buttons=True)
+            self.pty.send(":vertical resize 19\r:call search('nested')\r")
+            selected = self.pty.wait(lambda s: s["separator"] == 20 and "[终端]" in s["bar"])
+            row, col = selected["last_row"] + 1, selected["separator"] - 4
+            self.pty.mouse("down", row, col)
+            down = self.pty.wait(lambda s: s["mouse"]["screencol"] == col)
+            path = home / "src/nested"
+            path.rename(home / "moved")
+            path.symlink_to(home / "moved")
+            self.pty.mouse("up", row, col)
+            result = self.pty.wait(lambda s: s["seq"] > down["seq"] + 4)
+            self.assertEqual((result["origin"], result["popups"]), (selected["origin"], 0))
+            self.pty.send(":let g:watch_tree_marks = 1 | let g:watch_tree_rows = 1\r:call search('credentials')\r")
+            protected = self.pty.wait(lambda s: "credentials" in s["text"])
+            self.assertNotIn("[终端]", protected["bar"])
+            self.button(protected, "展开")
+            # The expander can change before the directory scan completes.
+            self.pty.wait(lambda s: "private" in s.get("tree_rows", ""))
+            self.pty.send(":call search('private')\r")
+            child = self.pty.wait(lambda s: "private" in s["text"])
+            self.assertNotIn("[终端]", child["bar"])
+            self.pty.send(":call search('quotes')\r"
+                          ":call setbufvar(winbufnr(t:simpletree_target_winid), 'vimrc_remote_read', {'pending': 1})\r"
+                          ":redrawstatus\r")
+            remote = self.pty.wait(lambda s: "quotes" in s["text"] and "[路径]" in s["bar"])
+            self.assertNotIn("[终端]", remote["bar"])
+
+    def test_directory_shell_rechecks_project_after_the_editor_regains_focus(self):
+        extra = """
+autocmd WinEnter cart.txt let b:vimrc_remote_read = {'pending': 1}
+"""
+        with self.pty.editor("ember", SHELL + extra):
+            tree = self.open_tree(buttons=True)
+            self.pty.send(":call search('nested')\r")
+            selected = self.pty.wait(lambda s: "nested" in s["text"] and "[终端]" in s["bar"])
+            self.button(selected, "终端")
+            result = self.pty.wait(lambda s: s["seq"] > selected["seq"] + 5)
+            self.assertEqual((result["origin"], result["popups"]), (tree["origin"], 0))
 
     def test_switch_keeps_search_and_returns_to_last_tree_row(self):
         for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):

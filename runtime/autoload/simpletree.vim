@@ -141,6 +141,7 @@ var s_pending: dict<number> = {}          # path -> request id
 var s_line_index: list<dict<any>> = []    # 渲染行对应的节点
 var s_disclosure_press: list<any> = []
 var s_last_disclosure: list<any> = []
+var s_shell_editor: list<any> = []
 var s_path_popup = 0
 var s_path_shown = ''
 # 换根方（simpletree#ExternalSetRoot 的 opts）为当前根关掉的能力：sshfs 这类
@@ -1869,6 +1870,7 @@ def EndFrontendSession()
   endif
   s_disclosure_press = []
   s_last_disclosure = []
+  s_shell_editor = []
   if s_layout_timer != -1
     timer_stop(s_layout_timer)
     s_layout_timer = -1
@@ -4569,10 +4571,65 @@ export def EffectiveKeymap(): dict<string>
   return mapped
 enddef
 
+# Only inspect the painted node and editor metadata on redraw. The window
+# which owns the popup also owns its diagnostic imports and F8 return.
+def ShellEditor(node: dict<any>): list<any>
+  if !node.is_dir || !has('terminal') || !has('popupwin') || exists(':SimpleTerminalNew') != 2
+      || !exists('*g:JVideCanImportSession') || !s_root_opts.watch || !s_root_opts.git
+      || get(node, 'is_symlink', false) || get(node, 'non_utf8', false)
+      || !g:VimrcTerminalPath(node.path)
+    return []
+  endif
+  var editor = TargetWindow()
+  var buf = editor > 0 ? winbufnr(editor) : -1
+  if buf <= 0 || getbufvar(buf, '&buftype') !=# '' || getwinvar(editor, '&diff')
+      || getwinvar(editor, '&previewwindow') || !LocalTreeBuffer(buf) || !g:VimrcProjectBuffer(buf)
+    return []
+  endif
+  return [editor, buf]
+enddef
+
+def OpenTreeShell(origin: dict<any>)
+  ClosePath()
+  # Keep normal window events. Skip the two auto-reveals of this exact
+  # editor, on the way into the shell and on return from its popup.
+  var editor = origin.editor
+  s_shell_editor = editor
+  try
+    if !win_gotoid(editor[0])
+      return
+    endif
+  finally
+    s_shell_editor = []
+  endtry
+  if win_getid() != editor[0]
+    return
+  endif
+  var directory = origin.path
+  if origin.tree == TreeWin() && origin.session == s_session_generation && origin.root ==# s_root
+      && directory ==# ExternalSelectedPath() && editor ==# [win_getid(), bufnr()]
+      && origin.source ==# expand('%:p')
+      && PreviewTarget(directory) ==# directory && getftype(directory) ==# 'dir'
+      && RevealPathIsContained(directory) && g:JVideCanImportSession(directory)
+      && empty(popup_list())
+    if simpleterminal#OpenLocal(directory) > 0
+      if ConfFlag('simpletree_auto_follow', true)
+        s_shell_editor = editor
+      endif
+      return
+    endif
+  else
+    echo '[SimpleTree] 请选择当前项目中的本地目录'
+  endif
+  if win_id2win(origin.tree) > 0
+    win_gotoid(origin.tree)
+  endif
+enddef
+
 # A local tree shares JVide's status line mouse rules. Only offer actions
 # whose default mappings are still installed. Rendering never reads a file.
 def TreeButtons(node: dict<any>, width: number): list<string>
-  if !IsActionableNode(node) || get(node, 'is_root', false) || PromptActive()
+  if !IsActionableNode(node) || PromptActive()
       || !exists('*g:VimrcDiagnosticClicks') || !g:VimrcDiagnosticClicks()
       || &laststatus == 3 || &l:statusline !=# '%{simpletree#StatusLine()}'
       || maparg('<2-LeftMouse>', 'n') !=# 'simpletree#DoubleClick()'
@@ -4581,6 +4638,12 @@ def TreeButtons(node: dict<any>, width: number): list<string>
   # Keep a useful filename and reserve room for active marks or filters.
   var left = width - (FilterActive() || !empty(s_marked) ? 16 : 10)
   var actions: list<string> = []
+  if node.is_dir && !empty(ShellEditor(node))
+    add(actions, '终端')
+  endif
+  if get(node, 'is_root', false)
+    return left < 7 ? [] : actions
+  endif
   if !node.is_dir && UsePreviewPopup() && maparg('P', 'n') ==# '<Cmd>call simpletree#OnPreview()<CR>'
       && g:VimrcTerminalPath(node.path)
     add(actions, '预览')
@@ -4620,8 +4683,15 @@ def TreeButtonAt(point: dict<number>): list<any>
       if (name ==# '打开' || name ==# '预览') && getftype(target) !=# 'file'
         return []
       endif
-      return [point.winid, point.screenrow, point.screencol, line('.'), width,
-        node.path, target, s_session_generation, name]
+      var editor = name ==# '终端' ? ShellEditor(node) : []
+      if name ==# '终端' && (empty(editor) || target !=# node.path || getftype(target) !=# 'dir')
+        return []
+      endif
+      # bufname() can be relative to a different :lcd in the editor.
+      var source = empty(editor) ? '' : getbufinfo(editor[1])[0].name
+      var origin = {tree: point.winid, session: s_session_generation, root: s_root,
+        path: node.path, target: target, editor: editor, source: source}
+      return [point.screenrow, point.screencol, line('.'), width, origin, name]
     endif
     right = x - 1
   endfor
@@ -4670,7 +4740,9 @@ export def OnDisclosure()
   endif
   var point = getmousepos()
   if point.line == 0 && pressed ==# TreeButtonAt(point)
-    if pressed[-1] ==# '预览'
+    if pressed[-1] ==# '终端'
+      OpenTreeShell(pressed[-2])
+    elseif pressed[-1] ==# '预览'
       OnPreview()
     elseif pressed[-1] ==# '路径' || pressed[-1] ==# '收起'
       OnShowPath()
@@ -5155,6 +5227,9 @@ def BuildSubtree(path: string, depth: number): dict<any>
     var entry = {path: e.path, is_dir: e.is_dir, name: e.name, depth: depth,
       modified: modified, git: git_code, bookmarked: bookmarked, marked: marked,
       clipped: label !=# e.name}
+    if e.is_dir && get(e, 'is_symlink', false)
+      entry.is_symlink = true
+    endif
     if get(e, 'non_utf8', false)
       entry.non_utf8 = true
     endif
@@ -5835,6 +5910,13 @@ export def AutoFollow()
   var bt = &buftype
   if !IsTargetBuftype(bt)
     return
+  endif
+  if !empty(s_shell_editor)
+    var editor = s_shell_editor
+    s_shell_editor = []
+    if editor ==# [win_getid(), bufnr()]
+      return
+    endif
   endif
   if bt !=# ''
     t:simpletree_target_winid = win_getid()

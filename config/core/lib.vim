@@ -38,7 +38,9 @@ enddef
 # variation selector or combining joiner attached to the preceding letter.
 # Match the hosts' invisible-text exclusions and reject malformed UTF-8.
 def g:VimrcTerminalPath(path: string): bool
-  if empty(path) || path =~? '/ *\.\|\.\%(key\|pem\|p12\|pfx\|kdbx\) *$\|/ *\%(id_rsa\|id_ed25519\|credentials\) *$'
+  # A protected directory stays private when the tree selects a child.
+  if empty(path) || path =~? '/ *\.'
+      || path =~? '\%(\.\%(key\|pem\|p12\|pfx\|kdbx\)\|/ *\%(id_rsa\|id_ed25519\|credentials\)\) *\%(/\|$\)'
     return false
   endif
   var points = str2list(path)
