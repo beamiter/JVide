@@ -130,7 +130,9 @@ runtime plugin/simplefinder.vim
             self.pty.send(":SimpleTreeMarkPattern ^checkout\r")
             self.pty.wait(lambda s: s["tree_marks"] == [checkout])
             self.pty.send("\x17p:SimpleFinderIGrep item 2\r")
-            self.pty.wait(lambda s: "1 result" in s["finder_status"] and "item 2" in s["text"])
+            # A partial result is visible before Finder accepts the tree action.
+            self.pty.wait(lambda s: "1 result" in s["finder_status"] and "searching" not in s["finder_status"]
+                          and "item 2" in s["text"])
             self.pty.send("\t\x1bOQ")
             filtered = self.pty.wait(lambda s: s["tree_filter"] == "paths" and "cart.txt" in s["tree_rows"]
                                      and "checkout.txt" not in s["tree_rows"])
