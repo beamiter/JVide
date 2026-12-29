@@ -150,7 +150,11 @@ Requires Vim 9.1 with |+terminal| and |+popupwin|.
                 click [详情] for details or [恢复] to resume it. [返回]
                 dismisses the list. Use [导入报错] for quickfix or
                 [位置列表] for the current window's location list.
-                Narrow panels show only the controls that fit.
+                A short directory in the list still matches the full path.
+                Details show the launch directory, current session and
+                whether imports are available. Shells from other projects
+                show 仅恢复 and hide import actions. In narrow panels the
+                import buttons can move just below the search field.
 
                 Enter restores the selected running shell in job mode.
                 With |:JVideDiagnostics|, CTRL-V imports errors into

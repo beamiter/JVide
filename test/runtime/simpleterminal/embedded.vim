@@ -111,8 +111,9 @@ try
   call assert_equal(v:false, g:picker.initial_preview)
   call assert_equal(2, len(g:picker.items))
   let s:row = g:picker.items[1]
-  call assert_match('#' .. s:first .. '  @first  one/src  ', s:row.display)
-  call assert_match('#' .. s:second .. '  two/src  ', g:picker.items[0].display)
+  call assert_match('#' .. s:first .. '  @first  one/src$', s:row.display)
+  call assert_match('#' .. s:second .. '  two/src$', g:picker.items[0].display)
+  call assert_true(stridx(s:row.search, s:one .. '/') >= 0)
   call assert_equal(s:one .. '/', s:row.preview_lines[-1])
   call assert_false(has_key(s:row, 'bufnr'))
   call assert_false(has_key(s:row, 'path'))

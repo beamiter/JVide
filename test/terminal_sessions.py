@@ -34,12 +34,16 @@ function! SessionProbe(timer) abort
   elseif &buftype ==# 'nofile' && getline(4) =~# '@'
     let state = {'row': line('.'), 'help': getline('$'), 'err': v:errmsg, 'popup': len(popup_list()),
           \ 'first': screenpos(win_getid(), 4, 1), 'last': screenpos(win_getid(), 5, 1),
+          \ 'title': getline(1), 'extra': getline(3), 'rows': getline(4, 6),
+          \ 'details': empty(popup_list()) ? [] : getbufline(winbufnr(popup_list()[0]), 1, '$'),
           \ 'mouse': exists('#SimpleFinderMouse#KeyInputPre')}
     for name in ['恢复', '导入报错', '位置列表', '详情', '收起', '返回']
-      let start = stridx(state.help, '[' .. name .. ']')
-      if start >= 0
-        let state[name] = screenpos(win_getid(), line('$'), start + 2)
-      endif
+      for row in [3, line('$')]
+        let start = stridx(getline(row), '[' .. name .. ']')
+        if start >= 0
+          let state[name] = screenpos(win_getid(), row, start + 2)
+        endif
+      endfor
     endfor
     call writefile([json_encode(state)], $HOME .. '/picker')
     call echoraw('[picker:' .. matchstr(getline(4), '@\w\+') .. ']')
@@ -507,12 +511,72 @@ class Sessions(unittest.TestCase):
         panel = self.panel(b":let g:simplefinder_panel_width = 24\r:set mouse=a ttymouse=sgr\r vTh")
         if not panel["mouse"]:
             self.skipTest("Finder clicks require KeyInputPre")
-        self.assertEqual(panel["help"], "[恢复] [导入报错] [返回]")
+        self.assertEqual(panel["extra"], "[导入报错] [位置列表]")
+        self.assertRegex(panel["help"], r"^\[恢复\] \[详情\] +\[返回\]$")
+        self.assertNotIn("…", panel["title"])
         self.send(self.click(panel, "返回"), b"[source:@file,@root:1:1:]")
         panel = self.panel(b":set mouse=\r:SimpleTerminalLocal\r")
         self.assertIn("^V 报错", panel["help"])
         self.assertFalse(panel["mouse"])
         self.send(b"\x1b:SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_compact_session_details_and_import_share_a_40_column_terminal(self):
+        self.shell(HIDE)
+        self.send(b"echo 'text.txt:1:4: error: bad'; echo compact-'ready'\r", b"compact-ready")
+        self.send(HIDE + b":let g:simplefinder_position = 'left'\r:set mouse=a ttymouse=sgr mousetime=0\r"
+                  b":autocmd VimResized * call echoraw('[reflow:' .. &columns .. ']')\r", b"[source:")
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+        os.kill(self.proc.pid, signal.SIGWINCH)
+        self.send(b"", b"[reflow:40]")
+        panel = self.panel(b" vTh")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        self.assertIn("[导入报错] [位置列表]", panel["extra"])
+        self.assertEqual(panel["rows"][0].count("src"), 1)
+        preview = self.panel(self.click(panel, "详情"))
+        self.assertEqual(preview["popup"], 1)
+        self.assertIn("当前会话", preview["details"])
+        self.assertIn("可导入报错", preview["details"])
+        self.assertEqual(preview["details"][-1], str(self.source.parent) + "/")
+        self.assertNotIn("error: bad", " ".join(preview["details"]))
+        older = self.panel(self.click(preview, "last"))
+        self.assertIn("运行中", older["details"])
+        self.assertEqual(older["details"][-1], str(self.project) + "/")
+        cancelled = self.panel(self.click(older, "导入报错", "位置列表"))
+        self.assertEqual((cancelled["popup"], cancelled["row"]), (1, 5))
+        selected = self.panel(self.click(cancelled, "first"))
+        self.send(self.click(selected, "位置列表"), b"[source:@file,@root:1:1:]")
+        self.send(b":lclose\r:call echoraw('loc=' .. getloclist(0)[0].text .. len(getqflist()))\r",
+                  b"loc=error: bad0")
+        self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_session_import_buttons_follow_the_selected_project(self):
+        other = self.log.parent / "other"
+        other.mkdir()
+        (other / "other.txt").write_text("other project\n")
+        (other / "pyproject.toml").touch()
+        self.send(b":set mouse=a ttymouse=sgr mousetime=0\r:edit other/other.txt\r vTs", b"[shell ")
+        self.send(b"PS1=other-'ready>'\r", b"other-ready>")
+        self.send(HIDE + b":SimpleTerminalAlias @other\r:buffer #\r", b"[source:@other,@file,@root:1:1:]")
+        panel = self.panel(b" vTh", b"@other")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        self.assertIn("仅恢复", panel["rows"][0])
+        self.assertNotIn("导入报错", panel)
+        self.assertNotIn("位置列表", panel)
+        preview = self.panel(self.click(panel, "详情"), b"@other")
+        self.assertIn("仅可恢复", preview["details"])
+        selected = self.panel(self.click(preview, "last"), b"@other")
+        self.assertIn("导入报错", selected)
+        self.assertIn("位置列表", selected)
+        self.assertNotIn("仅可恢复", selected["details"])
+        other_row = self.panel(self.click(selected, "first"), b"@other")
+        self.assertNotIn("导入报错", other_row)
+        self.assertNotIn("位置列表", other_row)
+        self.send(self.click(other_row, "恢复"), b"other-ready>")
+        self.send(HIDE + b":SimpleTerminalKill\r:SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
         self.quit()
 
     def test_mouse_imports_leave_the_other_shell_and_source_untouched(self):

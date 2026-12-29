@@ -1689,7 +1689,7 @@ def EnsurePanel()
 
   if s_panel_bufnr <= 0 || !bufexists(s_panel_bufnr)
     s_panel_bufnr = bufadd('SimpleFinder')
-    bufload(s_panel_bufnr)
+    silent call bufload(s_panel_bufnr)
     setbufvar(s_panel_bufnr, '&buftype', 'nofile')
     setbufvar(s_panel_bufnr, '&bufhidden', 'hide')
     setbufvar(s_panel_bufnr, '&buflisted', 0)
@@ -1706,9 +1706,9 @@ def EnsurePanel()
       layout = {before: LayoutStamp(), restore: winrestcmd()}
     endif
     if ConfigString('position', 'right') ==# 'left'
-      execute 'topleft vertical sbuffer ' .. s_panel_bufnr
+      silent execute 'topleft vertical sbuffer ' .. s_panel_bufnr
     else
-      execute 'botright vertical sbuffer ' .. s_panel_bufnr
+      silent execute 'botright vertical sbuffer ' .. s_panel_bufnr
     endif
     s_panel_winid = win_getid()
   else
@@ -1881,16 +1881,38 @@ const FILE_BUTTONS = {edit: '打开', expand: '放大', vsplit: '左右分屏', 
 const FOOTER_KEYS = {edit: "\<CR>", expand: "\<F4>", vsplit: "\<C-v>", split: "\<C-x>",
   tabedit: "\<C-t>", preview: "\<C-e>", cancel: "\<Esc>"}
 
-def ButtonRow(width: number, buttons: dict<any>): string
+def HiddenButtons(idx: number): list<any>
+  if s_mode ==# 'list' && has_key(s_list_hooks, 'buttons')
+    var hidden = get(get(s_items, idx, {}), 'hidden_buttons', [])
+    if type(hidden) == v:t_list
+      return hidden
+    endif
+  endif
+  return []
+enddef
+
+# A narrow split can still fit a wrapped, text-only details card. File
+# previews retain their existing minimum width and source-click geometry.
+def CompactDetails(item: dict<any>): bool
+  return s_mode ==# 'list' && has_key(s_list_hooks, 'buttons')
+    && type(get(item, 'preview_wrap', 0)) == v:t_bool && item.preview_wrap
+    && type(get(item, 'preview_lines', 0)) == v:t_list && !empty(item.preview_lines)
+enddef
+
+def ButtonRow(width: number, buttons: dict<any>, lines: list<string>, spare: bool = false): string
   var back = width >= 13 ? '[返回]' : '[×]'
   var space = width - strwidth(back)
   if space < 0
     return ''
   endif
-  var row = ''
-  if !empty(s_items)
+  var choices: list<list<string>> = []
+  var needed = 0
+  if s_cursor_idx < len(s_items)
+    var hidden = HiddenButtons(s_cursor_idx)
+    var preview_space = CompactDetails(s_items[s_cursor_idx]) ? 16 : 35
     for action in ['edit', 'expand', 'vsplit', 'split', 'tabedit', 'preview']
-      if !has_key(buttons, action) || (action ==# 'preview' && &columns - width < 35)
+      if !has_key(buttons, action) || index(hidden, action) >= 0
+          || (action ==# 'preview' && &columns - width < preview_space)
         continue
       endif
       # Keep both split directions together. At smaller widths leave the
@@ -1899,16 +1921,29 @@ def ButtonRow(width: number, buttons: dict<any>): string
         continue
       endif
       var label = '[' .. (action ==# 'preview' && s_preview_on ? '收起' : buttons[action]) .. ']'
-      var cells = strwidth(label)
-      if cells + 1 > space
-        continue
-      endif
-      add(s_footer, {start: strlen(row) + 1, end: strlen(row .. label), action: action})
-      row ..= label .. ' '
-      space -= cells + 1
+      add(choices, [action, label])
+      needed += strwidth(label) + 1
     endfor
   endif
-  row ..= repeat(' ', space)
+  # Put secondary actions together in the unused separator. The result
+  # viewport, the selected row, and the return button stay in place.
+  var extra = ''
+  var row = ''
+  for [action, label] in choices
+    var cells = strwidth(label)
+    if spare && needed > space && index(['vsplit', 'split', 'tabedit'], action) >= 0
+        && strwidth(extra) + cells <= width
+      add(s_footer, {start: strlen(extra) + 1, end: strlen(extra .. label), action: action, line: 3})
+      extra ..= label .. ' '
+    elseif strwidth(row) + cells + 1 <= space
+      add(s_footer, {start: strlen(row) + 1, end: strlen(row .. label), action: action})
+      row ..= label .. ' '
+    endif
+  endfor
+  if !empty(extra)
+    lines[2] = trim(extra)
+  endif
+  row ..= repeat(' ', space - strwidth(row))
   add(s_footer, {start: strlen(row) + 1, end: strlen(row .. back), action: 'cancel'})
   return row .. back
 enddef
@@ -1987,7 +2022,14 @@ def PanelRender()
     count_str = string(len(s_omitted)) .. ' hidden · ' .. count_str
   endif
   var title_line = ' ' .. title
-  if s_mode ==# 'list' && has_key(s_list_hooks, '_result_source')
+  if s_mode ==# 'list' && has_key(s_list_hooks, 'buttons') && empty(s_mark_order)
+      && empty(s_error) && !s_loading && ConfigFlag('terminal_ui', false)
+    count_str = len(s_items) == len(s_list_all) ? len(s_items) .. ' 项' : printf('%d/%d', len(s_items), len(s_list_all))
+    if strwidth(title_line .. count_str) + 1 > width && len(s_items) == len(s_list_all)
+      count_str = string(len(s_items))
+    endif
+    title_line = TruncDisplay(title_line, width - strwidth(count_str) - 1)
+  elseif s_mode ==# 'list' && has_key(s_list_hooks, '_result_source')
     # A long search title must not push the selection state off screen.
     if strdisplaywidth(count_str) + 7 > width
       count_str = printf('%d  *%d  -%d', len(s_items), len(s_mark_order), len(s_omitted))
@@ -2134,7 +2176,8 @@ def PanelRender()
   elseif s_mode ==# 'list' && has_key(s_list_hooks, '_result_source') && width < 50
     help = ' Tab ^A ^D ^R ^Q ^L'
   elseif s_mode ==# 'list' && has_key(s_list_hooks, 'hint')
-    help = ' ' .. s_list_hooks.hint
+    var hint = !empty(HiddenButtons(s_cursor_idx)) ? AsString(get(s_items[s_cursor_idx], 'hint', '')) : ''
+    help = ' ' .. (empty(hint) ? s_list_hooks.hint : strtrans(hint))
   elseif s_mode ==# 'list' && has_key(s_list_hooks, 'Accept')
       && !empty(s_items) && get(s_items[s_cursor_idx], 'path', '') ==# ''
       && get(s_items[s_cursor_idx], 'bufnr', 0) <= 0
@@ -2193,9 +2236,9 @@ def PanelRender()
       && empty(s_notice) && empty(s_error) && !s_loading && empty(s_review)
       && exists('#SimpleFinderMouse#KeyInputPre') && exists('*g:VimrcLocalTerminal') && g:VimrcLocalTerminal()
     if s_mode ==# 'list' && has_key(s_list_hooks, 'buttons')
-      help = ButtonRow(width, s_list_hooks.buttons)
+      help = ButtonRow(width, s_list_hooks.buttons, lines, empty(label))
     elseif s_expand_key && FileSource()
-      help = ButtonRow(width, FILE_BUTTONS)
+      help = ButtonRow(width, FILE_BUTTONS, lines)
     endif
   endif
   add(lines, TruncDisplay(help, width))
@@ -2461,6 +2504,8 @@ def PanelMoveCursor(old_idx: number, new_idx: number, redraw_footer: bool)
   endif
 
   if new_scroll_off != s_scroll_off || redraw_footer
+      || (s_mode ==# 'list' && has_key(s_list_hooks, 'buttons')
+        && (!empty(HiddenButtons(old_idx)) || !empty(HiddenButtons(new_idx))))
     # Clear any transient notice when the user picks a different row.
     PanelRender()
     return
@@ -3019,20 +3064,23 @@ def PreviewUpdate()
 
   # Fill the space beside the panel; skip when too narrow to be useful
   var pcol = panel_info[0].wincol
+  var compact = supplied && CompactDetails(item)
   var width = 0
   var col = 2
   if ConfigString('position', 'right') !=# 'left'
     width = pcol - 4
     col = 2
   else
-    col = pcol + s_eff_width + 3
+    # Keep twelve text cells for details beside a left-hand 24-column
+    # panel on a 40-column terminal, matching the visible button.
+    col = pcol + s_eff_width + (compact ? 2 : 3)
     width = &columns - col - 1
   endif
   var wanted = ConfigNumber('preview_width', 0)
   if wanted > 0
     width = min([width, max([30, wanted])])
   endif
-  if width < 30
+  if width < (compact ? 12 : 30)
     PreviewClose(true)
     return
   endif
@@ -3290,12 +3338,13 @@ def PanelHit(): list<number>
     endif
     return [PREVIEW_CODE, point.screenrow, point.screencol, s_panel_tick, s_preview_frame, point.line, col]
   endif
-  if point.winid == s_panel_winid && point.line == len(s_panel_snapshot) && !empty(s_footer)
+  if point.winid == s_panel_winid && !empty(s_footer) && (point.line == len(s_panel_snapshot) || point.line == 3)
       && s_eff_width == winwidth(s_panel_winid) && g:VimrcFinderClicks() && g:VimrcLocalTerminal()
     # A click on a gap, a clipped label, or text pasted over this line
     # must never act on the current row. Columns here are byte offsets.
     for [i, button] in items(s_footer)
-      if point.column >= button.start && point.column <= button.end
+      if point.line == get(button, 'line', len(s_panel_snapshot))
+          && point.column >= button.start && point.column <= button.end
         return [FOOTER, point.screenrow, point.screencol, s_panel_tick, i, s_cursor_idx]
       endif
     endfor
@@ -7663,6 +7712,8 @@ enddef
 #   initial_preview bool           start with preview open    (default: config)
 #   hint    string                 optional one-line footer for picker keys
 #   buttons dict<string>           optional captions for terminal mouse actions
+#                                  A row may hide some via hidden_buttons
+#                                  and supply its own hint for that case.
 #   Cancel  func()                 explicit cancellation in the original editor
 #   Accept  func(item, openmode)   what <CR> and friends do   (default: jump to
 #                                  the item's location)
@@ -7732,6 +7783,12 @@ export def Pick(spec: dict<any>)
       endif
     endfor
     if !empty(captions)
+      for item in items
+        if type(get(item, 'hidden_buttons', 0)) == v:t_list
+          item.hidden_buttons = filter(copy(item.hidden_buttons),
+            (_, action) => type(action) == v:t_string && has_key(captions, action))
+        endif
+      endfor
       s_list_hooks.buttons = captions
     endif
   endif

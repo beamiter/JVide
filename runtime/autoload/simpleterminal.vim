@@ -990,6 +990,8 @@ def ChooseLocal(query: string, original: dict<any> = {}): bool
   endif
   var rows: list<dict<any>> = []
   var shells = HiddenLocals()
+  var source = LocalContext()
+  var check_project = source.diagnostics && exists('*g:JVideCanImportSession')
   var paths = mapnew(shells, (_, item) => reverse(split(item.cwd, has('win32') ? '[/\\]' : '/')))
   for index in range(len(shells))
     var item = shells[index]
@@ -997,24 +999,43 @@ def ChooseLocal(query: string, original: dict<any> = {}): bool
     var title = empty(item.alias) ? id : id .. '  ' .. item.alias
     var directory = strtrans(item.cwd)
     var shown = strtrans(fnamemodify(item.cwd, ':~'))
-    var label = (item.current ? '* ' : '  ') .. title .. '  '
-    # A 24-column Finder leaves 20 cells after its marker and ellipsis.
-    if strwidth(label .. shown) > 20
-      label ..= DirectoryLabel(paths[index], paths) .. '  '
+    # Snapshot availability in the source window, never on a Finder redraw.
+    # The diagnostics provider verifies the project again before importing.
+    var limited = check_project && !g:JVideCanImportSession(item.cwd)
+    var details = [title, item.current ? '当前会话' : '运行中']
+    if check_project
+      add(details, limited ? '仅可恢复' : '可导入报错')
     endif
-    label ..= shown
+    extend(details, ['', '启动目录', directory])
+    var label = (item.current ? '* ' : '  ') .. title .. '  '
+    if limited
+      label ..= '仅恢复  '
+    endif
+    # The shortest unique suffix fits more rows at 24 columns. Keep the
+    # complete path in the search field and the wrapped details card.
+    var compact = DirectoryLabel(paths[index], paths)
+    var short = !empty(compact) && strwidth(label .. shown) > 20
+    label ..= short ? compact : shown
+    var search = short ? label .. '  ' .. shown : label
+    if shown !=# directory
+      search ..= '  ' .. directory
+    endif
     # Keep terminal output out of the picker. In particular, a Finder
     # "bufnr" would enable buffer previews and unrelated buffer actions.
-    add(rows, {display: label, search: shown ==# directory ? label : label .. '  ' .. directory,
+    var row: dict<any> = {display: label, search: search,
       terminal: item.bufnr, visit: item.visit, alias: item.alias,
       keys: [id, item.alias], preview_title: '内嵌终端', preview_wrap: true,
-      preview_lines: [title, '', '启动目录', directory]})
+      preview_lines: details}
+    if limited
+      row.hidden_buttons = ['vsplit', 'split']
+      row.hint = '⏎ 恢复  ^f 搜索  ^e 预览  Esc 取消'
+    endif
+    add(rows, row)
   endfor
   if empty(rows)
     Warn('没有可恢复的内嵌终端')
     return false
   endif
-  var source = LocalContext()
   var extra = source.diagnostics ? ' ^V 报错 ^X 位置' : ''
   var buttons = {edit: '恢复', preview: '详情'}
   if source.diagnostics

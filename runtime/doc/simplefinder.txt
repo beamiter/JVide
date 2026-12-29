@@ -1503,6 +1503,9 @@ simplefinder#Pick({spec})
                   The first four act on the selected row using the same
                   checks as the corresponding keys. Preview toggles
                   the side pane. Captions are never executed.
+                  An item can list unavailable actions in hidden_buttons
+                  and supply its own hint. This affects presentation only.
+                  The provider must still check the action in Accept.
           Cancel  Optional function Cancel() called after Esc, CTRL-C or
                   the return button closes the picker and restores the
                   original source window and buffer. A resumed search
