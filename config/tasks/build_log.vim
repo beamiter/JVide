@@ -55,6 +55,12 @@ def LogPanel(panel: dict<any>, win: number, log: dict<any>)
       if panel.idx > 0
         extend(panel.actions, ['预览', '打开'])
         extend(panel.hints, ['P 预览', '回车 打开'])
+        var info = getqflist({winid: 0, id: 0})
+        if info.id == log.id && info.winid > 0 && win_id2win(info.winid) > 0
+          panel.peer = info.winid
+          panel.peer_buf = winbufnr(info.winid)
+          add(panel.actions, '列表')
+        endif
       endif
       add(panel.hints, '[q ]q 定位')
       if !empty(log.by_kind.E)
@@ -64,11 +70,42 @@ def LogPanel(panel: dict<any>, win: number, log: dict<any>)
   endif
 enddef
 
+# Browsing the quickfix list does not select a result. Only use the
+# editor we came from, never another split or a new copy of the list.
+def LogEditor(info: dict<any>): number
+  var buf = get(g:, 'jvide_build_log_buffer', -1)
+  if buf <= 0 || type(info.context.log) != v:t_number || info.context.log != buf
+      || !bufloaded(buf) || getbufvar(buf, '&buftype') !=# 'nofile'
+    return 0
+  endif
+  var log = getbufvar(buf, 'jvide_build_log', {})
+  if get(log, 'id', 0) != info.id || log.tick != info.changedtick
+      || log.changed != getbufvar(buf, 'changedtick')
+    return 0
+  endif
+  var owner = TerminalView.Editor(false)
+  if owner <= 0 || !empty(win_gettype(owner)) || getwinvar(owner, '&previewwindow') || getwinvar(owner, '&diff')
+    return 0
+  endif
+  var editor = winbufnr(owner)
+  if editor == buf
+    return owner
+  endif
+  var root = g:VimrcCachedRoot(owner)
+  if !empty(getbufvar(editor, '&buftype')) || !g:VimrcProjectBuffer(editor)
+      || (!empty(root) && root !=# log.root) || bufname(editor) =~# '^\a[[:alnum:]+.-]*://'
+      || (getbufvar(editor, '&modified') && index(['unload', 'delete', 'wipe'], getbufvar(editor, '&bufhidden')) >= 0)
+    return 0
+  endif
+  return owner
+enddef
+
 def ListPanel(panel: dict<any>, win: number, info: dict<any>)
   var local = panel.local
   panel.title = local ? '窗口诊断' : '终端诊断'
   panel.short = local ? '窗口' : '诊断'
-  panel.idx = panel.active ? line('.', win) : info.idx
+  var browsing = get(get(b:, 'jvide_build_log', {}), 'id', 0) == info.id
+  panel.idx = panel.active || browsing ? line('.', win) : info.idx
   panel.total = info.size
   panel.pos = panel.idx .. '/' .. info.size
   panel.id = info.id
@@ -96,6 +133,13 @@ def ListPanel(panel: dict<any>, win: number, info: dict<any>)
     add(panel.hints, '回车 打开')
     if can_visit
       extend(panel.actions, ['预览', '打开'])
+      if !local && has_key(info.context, 'log')
+        panel.peer = LogEditor(info)
+        if panel.peer > 0
+          panel.peer_buf = winbufnr(panel.peer)
+          add(panel.actions, '日志')
+        endif
+      endif
       if maparg('P', 'n') ==# '<Cmd>JVideDiagnosticPreview<CR>'
         add(panel.hints, 'P 预览')
       endif
@@ -112,7 +156,7 @@ def ListPanel(panel: dict<any>, win: number, info: dict<any>)
     endif
     return
   endif
-  if has_key(info.context, 'log') && g:JVideHasBuildLog()
+  if tracked && has_key(info.context, 'log') && g:JVideHasBuildLog()
       && get(getbufvar(g:jvide_build_log_buffer, 'jvide_build_log', {}), 'id', 0) == info.id
     add(panel.actions, '日志')
     if maparg(' vB', 'n') ==# '<Cmd>JVideBuildLog<CR>'
@@ -216,7 +260,8 @@ enddef
 
 def Snapshot(action: number, win: number, panel: dict<any>): list<number>
   return [action, win, winbufnr(win), win_getid(), bufnr(), b:changedtick, line('.'), col('.'),
-    panel.id, panel.tick, panel.idx, line('.', win), winwidth(win), winheight(win)]
+    panel.id, panel.tick, panel.idx, line('.', win), winwidth(win), winheight(win),
+    get(panel, 'peer', 0), get(panel, 'peer_buf', 0)]
 enddef
 
 def MoreSelected(press: list<number>, name: string)
@@ -243,6 +288,11 @@ def g:JVideDiagnosticClick(press: list<number>)
     Bar.More(panel, press, function(MoreSelected, [press]))
   else
     Dispatch(panel, name)
+    # Focus has changed. A second press in the same screen cell must not
+    # turn into Vim's native double-click on a newly active quickfix row.
+    if index(['日志', '列表', '返回'], name) >= 0
+      g:VimrcDismissedCell()
+    endif
   endif
 enddef
 
@@ -263,6 +313,12 @@ def Dispatch(panel: dict<any>, name: string)
   elseif panel.log
     if name ==# '返回' || name ==# '关闭'
       ReturnToSource()
+    elseif name ==# '列表'
+      var list = {win: panel.peer, buf: panel.peer_buf, id: panel.id, tick: b:jvide_build_log.tick}
+      if win_gotoid(list.win) && win_getid() == list.win && SameList(list)
+        cursor(panel.idx, 1)
+        normal! zz
+      endif
     elseif name ==# '预览' || name ==# '打开'
       FromLog(name ==# '预览')
     else
@@ -271,7 +327,7 @@ def Dispatch(panel: dict<any>, name: string)
   elseif name ==# '关闭'
     execute panel.local ? 'lclose' : 'cclose'
   elseif name ==# '日志'
-    BuildLog()
+    BuildLog(panel.active ? panel : {})
   elseif name ==# '原终端'
     execute panel.local ? 'JVideDiagnosticsShell!' : 'JVideDiagnosticsShell'
   elseif name ==# '刷新'
@@ -358,6 +414,7 @@ def Preview(log: dict<any>, idx: number, previous: number = 0): number
   } : {}
   browse.expected = log.files[idx - 1]
   browse.diagnostic = true
+  browse.Target = function(Target, [log, idx])
   return g:VimrcShowTextPreview(target.path, target.lnum, target.col,
     function(Jump, [log, idx]), '构建日志', browse)
 enddef
@@ -400,6 +457,14 @@ def Step(delta: number, errors: bool = false)
   normal! zz
 enddef
 
+def SameList(list: dict<any>): bool
+  if empty(list) || winbufnr(list.win) != list.buf || win_gettype(list.win) !=# 'quickfix'
+    return false
+  endif
+  var info = getqflist({id: 0, changedtick: 0, winid: 0})
+  return info.winid == list.win && info.id == list.id && info.changedtick == list.tick
+enddef
+
 def ReturnToSource()
   var origin = get(w:, 'jvide_build_return', {})
   if empty(origin) || origin.win != win_getid()
@@ -412,12 +477,35 @@ def ReturnToSource()
     return
   endif
   execute 'buffer ' .. origin.buf
-  if bufnr() == origin.buf && b:changedtick == origin.tick
+  if win_getid() != origin.win || bufnr() != origin.buf
+    return
+  endif
+  if b:changedtick == origin.tick
     winrestview(origin.view)
+  endif
+  var list = get(origin, 'list', {})
+  if SameList(list) && win_gotoid(list.win) && win_getid() == list.win && SameList(list)
+    winrestview(list.view)
   endif
 enddef
 
-def BuildLog()
+def BuildLog(panel: dict<any> = {})
+  var list: dict<any> = {}
+  if !empty(panel)
+    list = {win: win_getid(), buf: bufnr(), id: panel.id, tick: panel.tick, view: winsaveview()}
+    var root = get(TerminalView.Current(false), 'root', '')
+    if !win_gotoid(panel.peer) || win_getid() != panel.peer || bufnr() != panel.peer_buf
+        || !SameList(list) || line('.', list.win) != panel.idx
+      g:VimrcWarn('原编辑窗口或诊断已变化')
+      return
+    endif
+    if bufnr() != get(g:, 'jvide_build_log_buffer', -1)
+        && (!g:VimrcCanResumeTerminal() || g:VimrcProjectRoot('', true) !=# root)
+      win_gotoid(list.win)
+      g:VimrcWarn('原编辑窗口不属于当前项目')
+      return
+    endif
+  endif
   if !g:JVideHasBuildLog()
     g:VimrcWarn('没有可用的启动日志，请用 jvide --diagnostics 载入构建输出')
     return
@@ -433,8 +521,17 @@ def BuildLog()
     w:jvide_build_return = {win: win_getid(), buf: bufnr(), tick: b:changedtick, view: winsaveview()}
     execute 'hide buffer ' .. buf
   endif
+  if !empty(list)
+    if win_getid() != panel.peer || !SameList(list) || get(log, 'id', 0) != list.id
+      return
+    endif
+    if exists('w:jvide_build_return')
+      w:jvide_build_return.list = list
+    endif
+  endif
   if bufnr() == buf && !empty(info) && info.idx > 0 && log.changed == b:changedtick
-    cursor(log.lines[info.idx - 1], 1)
+    var idx = empty(list) ? info.idx : panel.idx
+    cursor(log.lines[idx - 1], 1)
     normal! zz
   endif
 enddef

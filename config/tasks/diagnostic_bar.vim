@@ -4,7 +4,7 @@ import '../workbench/picker_view.vim' as View
 
 # Labels are fixed. No filenames, shell output or user-defined text go
 # into a statusline expression or the delayed release command.
-const NAMES = ['', '‹', '›', '预览', '打开', '日志', '原终端', '刷新', '清除', '更多', '关闭', '返回', 'E', 'W']
+const NAMES = ['', '‹', '›', '预览', '打开', '日志', '列表', '原终端', '刷新', '清除', '更多', '关闭', '返回', 'E', 'W']
 const BODY = '%#SimpleLineMid#'
 const LINK = '%#SimpleLinePos#'
 
@@ -150,8 +150,8 @@ export def Render(panel: dict<any>, width: number, mouse: dict<number>): dict<an
 enddef
 
 const LABELS = {'‹': '上一条', '›': '下一条', 'E': '下一处错误', 'W': '下一处警告',
-  '日志': '查看构建日志', '预览': '预览源码', '打开': '打开源码', '原终端': '回到原终端',
-  '刷新': '刷新诊断', '清除': '清除本次诊断', '关闭': '收起列表', '返回': '返回源码'}
+  '日志': '查看构建日志', '列表': '定位诊断列表', '预览': '预览源码', '打开': '打开源码', '原终端': '回到原终端',
+  '刷新': '刷新诊断', '清除': '清除本次诊断', '关闭': '收起列表', '返回': '返回原处'}
 
 const CLOSE = '[×]'
 
@@ -205,7 +205,7 @@ export def More(panel: dict<any>, press: list<number>, Select: func)
     return
   endif
   # Group navigation first and keep clearing last, away from the default row.
-  var order = ['‹', '›', 'E', 'W', '预览', '打开', '日志', '原终端', '刷新', '关闭', '返回', '清除']
+  var order = ['‹', '›', 'E', 'W', '预览', '打开', '日志', '列表', '原终端', '刷新', '关闭', '返回', '清除']
   sort(actions, (a, b) => index(order, a) - index(order, b))
   var rows: list<string> = []
   for name in actions

@@ -71,16 +71,18 @@ def g:VimrcDiagnosticClicks(): bool
     && get(g:, 'simpleline_clickable', true) && g:VimrcLocalTerminal() && OwnsRelease()
 enddef
 
-# The first release can dismiss a popup, exposing the source under the
-# pointer. Only Vim's repeated click at that cell belongs to the same gesture.
+# The first release can close a popup or change the focused pane. Only
+# Vim's repeated click at that cell belongs to the same gesture.
 def g:VimrcDismissedCell()
   var point = getmousepos()
   dismissed_cell = [win_getid(), bufnr(), point.screenrow, point.screencol]
 enddef
 
 def TerminalPress()
-  if v:char !=# "\<LeftMouse>" || !get(v:event, 'typed', false)
-      || mode(1) !=# 'n'
+  # A counted release bypasses the plain release mapping. In quickfix
+  # it can open a row even when the repeated press was already consumed.
+  var release = v:char ==# "\<LeftRelease>" && !empty(dismissed_cell) && getcharmod() != 0
+  if (v:char !=# "\<LeftMouse>" && !release) || !get(v:event, 'typed', false) || mode(1) !=# 'n'
     return
   endif
   var point = getmousepos()
@@ -102,6 +104,9 @@ def TerminalPress()
     if !empty(dismissed_cell) && empty(popup_list()) && OwnsRelease()
         && dismissed_cell == [win_getid(), bufnr(), point.screenrow, point.screencol]
       v:char = "\<Ignore>"
+      return
+    endif
+    if release
       return
     endif
   endif

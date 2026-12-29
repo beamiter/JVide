@@ -1804,7 +1804,9 @@ def CheckAndStopDaemon()
   endfor
   if !has_active && s_enabled && get(g:, 'simpletreesitter_auto_stop', 1)
     Log('No active buffers, stopping daemon')
-    Disable()
+    # Hiding the last source window (e.g. to inspect a build log) is
+    # temporary. Only an explicit disable should announce itself.
+    Disable(false)
     # 自动停机不是用户显式禁用；下一个匹配 buffer 仍可自动启动。
     s_user_disabled = false
     s_active_bufs = {}
@@ -3064,7 +3066,7 @@ export def Health()
     s_enabled ? 'yes' : 'no', len(s_active_bufs))
 enddef
 
-export def Disable()
+export def Disable(notify: bool = true)
   if !s_enabled && !simpletreesitter#core#IsRunning() && s_outline_win == 0
     s_user_disabled = true
     return
@@ -3133,7 +3135,9 @@ export def Disable()
     try | timer_stop(s_scope_timer) | catch | endtry
     s_scope_timer = 0
   endif
-  echo '[ts-hl] disabled'
+  if notify
+    echo '[ts-hl] disabled'
+  endif
 enddef
 
 export def Toggle()

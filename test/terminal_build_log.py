@@ -147,7 +147,17 @@ class BuildLog(unittest.TestCase):
                 panel = self.state(b"\x17j")
                 cursor = self.state(self.click(panel, "›"))
                 self.assertEqual((cursor["kind"], cursor["pos"][0], cursor["idx"]), ("quickfix", 2, 1))
-                selected = self.state(self.click(cursor, "打"))
+                # The list cursor may differ from the diagnostic already open
+                # in the source pane. Viewing its log must not change either.
+                viewed = self.state(self.click(cursor, "志", offset=1))
+                self.assertTrue(viewed["protected"])
+                self.assertEqual((viewed["pos"], viewed["idx"]), ([2, 1], 1))
+                self.assertIn("2/2", viewed["status"][-1])
+                first = self.state(self.click(viewed, "‹", 0))
+                returned = self.state(self.click(first, "返", 0))
+                for field in ("kind", "id", "idx", "pos", "text", "top", "windows"):
+                    self.assertEqual(returned[field], cursor[field], field)
+                selected = self.state(self.click(returned, "打"))
                 self.assertEqual((selected["file"], selected["idx"]), (self.first.name, 2))
                 hidden = self.state(self.click(selected, "关"))
                 self.assertEqual((hidden["windows"], hidden["items"]), (1, source["items"]))
@@ -159,6 +169,68 @@ class BuildLog(unittest.TestCase):
                     self.assertEqual(restored[field], hidden[field])
                 self.quit()
                 self.doCleanups()
+
+    def test_browse_log_and_list_without_opening_or_changing_source(self):
+        data = ("build\n../单价 #.rs:2:1: error: one\ncontext\ntest.ts:1:1: warning: two\n"
+                "error[E1234]: bad value\n  --> ../单价 #.rs:1:4\n").encode()
+        self.launch("forge", data, settings="set mousetime=0 nohidden\n")
+        source = self.state(b":call append('$', repeat(['a long line'], 80))\r53Gzt3l")
+        log = self.state(self.click(source, "志") + b"3G")
+        self.assertNotIn("[列表]", log["status"][0])
+        third = self.state(b"6G")
+        self.assertIn("[列表]", third["status"][0])
+        panel = self.state(self.click(third, "列", 0))
+        self.assertEqual((panel["kind"], panel["pos"], panel["idx"]), ("quickfix", [3, 1], 1))
+        self.assertIn("构建日志", panel["status"][0])
+        second = self.state(self.click(panel, "‹"))
+        other = self.state(self.click(second, "志"))
+        self.assertEqual((other["kind"], other["pos"], other["idx"]), ("nofile", [4, 1], 1))
+        back = self.state(self.click(other, "返", 0))
+        self.assertEqual((back["kind"], back["pos"], back["idx"]), ("quickfix", [2, 1], 1))
+        restored = self.state(b"\x17k")
+        for field in ("file", "text", "modified", "pos", "top", "relative", "id", "idx", "windows"):
+            self.assertEqual(source[field], restored[field], field)
+        self.quit()
+
+    def test_log_list_buttons_require_the_same_live_list_and_editor(self):
+        self.launch("frost", b"test.ts:1:1: error: one\ntest.ts:1:1: warning: two\n",
+                    settings="set mousetime=0\n")
+        panel = self.state(b"A draft\x1b\x17jj")
+        # A new marker changes the actual owner even when the UI metadata
+        # still describes the project the panel was opened from.
+        marker = self.second.parent / "Cargo.toml"
+        marker.touch()
+        refused = self.state(self.click(panel, "志"))
+        self.assertEqual((refused["kind"], refused["pos"]), ("quickfix", panel["pos"]))
+        marker.unlink()
+        panel = self.state(b"\x17k\x17j")
+        log = self.state(self.click(panel, "志"))
+        self.assertIn("[列表]", log["status"][0])
+        replaced = self.state(b":call setqflist([{'text':'other'}])\r")
+        self.assertNotIn("[列表]", replaced["status"][0])
+        back = self.state(self.click(replaced, "返", 0))
+        self.assertEqual((back["file"], back["modified"], back["items"]), ("test.ts", 1, [["", "other"]]))
+        only = self.state(b":colder\r\x17j:only\r")
+        self.assertNotIn("[日志]", only["status"][0])
+        self.quit()
+
+    def test_repeated_log_click_does_not_open_the_browsed_row(self):
+        self.launch("forge", b"test.ts:1:1: error: one\ntest.ts:1:1: warning: two\n",
+                    settings="set mousetime=500\n")
+        panel = self.state(b"\x17jj")
+        log = self.state(self.click(panel, "志") * 2)
+        self.assertEqual((log["kind"], log["pos"], log["idx"]), ("nofile", [2, 1], 1))
+        focused = self.state(self.click(log, "列", 0))
+        self.assertEqual((focused["kind"], focused["pos"], focused["idx"]), ("quickfix", [2, 1], 1))
+        self.quit()
+
+    def test_list_log_does_not_replace_an_editor_redirected_by_a_hook(self):
+        self.launch("anvil", b"test.ts:1:1: error: one\n")
+        panel = self.state(b"A draft\x1b\x17j:autocmd WinEnter * ++once hide edit ~/outside.rs\r")
+        redirected = self.state(self.click(panel, "志"))
+        self.assertEqual((redirected["kind"], redirected["file"]), ("", "outside.rs"))
+        self.assertTrue(self.state(b":buffer #\r")["modified"])
+        self.quit()
 
     def test_closed_diagnostics_are_separate_from_locations_and_other_searches(self):
         self.launch("forge", b"test.ts:1:1: error: old\n", settings="set mousetime=0\n")
@@ -341,6 +413,13 @@ autocmd VimEnter * call timer_start(20, 'WatchMore', {'repeat': -1})
         moved = self.state(menu_click(log, "下一处错误", 0))
         self.assertEqual(moved["pos"], [1, 1])
         back = self.state(self.click(moved, "返", 0))
+        self.assertEqual((back["kind"], back["idx"]), ("", 2))
+        panel = self.state(b"\x17jgg")
+        log = self.state(menu_click(panel, "查看构建日志"))
+        self.assertEqual((log["kind"], log["pos"], log["idx"]), ("nofile", [1, 1], 2))
+        focused = self.state(menu_click(log, "定位诊断列表", 0))
+        self.assertEqual((focused["kind"], focused["pos"][0], focused["idx"]), ("quickfix", 1, 2))
+        back = self.state(b"\x17kq\x17k")
         self.assertEqual((back["kind"], back["idx"]), ("", 2))
         # A background search can replace the list while the menu is open.
         (self.home / "replace").touch()
