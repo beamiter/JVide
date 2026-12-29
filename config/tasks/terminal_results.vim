@@ -152,11 +152,8 @@ enddef
 # Only an explicit action may dismiss the last imported results. Check the
 # recorded list ID and tick, not just a provider's mutable context.
 def Clearable(location: bool, cached: bool): dict<any>
-  if !g:VimrcLocalTerminal() || !Source()
-    return {}
-  endif
   var record = TerminalView.Current(location)
-  if empty(record) || empty(record.paths)
+  if empty(record) || empty(record.paths) || !g:VimrcLocalTerminal() || !Source()
     return {}
   endif
   var ctx = get(ListInfo(location, {context: 0}), 'context', {})
@@ -173,6 +170,22 @@ enddef
 
 def g:JVideCanClearDiagnostics(location: bool): bool
   return !empty(Clearable(location, true))
+enddef
+
+# A closed list can be brought back without another import. Redraw reads
+# metadata only. Recheck the actual project and list identity on release.
+def g:JVideHiddenDiagnostics(location: bool, cached: bool = true): list<number>
+  var list = Clearable(location, cached)
+  if empty(list) || get(ListInfo(location, {winid: 0}), 'winid', 0) != 0
+    return []
+  endif
+  return [list.id, list.tick, len(list.paths)]
+enddef
+
+def g:JVideReopenDiagnostics(location: bool, target: list<number>)
+  if !empty(target) && target == g:JVideHiddenDiagnostics(location, false)
+    g:VimrcShowResults(location)
+  endif
 enddef
 
 def Clear(location: bool)

@@ -398,6 +398,13 @@ autocmd CursorHold * let g:idle_column = getmousepos().screencol
                 self.assertEqual((after["tabs"], after["hosts"], after["origin"]), (1, False, before["origin"]))
                 if custom:
                     self.assertEqual(after["yank"], "double")
+                else:
+                    # A fresh double-click on unused space is still Vim's.
+                    self.assertEqual(after["strip"][39], " ")
+                    for _ in range(2):
+                        self.mouse("down", 1, 40)
+                        self.mouse("up", 1, 40)
+                    self.wait(lambda s: s["tabs"] == 2)
 
     def test_bottom_dwell_keeps_cjk_column_across_blank_lines_and_release(self):
         lines = [f"{i:03d} aaa中文bbbbb\tend" for i in range(1, 201)]

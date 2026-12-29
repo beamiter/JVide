@@ -6,6 +6,7 @@ vim9script
 var timer = -1
 var drag_command = false
 var bar_press: list<number> = []
+var last_tool_col = 0
 const SID = str2nr(matchstr(expand('<SID>'), '\d\+'))
 
 def Stop()
@@ -76,7 +77,9 @@ def TerminalPress()
   endif
   var point = getmousepos()
   var mods = getcharmod()
-  if mods != 0
+  if mods == 0
+    last_tool_col = 0
+  else
     # Only consider repeated left clicks without other modifiers.
     if index([32, 64, 96], mods) < 0
       return
@@ -90,13 +93,13 @@ def TerminalPress()
   endif
   if point.screenrow == 1 && exists('*simpleline#TerminalToolHit')
     var tool = simpleline#TerminalToolHit()
-    if !empty(tool)
-      # Ignore repeats on a control. Vim's native double-click on empty
-      # tabline space would create a new tab under the changed button.
-      if mods != 0
+    # Reopening a list removes its button. A repeat on the newly blank
+    # cell must not reach Vim's native double-click to create a tab.
+    if mods != 0
+      if !empty(tool) || (point.screencol == last_tool_col && g:VimrcTerminalTools() && empty(popup_list()))
         v:char = "\<Ignore>"
-        return
       endif
+    elseif !empty(tool)
       BarPress({button: 'l', nclicks: 1, mods: ''}, win_getid(), TOOLBAR)
       if !empty(bar_press)
         extend(bar_press, tool)
@@ -335,6 +338,7 @@ def Release(): string
     var point = getmousepos()
     if press[4] == point.screenrow && press[5] == point.screencol
       if press[2] == TOOLBAR
+        last_tool_col = point.screencol
         return "\<Cmd>call simpleline#TerminalToolClick(" .. string(press[6 :]) .. ")\<CR>"
       elseif press[2] == DIAGNOSTIC
         # A native release would focus the list before previewing the

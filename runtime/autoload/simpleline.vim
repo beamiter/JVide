@@ -2871,17 +2871,37 @@ def ResumeTarget(): list<number>
   return [0, 0]
 enddef
 
+const DIAGNOSTICS = 4
+const LOCATIONS = 5
+
+const TOOL_ORDER = [0, DIAGNOSTICS, LOCATIONS, 3, 1, 2]
+
+def ToolNames(keys: list<string>, resume: number, count: number, results: list<number>): list<string>
+  var names = [resume <= 0 ? '' : count > 0 ? printf('会话 %d', count) : '继续']
+  for [i, key] in items(keys)
+    add(names, empty(key) ? '' : TAB_TOOLS[i][0])
+  endfor
+  add(names, results[0] > 0 ? '诊断 ' .. results[0] : '')
+  add(names, results[1] > 0 ? '本窗 ' .. results[1] : '')
+  return names
+enddef
+
+# A narrower strip can drop the count without losing the action.
+def ToolLabel(name: string, room: number): string
+  var label = strwidth(name) + 3 <= room ? name : matchstr(name, '^\S\+')
+  return '[' .. label .. ']'
+enddef
+
 # The outermost slot remains the terminal picker. A live session takes
 # priority when only one control fits. Keep filenames and their order.
-def DirectTools(keys: list<string>, space: number, resume: number, count: number): string
+def DirectTools(names: list<string>, space: number): string
   var room = space - 1
   var chosen: dict<string> = {}
-  for id in [0, 3, 1, 2]
-    if id == 0 ? resume <= 0 : empty(keys[id - 1])
+  for id in TOOL_ORDER
+    if empty(names[id])
       continue
     endif
-    var name = id > 0 ? TAB_TOOLS[id - 1][0] : count > 0 ? printf('会话 %d', count) : '继续'
-    var label = '[' .. name .. ']'
+    var label = ToolLabel(names[id], room)
     var width = strwidth(label) + 1
     if width <= room
       chosen[id] = label
@@ -2890,7 +2910,7 @@ def DirectTools(keys: list<string>, space: number, resume: number, count: number
   endfor
   var edge = &columns
   var tools = ''
-  for id in [3, 2, 1, 0]
+  for id in [3, 2, 1, 0, DIAGNOSTICS, LOCATIONS]
     if has_key(chosen, id)
       edge -= strwidth(chosen[id])
       var color = id == 0 ? '%#SimpleTablineActive#' : '%#SimpleTablineAction#'
@@ -3140,12 +3160,16 @@ export def Tabline(): string
   var direct = false
   var resume = 0
   var count = 0
+  var results = [0, 0]
   var hint = false
   if TabConfBool('simpletabline_terminal_ui', false)
     tools = mapnew(TAB_TOOLS, (_, tool) => ToolKey(tool))
     buttons = FileButtons(editor, curbn, len(all))
     [resume, count] = ResumeTarget()
     direct = TabConfBool('simpletabline_clickable', true) && exists('*g:VimrcTerminalTools') && g:VimrcTerminalTools()
+    if direct && exists('*g:JVideHiddenDiagnostics') && exists('*g:JVideReopenDiagnostics')
+      results = mapnew([false, true], (_, local) => get(g:JVideHiddenDiagnostics(local), 2, 0))
+    endif
     hint = resume > 0 && maparg('<F8>', 'n') ==# '<Cmd>SimpleTerminalToggle<CR>'
     if exists(':SimpleRemoteTree') == 2
       var sidebar = TreeWindow()
@@ -3154,7 +3178,7 @@ export def Tabline(): string
       tree = [TreeKey(), sidebar > 0, align ? winwidth(sidebar) : 0]
     endif
   endif
-  var memo_key = TablineMemoKey(all, curbn, marks, tools, tree, buttons + [resume, count, hint ? 1 : 0, direct ? 1 : 0])
+  var memo_key = TablineMemoKey(all, curbn, marks, tools, tree, buttons + results + [resume, count, hint ? 1 : 0, direct ? 1 : 0])
   if memo_key ==# s_tabline_key
     return s_tabline_cache
   endif
@@ -3186,9 +3210,18 @@ export def Tabline(): string
   var use_powerline = (style !=# 'plain') && ConfBool('simpleline_nerdfont', true)
   var spare = &columns - layout.width
   var s = ''
+  var names = direct ? ToolNames(tools, resume, count, results) : []
   if !empty(tree)
-    # On a small screen keep room for the shell before adding the tree.
-    var minimum = direct && (resume > 0 || !empty(tools[2])) ? strwidth(' [终端] ') : 0
+    # Keep the primary action visible when the directory button appears.
+    var minimum = 0
+    if direct
+      for id in TOOL_ORDER
+        if !empty(names[id])
+          minimum = strwidth(ToolLabel(names[id], spare - 1)) + 2
+          break
+        endif
+      endfor
+    endif
     var tool = TreeTool(tree[0], tree[1], tree[2], spare - minimum, clickable, direct)
     s = tool[0]
     spare -= tool[1]
@@ -3307,7 +3340,7 @@ export def Tabline(): string
       endif
     endif
   endif
-  s ..= '%#SimpleTablineFill#%=' .. (direct ? DirectTools(tools, spare, resume, count)
+  s ..= '%#SimpleTablineFill#%=' .. (direct ? DirectTools(names, spare)
     : TabTools(tools, spare, clickable, resume, count, hint))
   s_tabline_key = memo_key
   s_tabline_cache = s
@@ -3339,7 +3372,7 @@ export def TerminalToolHit(): list<number>
     endfor
     var editor = TabEditor()
     return [button.id, win_getid(), bufnr(), editor, winbufnr(editor), TreeWindow(), winwidth(0), winheight(0), point.screencol]
-      + (button.id == 0 ? ResumeTarget() : [])
+      + (button.id == 0 ? ResumeTarget() : button.id >= DIAGNOSTICS ? g:JVideHiddenDiagnostics(button.id == LOCATIONS) : [])
   endfor
   return []
 enddef
@@ -3352,6 +3385,8 @@ export def TerminalToolClick(press: list<number>)
   var info = {button: 'l', minwid: abs(id), nclicks: 1, mods: ''}
   if id < 0
     TreeAction(info)
+  elseif id >= DIAGNOSTICS
+    g:JVideReopenDiagnostics(id == LOCATIONS, press[9 :])
   elseif id > 0
     TablineAction(info)
   elseif press[-1] > 0

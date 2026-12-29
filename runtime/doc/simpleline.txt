@@ -342,7 +342,9 @@ g:simpletabline_ellipsis keeps its text. Pick mode retains normal paging.
 Quick Open and actions appear on the right only if the bindings match the
 commands and the row has room. On narrow screens the bar prefers 继续 for
 one hidden shell, 会话 for a choice of sessions and 终端 to open
-|:JVideTerminals| from a local editor. See |jvide-terminal| for examples.
+|:JVideTerminals| from a local editor. Click 诊断 or 本窗 to show a hidden
+terminal diagnostic list for this project or window. The count appears
+when there is room. See |jvide-terminal| for examples.
 
                                                *g:simpletabline_file_buttons*
 On the five hosts, with at least two files, the plain bar can show × beside

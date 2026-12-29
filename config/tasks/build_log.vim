@@ -211,8 +211,25 @@ def g:JVideDiagnosticHit(repeated: bool = false): list<number>
   if action <= 0 || (repeated && index(['‹', '›', 'E', 'W'], Bar.Name(action)) < 0)
     return []
   endif
+  return Snapshot(action, win, panel) + [point.screenrow, point.screencol]
+enddef
+
+def Snapshot(action: number, win: number, panel: dict<any>): list<number>
   return [action, win, winbufnr(win), win_getid(), bufnr(), b:changedtick, line('.'), col('.'),
-    panel.id, panel.tick, panel.idx, line('.', win), winwidth(win), winheight(win), point.screenrow, point.screencol]
+    panel.id, panel.tick, panel.idx, line('.', win), winwidth(win), winheight(win)]
+enddef
+
+def MoreSelected(press: list<number>, name: string)
+  var win = press[1]
+  if win_id2win(win) == 0 || mode(1) !=# 'n' || !Clickable()
+    return
+  endif
+  # The menu may outlive an async replacement of the list or shell.
+  var panel = Panel(win)
+  if !empty(panel) && Snapshot(press[0], win, panel) == press[: -3]
+      && index(Bar.Render(panel, winwidth(win), {}).more, name) >= 0
+    Dispatch(panel, name)
+  endif
 enddef
 
 def g:JVideDiagnosticClick(press: list<number>)
@@ -222,6 +239,14 @@ def g:JVideDiagnosticClick(press: list<number>)
   var name = Bar.Name(press[0])
   var win = press[1]
   var panel = Panel(win)
+  if name ==# '更多'
+    Bar.More(panel, press, function(MoreSelected, [press]))
+  else
+    Dispatch(panel, name)
+  endif
+enddef
+
+def Dispatch(panel: dict<any>, name: string)
   if name ==# 'E' || name ==# 'W'
     # The log indexes physical lines. A list indexes results. Both wrap
     # without changing the selected result while browsing in the panel.

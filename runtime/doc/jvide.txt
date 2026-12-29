@@ -120,6 +120,10 @@ to see which launch mode will be used.
                         missing hosts. Start at the project root or use !
                         to start at the current file's directory. Press Tab
                         or click the directory in the title to switch.
+                        Buttons stay in place when the directory changes.
+                        On narrow screens click [更多] or […] for copy,
+                        refresh and help. Click [返回] to see the host and
+                        directory you selected.
                         Select with j/k, arrows, 1-5, mouse or wheel.
                         Press a, f or e to cycle by initial. Press r to
                         check all launchers again without losing your
@@ -218,7 +222,14 @@ In the list or log, these buttons only move the cursor.
 Click [预览] to preview the selection or [打开] to open it. Click [日志]
 to see the build output or [返回] to go back to the original view.
 For a live shell, [原终端] resumes the same process and [刷新] reads
-its output again from the source window.
+its output again from the source window. On narrow splits, [更多] opens
+a menu of the remaining actions.
+
+Click [关闭] to hide the list. In a source window in the same project,
+click [诊断 2] on the buffer bar to show the two results again. For a
+location list use [本窗 2] in the original window. These buttons need
+space on the bar and disappear when the list is replaced or cleared.
+Reopening preserves the selected result and keeps focus in the source.
 
 In the preview, click ‹ or › to compare results. The title stays in
 place even when the next file is shorter. Click [返回] to cancel or

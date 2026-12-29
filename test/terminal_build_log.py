@@ -21,6 +21,7 @@ function! LogState() abort
   redraw!
   let q = getqflist({'idx':0, 'items':0, 'id':0})
   let state = {'tty': VimrcLocalTerminal(), 'err': v:errmsg,
+        \ 'strip': map(range(1, &columns), {_, col -> screenstring(1, col)}),
         \ 'preview_key': maparg('P', 'n'), 'location': getloclist(0, {'idx':0}).idx,
         \ 'status': [], 'bars': [], 'windows': winnr('$'), 'tabs': tabpagenr('$'),
         \ 'top': line('w0'), 'relative': &relativenumber,
@@ -116,6 +117,11 @@ class BuildLog(unittest.TestCase):
         col = start + cells.index(label) + offset
         return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
 
+    @staticmethod
+    def toolbar(state, label):
+        col = 2 + state["strip"].index(label)
+        return f"\x1b[<0;{col};1M\x1b[<0;{col};1m".encode()
+
     def test_diagnostics_mouse_round_trip_across_hosts(self):
         data = "test.ts:1:1: warning: first\n../单价 #.rs:2:3: error: second\n".encode()
         for host in HOSTS:
@@ -145,8 +151,60 @@ class BuildLog(unittest.TestCase):
                 self.assertEqual((selected["file"], selected["idx"]), (self.first.name, 2))
                 hidden = self.state(self.click(selected, "关"))
                 self.assertEqual((hidden["windows"], hidden["items"]), (1, source["items"]))
+                self.assertIn("[诊断 2]", "".join(hidden["strip"]))
+                restored = self.state(self.toolbar(hidden, "诊"))
+                self.assertEqual(restored["windows"], 2)
+                self.assertNotIn("[诊断", "".join(restored["strip"]))
+                for field in ("file", "text", "pos", "modified", "idx", "id", "items"):
+                    self.assertEqual(restored[field], hidden[field])
                 self.quit()
                 self.doCleanups()
+
+    def test_closed_diagnostics_are_separate_from_locations_and_other_searches(self):
+        self.launch("forge", b"test.ts:1:1: error: old\n", settings="set mousetime=0\n")
+        (self.home / "local.log").write_text("out/test.ts:1:1: warning: local\n单价 #.rs:2:3: another\n")
+        hidden = self.state(b"A dirty\x1b:cclose\r:JVideDiagnostics! local.log\r:lclose\r")
+        for label in ("[诊断 1]", "[本窗 2]"):
+            self.assertIn(label, "".join(hidden["strip"]))
+        local = self.state(self.toolbar(hidden, "本"))
+        self.assertIn("窗口诊断", local["status"][-1])
+        self.assertNotIn("[本窗", "".join(local["strip"]))
+        self.assertIn("[诊断 1]", "".join(local["strip"]))
+        both = self.state(self.toolbar(local, "诊"))
+        self.assertEqual(both["windows"], 3)
+        self.assertEqual((both["text"], both["modified"]), (hidden["text"], 1))
+        gone = self.state(b":cclose\r:lclose\r:call setqflist([{'text':'ordinary'}])\r")
+        self.assertNotIn("[诊断", "".join(gone["strip"]))
+        self.assertIn("[本窗 2]", "".join(gone["strip"]))
+        stale = self.state(b":call setloclist(0,[{'text':'changed'}],'r')\r")
+        self.assertNotIn("[本窗", "".join(stale["strip"]))
+        self.quit()
+
+    def test_narrow_restore_survives_tree_layout_and_repeated_click(self):
+        self.launch("frost", b"test.ts:1:1: error: first\n", width=28, settings="set mousetime=500\n")
+        hidden = self.state(b":cclose\r")
+        self.assertIn("[诊断 1]", "".join(hidden["strip"]))
+        restored = self.state(self.toolbar(hidden, "诊") * 2)
+        self.assertEqual((restored["tabs"], restored["windows"]), (1, 2))
+        self.assertEqual((restored["file"], restored["items"]), (hidden["file"], hidden["items"]))
+        self.quit()
+
+    def test_reopen_requires_original_project_list_and_enabled_bar(self):
+        self.launch("ember", b"test.ts:1:1: error: keep\n")
+        hidden = self.state(b":cclose\r:let g:original = JVideHiddenDiagnostics(0)\r")
+        self.assertIn("[诊断 1]", "".join(hidden["strip"]))
+        outside = self.state(b":edit ~/outside.rs\r:call JVideReopenDiagnostics(0, g:original)\r")
+        self.assertEqual(outside["windows"], 1)
+        self.assertNotIn("[诊断", "".join(outside["strip"]))
+        disabled = self.state(b":buffer #\r:let g:simpletabline_clickable = 0\r")
+        self.assertNotIn("[诊断", "".join(disabled["strip"]))
+        (self.home / "new.log").write_text("out/test.ts:1:1: warning: new\n")
+        replaced = self.state(b":let g:simpletabline_clickable = 1\r:JVideDiagnostics new.log\r"
+                              b":cclose\r:call JVideReopenDiagnostics(0, g:original)\r")
+        self.assertEqual(replaced["windows"], 1)
+        self.assertNotEqual(hidden["id"], replaced["id"])
+        self.assertIn("[诊断 1]", "".join(replaced["strip"]))
+        self.quit()
 
     def test_severity_buttons_wrap_and_keep_panel_browsing_separate_from_selection(self):
         data = (b"building\ntest.ts:1:1: warning: one\ntest.ts:1:2: error: two\ncontext\n"
@@ -227,6 +285,68 @@ class BuildLog(unittest.TestCase):
         self.assertIn("P 预览", guide["status"][0])
         personal = self.state(b":let g:simpleline_clickable = 1\r:nnoremap <LeftMouse> <Nop>\r")
         self.assertIn("q 返回", personal["status"][0])
+        self.quit()
+
+    def test_narrow_more_menu_handles_mouse_cancel_drag_and_log_round_trip(self):
+        watch = r"""
+set mousetime=0
+function! WatchMore(timer) abort
+  for id in popup_list()
+    if getwinvar(id, 'jvide_diagnostic_menu', 0) && !getwinvar(id, 'seen', 0)
+      call setwinvar(id, 'seen', 1)
+      let info = {'rows': getbufline(winbufnr(id), 1, '$'), 'pos': popup_getpos(id)}
+      call writefile([json_encode(info)], $HOME .. '/more')
+      if filereadable($HOME .. '/replace')
+        call setqflist([{'text': 'unrelated'}])
+      endif
+      call echoraw('[more]')
+    endif
+  endfor
+endfunction
+autocmd VimEnter * call timer_start(20, 'WatchMore', {'repeat': -1})
+"""
+
+        def menu_click(state, label, panel=-1):
+            os.write(self.fd, self.click(state, "更", panel))
+            read_until(self.fd, b"[more]")
+            menu = json.loads((self.home / "more").read_text())
+            pos = menu["pos"]
+            if label == "×":
+                row, col = pos["line"], pos["col"] + pos["width"] - 3
+            elif label == "outside":
+                row, col = state["bars"][-1][0] - 1, len(state["strip"])
+            else:
+                row = pos["core_line"] + next(
+                    i for i, text in enumerate(menu["rows"]) if text.startswith(label))
+                col = pos["core_col"] + 1
+            return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
+
+        self.launch("aether", b"test.ts:1:1: error: first\ntest.ts:1:1: warning: next\n",
+                    width=24, settings=watch)
+        state = self.state(b"")
+        self.assertIn("[更多]", state["status"][-1])
+        for close in ("×", "outside"):
+            dismissed = self.state(menu_click(state, close))
+            for key in ("kind", "file", "pos", "idx", "windows"):
+                self.assertEqual(dismissed[key], state[key], (close, key))
+        clear = menu_click(state, "清除")
+        drag = clear.split(b"M")[0] + b"M\x1b[<32;5;6M\x1b[<0;5;6m"
+        cancelled = self.state(drag + b"\x1b")
+        for key in ("id", "items", "windows", "idx", "file"):
+            self.assertEqual(cancelled[key], state[key])
+        warning = self.state(menu_click(cancelled, "下一处警告"))
+        self.assertEqual(warning["idx"], 2)
+        log = self.state(menu_click(warning, "查看构建日志"))
+        self.assertEqual(log["kind"], "nofile")
+        moved = self.state(menu_click(log, "下一处错误", 0))
+        self.assertEqual(moved["pos"], [1, 1])
+        back = self.state(self.click(moved, "返", 0))
+        self.assertEqual((back["kind"], back["idx"]), ("", 2))
+        # A background search can replace the list while the menu is open.
+        (self.home / "replace").touch()
+        stale = self.state(menu_click(back, "清除"))
+        self.assertEqual(stale["items"], [["", "unrelated"]])
+        self.assertEqual(stale["windows"], 2)
         self.quit()
 
     def test_narrow_bar_preserves_click_targets_and_respects_double_width(self):
