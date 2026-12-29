@@ -212,11 +212,18 @@ In a local embedded shell, click [导入报错] on the top border to hide
 the shell and import its results. See |simpleterminal-title|.
 
 In direct terminal Vim the diagnostic status line offers mouse buttons.
-With the source focused, click ‹ or › to jump to a result. In the list
-or log, the arrows only move the cursor. Click [预览] to preview, [打开]
-to open the selection, [日志] to see the build output or [返回] to go
-back to the original view. For a live shell, [原终端] resumes the same
-process and [刷新] reads its output again from the source window.
+With the source focused, click ‹ or › to jump to a result. Click the
+error count [E 2] or warning count [W 1] to cycle through that severity.
+In the list or log, these buttons only move the cursor.
+Click [预览] to preview the selection or [打开] to open it. Click [日志]
+to see the build output or [返回] to go back to the original view.
+For a live shell, [原终端] resumes the same process and [刷新] reads
+its output again from the source window.
+
+In the preview, click ‹ or › to compare results. The title stays in
+place even when the next file is shorter. Click [返回] to cancel or
+[打开] to open the selection. On wider screens, [左右分屏] opens a
+vertical split and [上下分屏] opens a horizontal split.
 
 [关闭] hides the list. [清除] also clears the current diagnostics and
 keeps the previous results in list history. The buttons adapt to the
@@ -326,10 +333,12 @@ can set their own background. See also :SpacemacsThemeToggle.
 Local shells offering JTERM_JVIDE_TUI=title-v1 can display the active
 filename and [+] for unsaved changes. A clean current file shows [*]
 when another eligible local file has unsaved changes. Otherwise [RO]
-marks a 'readonly' or non-'modifiable' file. With no higher priority mark,
-[E] indicates an error and [W] a warning in the current file. These marks
-reflect imported terminal diagnostics in the current quickfix list and
-the window's location list. An error takes priority over a warning.
+marks a 'readonly' or non-'modifiable' file. Unless [RO] is shown,
+[E] indicates an error and [W] a warning in the current file. An error
+takes priority over a warning. Both can combine with an edit indicator.
+For example, [E+] marks an error in a modified file. [W*] marks a warning
+in the current file and unsaved changes elsewhere. These marks reflect
+the last imported diagnostics in the current quickfix and location lists.
 Only the current filename appears. The startup log and terminal diagnostics
 list use fixed labels without commands, paths or messages. Symlink targets
 are checked too. A visible embedded local shell shows JVide [SH], or
@@ -356,7 +365,7 @@ nested terminals. Set options in ~/.vimrc.before and restart Vim.
         host with OSC 2 and window title save/restore support.
                                             *g:jvide_terminal_title_others*
     let g:jvide_terminal_title_others = 0
-        Hide [*] and the star in [SH*]. Keep the filename and [+] marker.
+        Hide [*] and the star in [E*], [W*] and [SH*].
                                              *g:jvide_terminal_title_shell*
     let g:jvide_terminal_title_shell = 0
         Show only JVide while an embedded shell is visible.
@@ -365,7 +374,7 @@ nested terminals. Set options in ~/.vimrc.before and restart Vim.
         Hide [RO] while keeping both edit indicators.
                                        *g:jvide_terminal_title_diagnostics*
     let g:jvide_terminal_title_diagnostics = 0
-        Hide [E] and [W] without changing the imported results.
+        Hide E and W while keeping edit indicators and imported results.
 
 On focus gain, Vim resume or return from an embedded shell, JVide checks
 visible, unmodified local files with 'autoread' in the current tab. The

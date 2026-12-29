@@ -52,10 +52,14 @@ enddef
 
 const CLOSE_FILE = 3
 const REOPEN_FILE = 4
-const RESUME_SHELL = 5
-const PICK_SHELL = 6
-const PICK_CLOSED = 7
-const DIAGNOSTIC = 8
+const PICK_CLOSED = 5
+const DIAGNOSTIC = 6
+const TOOLBAR = 7
+
+def g:VimrcTerminalTools(): bool
+  return get(g:, 'simpletabline_terminal_ui', false) && get(g:, 'simpletabline_clickable', true)
+    && g:VimrcLocalTerminal() && g:VimrcFinderClicks()
+enddef
 
 # KeyInputPre also works in Vim 9.1 builds without statusline_click.
 # Observe left clicks on a status row. The editor still owns the
@@ -65,19 +69,15 @@ def g:VimrcDiagnosticClicks(): bool
     && get(g:, 'simpleline_clickable', true) && g:VimrcLocalTerminal() && OwnsRelease()
 enddef
 
-def DiagnosticPress()
+def TerminalPress()
   if v:char !=# "\<LeftMouse>" || !get(v:event, 'typed', false)
-      || mode(1) !=# 'n' || !exists('*g:JVideDiagnosticHit')
+      || mode(1) !=# 'n'
     return
   endif
   var point = getmousepos()
-  if point.line != 0 || point.winid <= 0 || point.winrow != winheight(point.winid) + 1
-    return
-  endif
-  # Vim counts rapid clicks in the same cell as double/triple/quadruple
-  # clicks. Allow this only for paging, unless the user mapped the gesture.
   var mods = getcharmod()
   if mods != 0
+    # Only consider repeated left clicks without other modifiers.
     if index([32, 64, 96], mods) < 0
       return
     endif
@@ -87,6 +87,28 @@ def DiagnosticPress()
         return
       endif
     endfor
+  endif
+  if point.screenrow == 1 && exists('*simpleline#TerminalToolHit')
+    var tool = simpleline#TerminalToolHit()
+    if !empty(tool)
+      # Ignore repeats on a control. Vim's native double-click on empty
+      # tabline space would create a new tab under the changed button.
+      if mods != 0
+        v:char = "\<Ignore>"
+        return
+      endif
+      BarPress({button: 'l', nclicks: 1, mods: ''}, win_getid(), TOOLBAR)
+      if !empty(bar_press)
+        extend(bar_press, tool)
+        # A native tab press here could switch or reorder a Vim tab page.
+        v:char = "\<Ignore>"
+      endif
+    endif
+    return
+  endif
+  if point.line != 0 || point.winid <= 0 || point.winrow != winheight(point.winid) + 1
+      || !exists('*g:JVideDiagnosticHit')
+    return
   endif
   var hit = g:JVideDiagnosticHit(mods != 0)
   if !empty(hit)
@@ -99,10 +121,6 @@ def DiagnosticPress()
       endif
     endif
   endif
-enddef
-
-def g:VimrcResumePress(info: dict<any>, choose: bool = false): number
-  return BarPress(info, win_getid(), choose ? PICK_SHELL : RESUME_SHELL, info.minwid)
 enddef
 
 def g:VimrcFileButtons(editor: number): bool
@@ -132,21 +150,7 @@ def BarAction(win: number, buf: number, part: number, serial: number)
     return
   endif
   var file_button = part == CLOSE_FILE || part == REOPEN_FILE || part == PICK_CLOSED
-  if part == RESUME_SHELL || part == PICK_SHELL
-    if win_getid() == win && get(g:, 'simpletabline_terminal_ui', false)
-        && get(g:, 'simpletabline_clickable', true) && g:VimrcCanResumeTerminal()
-      var shells = simpleterminal#HiddenLocals()
-      if empty(shells) || shells[0].bufnr != serial
-        return
-      endif
-      if part == PICK_SHELL
-        simpleterminal#PickLocal()
-      elseif len(shells) == 1 && shells[0].current
-        simpleterminal#ResumeLocal(serial)
-      endif
-    endif
-    return
-  elseif file_button
+  if file_button
     if !g:VimrcFileButtons(win) || (part == CLOSE_FILE && getbufvar(buf, '&modified'))
         || (part != CLOSE_FILE && get(get(g:vimrc_closed_buffers, 0, {}), 'serial', 0) != serial)
       return
@@ -330,7 +334,9 @@ def Release(): string
   if !empty(press)
     var point = getmousepos()
     if press[4] == point.screenrow && press[5] == point.screencol
-      if press[2] == DIAGNOSTIC
+      if press[2] == TOOLBAR
+        return "\<Cmd>call simpleline#TerminalToolClick(" .. string(press[6 :]) .. ")\<CR>"
+      elseif press[2] == DIAGNOSTIC
         # A native release would focus the list before previewing the
         # source. Only consume a click. A drag has already cancelled it.
         return "\<Cmd>call JVideDiagnosticClick(" .. string(press[6 :]) .. ")\<CR>"
@@ -358,6 +364,14 @@ def Idle()
   endif
 enddef
 
+def WindowResized()
+  # Vim 9.1 can report a completed resize only after the next press.
+  # These two controls compare the actual layout again on release.
+  if index([TOOLBAR, DIAGNOSTIC], get(bar_press, 2, 0)) < 0
+    Stop()
+  endif
+enddef
+
 def Install()
   if !Enabled()
     return
@@ -374,12 +388,13 @@ def Install()
   if exists('##KeyInputPre') && g:VimrcLocalTerminal()
     augroup jvide_diagnostic_clicks
       autocmd!
-      autocmd KeyInputPre n call DiagnosticPress()
+      autocmd KeyInputPre n call TerminalPress()
     augroup END
   endif
   augroup jvide_terminal_drag
     autocmd SafeState * call Idle()
-    autocmd FocusLost,WinLeave,BufLeave,WinResized,VimResized,VimSuspend,CmdlineEnter * call Stop()
+    autocmd WinResized * call WindowResized()
+    autocmd FocusLost,WinLeave,BufLeave,VimResized,VimSuspend,CmdlineEnter * call Stop()
     autocmd ModeChanged v:* call Stop()
   augroup END
 enddef

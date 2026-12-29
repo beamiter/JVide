@@ -2,7 +2,7 @@ vim9script
 
 # Labels are fixed. No filenames, shell output or user-defined text go
 # into a statusline expression or the delayed release command.
-const NAMES = ['', '‹', '›', '预览', '打开', '日志', '原终端', '刷新', '清除', '关闭', '返回']
+const NAMES = ['', '‹', '›', '预览', '打开', '日志', '原终端', '刷新', '清除', '关闭', '返回', 'E', 'W']
 const BODY = '%#SimpleLineMid#'
 const LINK = '%#SimpleLinePos#'
 
@@ -24,12 +24,33 @@ def Match(point: dict<number>, start: number, label: string): bool
   return true
 enddef
 
-def Button(bar: dict<any>, x: number, name: string, text: string): string
+def Button(bar: dict<any>, x: number, name: string, text: string, color: string = LINK): string
   var point = bar.mouse
   if !empty(point) && point.wincol >= x && point.wincol < x + strwidth(text) && Match(point, x, text)
     bar.action = index(NAMES, name)
   endif
-  return LINK .. text .. BODY
+  return color .. text .. BODY
+enddef
+
+# Hide zero counts. A single result is still useful in the source window,
+# where clicking it takes the user back to the diagnostic's exact position.
+def Severities(bar: dict<any>, panel: dict<any>, start: number, room: number)
+  var x = start
+  var links = panel.step || (!panel.active && index(panel.actions, '预览') >= 0)
+  for kind in ['E', 'W']
+    var count = len(panel.by_kind[kind])
+    if !count
+      continue
+    endif
+    var text = kind .. ' ' .. count
+    var color = kind ==# 'E' ? '%#SimpleLineDiagError#' : '%#SimpleLineDiagWarn#'
+    var width = strwidth(text) + (links ? 3 : 1)
+    if x - start + width > room
+      break
+    endif
+    bar.text ..= ' ' .. (links ? Button(bar, x + 1, kind, '[' .. text .. ']', color) : color .. text .. BODY)
+    x += width
+  endfor
 enddef
 
 # Compute available space in cells, never bytes. Reserve navigation and
@@ -68,12 +89,8 @@ export def Render(panel: dict<any>, width: number, mouse: dict<number>): dict<an
   var detail = panel.detail
   if !empty(detail) && strwidth(detail) + 2 <= room
     bar.text ..= '  ' .. detail
-  elseif !empty(panel.counts)
-    var errors = 'E ' .. panel.counts.E
-    var warnings = 'W ' .. panel.counts.W
-    if strwidth(errors .. warnings) + 4 <= room
-      bar.text ..= '%#SimpleLineDiagError#  ' .. errors .. '%#SimpleLineDiagWarn#  ' .. warnings .. BODY
-    endif
+  elseif !empty(panel.by_kind)
+    Severities(bar, panel, left + 1, room)
   endif
   bar.text ..= '%='
   var x = left + room + 2

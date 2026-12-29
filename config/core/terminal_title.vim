@@ -145,17 +145,16 @@ def ShowOtherChanges(): bool
 enddef
 
 def Marker(): string
-  if &modified
-    return ' [+]'
-  elseif ShowOtherChanges()
-    return ' [*]'
-  endif
+  var edit = &modified ? '+' : ShowOtherChanges() ? '*' : ''
   var offered = $JTERM_JVIDE_TUI ==# 'title-v1'
-  if (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered)
+  if empty(edit) && (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered)
     return ' [RO]'
   endif
-  return offered && !empty(resolved) && get(g:, 'jvide_terminal_title_diagnostics', true)
-    ? TerminalView.Marker(resolved) : ''
+  # Editing a file does not clear its imported results. Keep the severity
+  # and the edit indicator together until the list changes or is cleared.
+  var issue = offered && !empty(resolved) && get(g:, 'jvide_terminal_title_diagnostics', true)
+    ? TerminalView.Severity(resolved) : ''
+  return empty(issue) && empty(edit) ? '' : ' [' .. issue .. edit .. ']'
 enddef
 
 # A diagnostic panel can contain commands, private paths and raw output.

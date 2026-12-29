@@ -206,6 +206,81 @@ export def CopyNotice(menu: dict<any>, note: string): string
   return View.MenuTitle(menu, note, menu.width, location, hints)
 enddef
 
+export def DiagnosticButtons(menu: dict<any>): bool
+  return get(menu.browse, 'diagnostic', false) && menu.local_terminal
+    && get(g:, 'jvide_terminal_mouse', true) && &mouse =~# '[an]' && &ttymouse ==# 'sgr'
+enddef
+
+# Use screen cells, including both cells of each wide character. A path
+# containing a button caption must never acquire an action of its own.
+def Button(menu: dict<any>, title: string, key: string, label: string): string
+  var start = strwidth(title) + 1
+  menu.buttons[key] = [start, start + strwidth(label)]
+  return title .. label
+enddef
+
+# Add whole groups, including the space before each button. Keep room for
+# the filename even when the two split actions cannot be shown together.
+def Include(actions: list<list<string>>, group: list<list<string>>, room: number, reserve: number): number
+  var left = room
+  for [label, _] in group
+    left -= strwidth(label) + 1
+  endfor
+  if left < reserve
+    return room
+  endif
+  extend(actions, group, 0)
+  return left
+enddef
+
+# Keep navigation on the left and acceptance on the right, independent of
+# the length of a filename. Protect the line number on compact displays.
+def DiagnosticTitle(menu: dict<any>, location: string, away: bool): string
+  menu.field = {}
+  menu.buttons = {}
+  var width = menu.width
+  var browsing = has_key(menu.browse, 'Move')
+  var changed = width < 38 && !empty(menu.modified) ? '+' : menu.modified
+  var actions = [[width < 28 ? '[×]' : '[返回]', 'Esc']]
+  var room = width - strwidth(actions[0][0]) - 1
+  # Leave space for a file suffix and at least the line number.
+  var line = ':' .. menu.lnum
+  var reserve = strwidth(line .. changed) + 5
+  room = Include(actions, [['[打开]', 'Enter']], room, reserve + (browsing ? strwidth('‹ › ') : 0))
+  var title = width >= 52 ? (menu.selected ? ' 选中 ' : ' 预览 ') : ''
+  if browsing
+    var progress = printf('%*d/%d', strlen(string(menu.browse.count)), menu.browse.at, menu.browse.count)
+    var pad = width >= 40 ? ' ' : ''
+    var gap = room - reserve - strwidth(title .. '‹› ')
+    if gap >= 1
+      if gap < strwidth(pad .. progress .. pad)
+        progress = ' '
+        pad = ''
+      endif
+      title = Button(menu, title, '[', '‹' .. pad) .. progress
+      title = Button(menu, title, ']', pad .. '›') .. ' '
+    endif
+  endif
+  room -= strwidth(title .. changed)
+  var address = ':' .. location
+  if room < strwidth(address) + 5
+    address = line
+  endif
+  room -= strwidth(address)
+  if away || menu.selected
+    room = Include(actions, [away ? ['[回看]', 'zz'] : ['[原位]', '.']], room, 9)
+  endif
+  if width >= 68
+    room = Include(actions, [['[左右分屏]', '^V'], ['[上下分屏]', '^X']], room, min([16, strwidth(menu.name)]))
+  endif
+  var name = Card.Clip(menu.name, room, true)
+  title ..= View.Pad(name .. address .. changed, room + strwidth(address .. changed))
+  for [label, key] in actions
+    title = Button(menu, title .. ' ', key, label)
+  endfor
+  return title
+enddef
+
 export def Title(menu: dict<any>, last: number): string
   var width = menu.width
   if !empty(menu.hunk_error)
@@ -255,6 +330,10 @@ export def Title(menu: dict<any>, last: number): string
     return RangeTitle(menu)
   endif
   var away = menu.lnum < menu.first || menu.lnum > last
+  if DiagnosticButtons(menu) && empty(term)
+      && (empty(menu.chip) || (!menu.selected && !menu.chip.copied && menu.chip.value ==# menu.chip.token.text))
+    return DiagnosticTitle(menu, location, away)
+  endif
   if away && (find.total > 0 || empty(term))
     var side = menu.lnum < menu.first ? '↑ ' : '↓ '
     var label = side .. position

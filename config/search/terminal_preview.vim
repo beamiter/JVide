@@ -74,6 +74,7 @@ def Preview(menu: dict<any>, idx: number, previous: number = 0): number
     Move: function(Browse, [menu, idx]),
   } : {}
   browse.expected = menu.list.paths[idx - 1]
+  browse.diagnostic = true
   return g:VimrcShowTextPreview(target.path, target.lnum, target.col,
     function(Accept, [menu, idx]), '终端诊断', browse)
 enddef

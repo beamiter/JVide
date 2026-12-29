@@ -326,16 +326,23 @@ even on Vim builds without statusline_click. A click must start and end
 on the same cell. Drag the bar to resize a split. With mouse reporting
 disabled or custom mouse mappings in place, the bar shows key hints.
 
-The 目录 button toggles the tree. With a local tree on the left the bar
-can also show 定位 and 刷新 above it. Files take priority in narrow windows.
+In a direct local terminal with |KeyInputPre| and the default SGR mouse
+mappings, the buffer bar shows buttons instead of key hints. Release on
+the same cell to activate one. These controls also work on Vim 9.1 builds
+without statusline_click. Use g:simpletabline_clickable to disable them.
+
+The 目录 button opens the tree and 收起 closes it. With a local tree on
+the left the bar can also show 定位 and 刷新 above it. Files take priority
+in narrow windows.
 The terminal buffer bar reuses an editor already showing the chosen file
 in this tab page. A middle click uses JVide's close history when available.
 The default ellipsis becomes the number of hidden files on each side. A
 left click on that number visits the nearest hidden file. A custom
 g:simpletabline_ellipsis keeps its text. Pick mode retains normal paging.
 Quick Open and actions appear on the right only if the bindings match the
-commands and the row has room. With space left, 终端 opens |:JVideTerminals|
-from a local editor. See |jvide-terminal| for keys and examples.
+commands and the row has room. On narrow screens the bar prefers 继续 for
+one hidden shell, 会话 for a choice of sessions and 终端 to open
+|:JVideTerminals| from a local editor. See |jvide-terminal| for examples.
 
                                                *g:simpletabline_file_buttons*
 On the five hosts, with at least two files, the plain bar can show × beside

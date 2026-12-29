@@ -33,7 +33,7 @@ function! Watch(timer) abort
         \ 'top':line('w0'), 'off':&scrolloff, 'modified':&modified, 'error':v:errmsg,
         \ 'drag':maparg('<LeftDrag>', 'n'), 'release':maparg('<LeftRelease>', 'x'),
         \ 'watching':exists('#jvide_terminal_drag#KeyInputPre'),
-        \ 'wrapped':g:wrapped, 'yank':getreg('z'), 'windows':winnr('$'), 'popups':len(popup_list())}
+        \ 'wrapped':g:wrapped, 'yank':getreg('z'), 'windows':winnr('$'), 'tabs':tabpagenr('$'), 'popups':len(popup_list())}
   if s.windows > 1
     let s.win = win_getid()
     let s.mouse = getmousepos()
@@ -317,10 +317,12 @@ autocmd CursorHold * let g:idle_column = getmousepos().screencol
 
     def test_host_button_opens_the_picker_and_respects_a_personal_mapping(self):
         with self.editor("Ember", self.file_setup) as editor:
-            if not editor["clickable"]:
-                self.skipTest("Vim lacks statusline_click")
+            if not editor["key_input"]:
+                self.skipTest("Vim lacks KeyInputPre")
             self.send("70Gzz")
             before = self.wait(lambda s: s["line"] == 70 and "终" in s["strip"])
+            self.assertIn("[导航] [动作] [终端]", "".join(before["strip"]))
+            self.assertNotIn("Space", "".join(before["strip"]))
             col = before["strip"].index("终") + 1
             self.mouse("down", 1, col)
             self.mouse("up", 1, col)
@@ -331,6 +333,64 @@ autocmd CursorHold * let g:idle_column = getmousepos().screencol
                 self.assertEqual(before[field], after[field])
             self.send(":nnoremap <buffer> <Space>vT <Nop>\r:redrawtabline\r")
             self.wait(lambda s: "终" not in s["strip"] and "导" in s["strip"])
+
+    def test_toolbar_first_click_after_resize_and_cancel_on_drag_or_input(self):
+        with self.editor("Forge", self.file_setup + "set mousetime=0\n") as editor:
+            if not editor["key_input"]:
+                self.skipTest("Vim lacks KeyInputPre")
+            self.send("70GzzA dirty\x1b")
+            original = self.wait(lambda s: s["modified"] and s["mode"] == "n")
+            self.resize(28)
+            narrow = self.wait(lambda s: "终" in s["strip"])
+            self.assertIn("text +", "".join(narrow["strip"]))
+            col = narrow["strip"].index("终") + 2  # continuation cell
+            self.mouse("down", 1, col)
+            self.assertFalse(self.wait(lambda s: s["held"] == col)["hosts"])
+            self.mouse("up", 1, col)
+            self.wait(lambda s: s["hosts"])
+            self.send("\x1b")
+            self.wait(lambda s: not s["hosts"])
+            self.mouse("down", 1, col)
+            self.mouse("drag", 1, col + 1)
+            self.mouse("drag", 1, col)
+            self.mouse("up", 1, col)
+            self.send(":let @z = 'after-drag'\r")
+            dragged = self.wait(lambda s: s["yank"] == "after-drag")
+            self.assertFalse(dragged["hosts"])
+            self.mouse("down", 1, col)
+            self.send("0")
+            self.mouse("up", 1, col)
+            self.send(":let @z = 'after-key'\r")
+            cancelled = self.wait(lambda s: s["yank"] == "after-key")
+            for field in ("line", "origin", "text", "modified"):
+                self.assertEqual(cancelled[field], original[field])
+            self.assertFalse(cancelled["hosts"])
+            self.resize(95)
+            self.send(":let g:simpletabline_clickable = 0 | redraw!\r")
+            self.wait(lambda s: "终端 Space vT" in "".join(s["strip"]))
+
+    def test_toolbar_repeat_does_not_create_a_tab_or_override_a_personal_double_click(self):
+        for custom in (False, True):
+            setup = "set mousetime=2200\n"
+            if custom:
+                setup += 'nnoremap <2-LeftMouse> <Cmd>let @z = "double"<CR>\n'
+            with self.subTest(custom=custom), self.editor("Anvil", self.file_setup + setup) as editor:
+                if not editor["key_input"]:
+                    self.skipTest("Vim lacks KeyInputPre")
+                before = self.wait(lambda s: "终" in s["strip"])
+                col = before["strip"].index("终") + 1
+                self.mouse("down", 1, col)
+                self.mouse("up", 1, col)
+                self.wait(lambda s: s["hosts"])
+                self.send("q")
+                self.wait(lambda s: not s["hosts"])
+                self.mouse("down", 1, col)
+                self.mouse("up", 1, col)
+                self.send("10G")
+                after = self.wait(lambda s: s["line"] == 10 or s["tabs"] > 1 or s["hosts"])
+                self.assertEqual((after["tabs"], after["hosts"], after["origin"]), (1, False, before["origin"]))
+                if custom:
+                    self.assertEqual(after["yank"], "double")
 
     def test_bottom_dwell_keeps_cjk_column_across_blank_lines_and_release(self):
         lines = [f"{i:03d} aaa中文bbbbb\tend" for i in range(1, 201)]

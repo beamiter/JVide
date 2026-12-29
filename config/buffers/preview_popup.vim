@@ -52,7 +52,15 @@ def Render(id: number, menu: dict<any>, current: number = 1)
   View.MenuColors(id, [])
   menu.width = View.Width(104)
   var count = len(menu.lines)
-  menu.height = View.MenuFrame(id, menu.width, max([1, min([17, &lines - 5])]), count, false, true)
+  # Keep the title under the pointer when the next diagnostic points
+  # into a shorter file. Position the largest possible card first, then
+  # trim the bottom without recentering or covering Vim's cursor.
+  var height = max([1, min([17, &lines - 5])])
+  var fixed = Header.DiagnosticButtons(menu) && has_key(menu.browse, 'Move')
+  menu.height = View.MenuFrame(id, menu.width, height, fixed ? height : count, false, true)
+  if fixed && count < menu.height
+    popup_setoptions(id, {line: popup_getpos(id).line, minheight: count, maxheight: count})
+  endif
   var first = menu.first == 0 ? menu.lnum - menu.height / 2 : menu.first
   menu.first = max([1, min([first, count - menu.height + 1])])
   Jumps.Record(menu)

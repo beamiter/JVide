@@ -2658,7 +2658,7 @@ class WaylandWindow(Window):
 
         first = self.wait("same-name files in two panes", lambda s:
                           s.get("path") == paths[0] and s.get("panes") and s["mode"] == "n"
-                          and all(name in strip(s) for name in (*paths, "导航 Space fj", "动作 Space vA")))
+                          and all(name in strip(s) for name in (*paths, "导航", "动作")))
         left, right = first["panes"]
         assert left["buf"] != right["buf"] and left["id"] == first["win"]
         assert [(p["line"], p["column"]) for p in (left, right)] == [(4, 5), (8, 5)]

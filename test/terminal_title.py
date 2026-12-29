@@ -38,7 +38,7 @@ let g:simplecc_prompt_install = 0
 call writefile(['source'], 'main.txt')
 call writefile(['main.txt:1:1: error: private'], 'build.log')
 """
-        clean, dirty = title("main.txt"), title("main.txt", modified=True)
+        clean, dirty = title("main.txt"), title("main.txt", issue="E+")
         error = title("main.txt", issue="E")
         shell, changed = title(issue="SH"), title(issue="SH*")
         f8 = b"\x1b[19~"
@@ -112,8 +112,12 @@ call writefile(['main.py:1:1: warning: local'], 'local.log')
                  (b":JVideDiagnostics build.log\r", error),
                  (b":setlocal readonly\r", title("main.py", readonly=True)),
                  (b":setlocal noreadonly\r", error),
-                 (b"A!\x1b", title("main.py", modified=True)),
-                 (b"]q", title("part.py", others=True)),
+                 (b"A!\x1b", title("main.py", issue="E+")),
+                 (b"]q", title("part.py", issue="W*")),
+                 (b"A!\x1b", title("part.py", issue="W+")),
+                 (b":hide buffer main.py\r", title("main.py", issue="E+")),
+                 (b":write\r", title("main.py", issue="E*")),
+                 (b":buffer part.py\r", title("part.py", issue="W+")),
                  (b":wall\r", title("part.py", issue="W")),
                  (b":clast\r", title()), (b":cfirst\r", error),
                  (b":call setqflist([{'text':'other'}])\r", clean),
@@ -127,6 +131,33 @@ call writefile(['main.py:1:1: warning: local'], 'local.log')
                 _, _, output = self.launch(host, before, steps, **profile(host))
                 self.assertEqual(TITLE_EVENTS.findall(output),
                                  [SAVE, SAVE, *(expected for _, expected in steps), RESTORE, RESTORE])
+
+    def test_combined_indicators_respect_each_preference_and_list_history(self):
+        before = r"""
+call writefile(['original'], 'one.txt')
+call writefile(['original'], 'two.txt')
+call writefile(['one.txt:1:2: warning: private'], 'log')
+"""
+        clean = title("one.txt")
+        warning = title("one.txt", issue="W")
+        modified = title("one.txt", modified=True)
+        other = title("one.txt", issue="W*")
+        combined = title("one.txt", issue="W+")
+        steps = [(b"", title()), (b":edit one.txt\r", clean),
+                 (b":JVideDiagnostics! log\r", warning), (b"A!\x1b", combined),
+                 (b":let g:jvide_terminal_title_diagnostics = 0\r", modified),
+                 (b":let g:jvide_terminal_title_diagnostics = 1\r", combined),
+                 (b":JVideDiagnosticsClear!\r", modified), (b":lolder\r", combined),
+                 (b":hide edit two.txt\r", title("two.txt", others=True)),
+                 (b"A!\x1b", title("two.txt", modified=True)),
+                 (b":hide buffer one.txt\r", combined), (b"u", other),
+                 (b":let g:jvide_terminal_title_others = 0\r", warning),
+                 (b":let g:jvide_terminal_title_others = 1\r", other),
+                 (b":let g:jvide_terminal_title_diagnostics = 0\r", title("one.txt", others=True)),
+                 (b":let b:vimrc_remote_read = {'pending':1}\r", title())]
+        _, _, output = self.launch("anvil", before, steps, **profile("anvil"))
+        self.assertEqual(TITLE_EVENTS.findall(output),
+                         [SAVE, SAVE, *(expected for _, expected in steps), RESTORE, RESTORE])
 
     def test_readonly_priority_and_reload_in_each_host(self):
         clean, locked = title("cart.py"), title("cart.py", readonly=True)

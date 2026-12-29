@@ -40,13 +40,13 @@ endfunction
                 self.send(b"pid=$$; printf '\\nsrc/text.txt:1:2: warning: original\\n'; echo first-'ready'\r",
                           b"first-ready")
                 source = snapshot(b"\x1b[19~" + (b" vQ" if local else b" vq"))
-                self.assertIn("E 0  W 1", "".join(source["cells"]))
+                self.assertIn("[W 1]", "".join(source["cells"]))
                 self.send(click(source, "原"), "F8 隐藏".encode())
                 self.send(b'test "$pid" = "$$" && printf "\\nsrc/text.txt:1:3: error: next\\n"; '
                           b"echo same-'shell'\r", b"same-shell")
                 refreshed = snapshot(b"\x1b[19~" + click(source, "刷"))
                 self.assertEqual(refreshed["size"], 2)
-                self.assertIn("E 1  W 1", "".join(refreshed["cells"]))
+                self.assertIn("[E 1] [W 1]", "".join(refreshed["cells"]))
                 self.assertEqual(refreshed["win"], source["win"])
                 panel = snapshot(b"\x17j2G")
                 self.assertEqual(panel["kind"], "quickfix")

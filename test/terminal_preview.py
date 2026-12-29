@@ -2,6 +2,7 @@
 """Select a destination inside a read-only preview using terminal Vim."""
 
 import hashlib
+import os
 import shlex
 import unicodedata
 import unittest
@@ -47,6 +48,93 @@ class Preview(unittest.TestCase):
 let g:watch_preview_colors = 1
 call setreg('"', 'untouched')
 """
+
+    def diagnostic_setup(self):
+        return self.pty.file_setup + """
+let g:watch_arguments = 1
+call writefile(['text:80:8: error: one', 'other:1:2: warning: two'], 'build.log')
+"""
+
+    def test_diagnostic_title_browse_drag_cancel_and_open(self):
+        for bang in ("", "!"):
+            with self.subTest(local=bool(bang)), self.pty.editor("forge", self.diagnostic_setup()):
+                self.pty.send(f"i草稿\x1b:JVideDiagnostics{bang} build.log\r\x17jP")
+                first = self.pty.wait(lambda s: "text:80:8 [+]" in s.get("peek_title", ""))
+                self.assertIn("‹ 1/2 ›", first["peek_title"])
+                self.assertNotIn("Enter", first["peek_title"])
+                self.title_click(first, "›")
+                short = self.pty.wait(lambda s: "other:1:2" in s.get("peek_title", ""))
+                for key in ("line", "col"):
+                    self.assertEqual(first["peek_panel"][key], short["peek_panel"][key])
+                self.assertEqual(short["peek_panel"]["core_height"], 1)
+                self.title_click(short, "[打开]", 2, motion=(1, 0))
+                self.title_click(short, "‹")
+                again = self.pty.wait(lambda s: s.get("peek_title") == first["peek_title"])
+                self.title_click(again, "[返回]", 2)
+                cancelled = self.pty.wait(lambda s: not s["preview"])
+                for key in ("win", "line", "col", "qfidx", "localidx", "windows"):
+                    self.assertEqual(cancelled[key], first[key], key)
+                self.pty.send("P]")
+                chosen = self.pty.wait(lambda s: "other:1:2" in s.get("peek_title", ""))
+                self.title_click(chosen, "[打开]", 2)
+                opened = self.pty.wait(lambda s: s["name"] == "other" and not s["preview"])
+                self.assertEqual((opened["line"], opened["col"]), (1, 2))
+                self.assertEqual(opened["localidx" if bang else "qfidx"], 2)
+
+    def test_diagnostic_log_preview_split_buttons(self):
+        def launch(home):
+            (home / ".vimrc.before").write_text("set t_u7= t_RV= t_RF= t_RB=\n")
+            (home / "other").write_text("peer\n")
+            (home / "check.log").write_text("text:80:8: error: one\nother:1:2: warning: two\n")
+            return [terminal_drag.ROOT / "utils/jvide", "--diagnostics", "check.log"]
+
+        path = os.path.dirname(terminal_drag.VIM) + os.pathsep + os.environ["PATH"]
+        for label in ("[左右分屏]", "[上下分屏]"):
+            with self.subTest(label=label), self.pty.editor(
+                    "anvil", self.pty.file_setup + "\nlet g:watch_arguments = 1\n", launch=launch, PATH=path):
+                self.pty.send(" vBP")
+                log = self.pty.wait(lambda s: label in s.get("peek_title", ""))
+                self.title_click(log, "›")
+                chosen = self.pty.wait(lambda s: "other:1:2" in s.get("peek_title", ""))
+                self.title_click(chosen, label, 2)
+                opened = self.pty.wait(lambda s: s["name"] == "other" and not s["preview"])
+                self.assertEqual((opened["line"], opened["col"], opened["qfidx"]), (1, 2, 2))
+                self.assertEqual(opened["windows"], log["windows"] + 1)
+                self.assertEqual(any(peer[2] != opened["left"] for peer in opened["peers"]), label == "[左右分屏]")
+
+    def test_diagnostic_title_keeps_the_file_and_exit_on_narrow_displays(self):
+        with self.pty.editor("ember", self.diagnostic_setup()):
+            self.pty.send(":JVideDiagnostics build.log\r\x17jP")
+            source = self.pty.wait(lambda s: "text:80:8" in s.get("peek_title", ""))
+            self.pty.resize(32)
+            tiny = self.pty.wait(lambda s: "[×]" in s.get("peek_title", ""))
+            self.assertIn("text:80", tiny["peek_title"])
+            self.assertNotIn("分屏", tiny["peek_title"])
+            self.title_click(tiny, "›")
+            other = self.pty.wait(lambda s: "other:1" in s.get("peek_title", ""))
+            self.title_click(other, "[×]", 1)
+            self.assertEqual(self.pty.wait(lambda s: not s["preview"])["win"], source["win"])
+            self.pty.resize(96)
+            self.pty.send(":set mouse=\rP")
+            keys = self.pty.wait(lambda s: "Enter 打开" in s.get("peek_title", ""))
+            self.assertNotIn("[打开]", keys["peek_title"])
+
+    def test_diagnostic_title_does_not_treat_filenames_as_controls(self):
+        setup = self.pty.file_setup + """
+call writefile(['one', 'two'], '订单[返回].py')
+call writefile(['订单[返回].py:1:2: error: first'], 'build.log')
+"""
+        with self.pty.editor("frost", setup):
+            self.pty.send(":JVideDiagnostics build.log\r\x17jP")
+            first = self.pty.wait(lambda s: "订单[返回].py:1:2" in s.get("peek_title", ""))
+            self.assertNotIn("›", first["peek_title"])
+            self.title_click(first, "[返回]", 2)  # Inside the filename.
+            self.pty.send("J")
+            moved = self.pty.wait(lambda s: "订单[返回].py:2:1" in s.get("peek_title", ""))
+            self.title_click(moved, "[原位]", 1)
+            restored = self.pty.wait(lambda s: s.get("peek_title") == first["peek_title"])
+            self.title_click(restored, "[打开] [返回]", 9)
+            self.assertEqual(self.pty.wait(lambda s: not s["preview"])["win"], first["win"])
 
     def test_copy_buttons_and_jump_history_leave_the_editor_and_picker_alone(self):
         for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):

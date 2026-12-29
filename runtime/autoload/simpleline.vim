@@ -2795,31 +2795,46 @@ export def TreeAction(info: dict<any>): number
   return 1
 enddef
 
+# The direct terminal bar uses the same on-release gesture in Vim 9.1
+# and 9.2. Record only labels we drew, never match text in filenames.
+var s_tool_buttons: list<dict<any>> = []
+
+def ToolButton(id: number, label: string, start: number): string
+  add(s_tool_buttons, {id: id, label: label, start: start})
+  return label
+enddef
+
 # The folder switch lives next to the left sidebar. Never evict a visible
 # file for it. In narrow terminals the text alone remains a click target.
-def TreeTool(key: string, opened: bool, sidebar: number, space: number, clickable: bool): list<any>
-  var label = ' 目录 '
-  var hint = opened && clickable ? '收起' : key
+def TreeTool(key: string, opened: bool, sidebar: number, space: number, clickable: bool, direct: bool): list<any>
+  var label = direct ? (opened ? '[收起]' : '[目录]') : ' 目录 '
+  var hint = direct ? '' : opened && clickable ? '收起' : key
   var width = strwidth(label) + 1
   if !empty(hint) && width + strwidth(hint) + 1 <= space
     width += strwidth(hint) + 1
     label ..= (opened ? '' : '%#SimpleTablineInactive#') .. RenderEscape(hint) .. ' '
-  elseif !clickable || width > space
+  elseif (!direct && !clickable) || width > space
     return ['', 0]
   endif
-  var value = (opened ? '%#SimpleTablineActive#' : '%#SimpleTablineAction#') .. label
-  value = clickable ? ClickRegion(1, value, 'TreeAction') : value
-  # Keep the first file over the editor when the left sidebar fits. Reserve
-  # enough room on the right for both menu buttons and the alignment gap.
+  var value = (opened ? '%#SimpleTablineActive#' : '%#SimpleTablineAction#') .. (direct ? ToolButton(-1, label, 1) : label)
+  if !direct && clickable
+    value = ClickRegion(1, value, 'TreeAction')
+  endif
+  # Keep the first file over the editor when the left sidebar fits.
   var extra = sidebar + 1 - width
-  if clickable && extra >= 0 && sidebar + 1 + strwidth('  导航  动作  ') <= space
+  if (direct || clickable) && extra >= 0 && sidebar + 1 + strwidth('  导航  动作  ') <= space
     var actions = ''
-    for [id, name] in [[2, ' 定位 '], [3, ' 刷新 ']]
-      if extra < strwidth(name) + 1
-        break
-      endif
-      actions ..= ClickRegion(id, '%#SimpleTablineAction#' .. name, 'TreeAction')
-      extra -= strwidth(name)
+    var labels = direct ? ['[定位]', '[刷新]'] : [' 定位 ', ' 刷新 ']
+    while !empty(labels) && strwidth(join(labels, '')) >= extra
+      remove(labels, -1)
+    endwhile
+    extra -= strwidth(join(labels, ''))
+    var x = width + extra
+    for [i, name] in items(labels)
+      var id = i + 2
+      var text = '%#SimpleTablineAction#' .. name
+      actions ..= direct ? '%#SimpleTablineAction#' .. ToolButton(-id, name, x) : ClickRegion(id, text, 'TreeAction')
+      x += strwidth(name)
     endfor
     value ..= '%#SimpleTablineInactive#' .. repeat(' ', extra) .. actions
     width = sidebar + 1
@@ -2856,42 +2871,44 @@ def ResumeTarget(): list<number>
   return [0, 0]
 enddef
 
-def ShellPress(info: dict<any>, choose: bool): number
-  var buf = get(info, 'minwid', 0)
-  var [target, count] = ResumeTarget()
-  if !TabConfBool('simpletabline_terminal_ui', false) || !TabConfBool('simpletabline_clickable', true)
-      || get(info, 'button', '') !=# 'l' || get(info, 'nclicks', 1) != 1
-      || !empty(get(info, 'mods', '')) || mode(1) !=# 'n' || s_pick_mode
-      || type(buf) != v:t_number || buf <= 0 || buf != target || choose != (count > 0)
-    return 0
-  endif
-  return exists('*g:VimrcResumePress') ? g:VimrcResumePress(info, choose) : 0
+# The outermost slot remains the terminal picker. A live session takes
+# priority when only one control fits. Keep filenames and their order.
+def DirectTools(keys: list<string>, space: number, resume: number, count: number): string
+  var room = space - 1
+  var chosen: dict<string> = {}
+  for id in [0, 3, 1, 2]
+    if id == 0 ? resume <= 0 : empty(keys[id - 1])
+      continue
+    endif
+    var name = id > 0 ? TAB_TOOLS[id - 1][0] : count > 0 ? printf('会话 %d', count) : '继续'
+    var label = '[' .. name .. ']'
+    var width = strwidth(label) + 1
+    if width <= room
+      chosen[id] = label
+      room -= width
+    endif
+  endfor
+  var edge = &columns
+  var tools = ''
+  for id in [3, 2, 1, 0]
+    if has_key(chosen, id)
+      edge -= strwidth(chosen[id])
+      var color = id == 0 ? '%#SimpleTablineActive#' : '%#SimpleTablineAction#'
+      tools = color .. ToolButton(id, chosen[id], edge) .. '%#SimpleTablineFill# ' .. tools
+      edge -= 1
+    endif
+  endfor
+  return tools
 enddef
 
-export def TablineResume(info: dict<any>): number
-  return ShellPress(info, false)
-enddef
-
-export def TablineSessions(info: dict<any>): number
-  return ShellPress(info, true)
-enddef
-
-def TabTools(keys: list<string>, space: number, clickable: bool, resume: number, count: number, hint: bool, can_resume: bool): string
+def TabTools(keys: list<string>, space: number, clickable: bool, resume: number, count: number, hint: bool): string
   var room = space - 2
   var tools = ''
-  if count > 0
-    var label = printf(' 会话 %d ', count)
+  if count > 0 || (resume > 0 && hint)
+    var label = count > 0 ? printf(' 会话 %d ', count) : room >= strwidth(' 继续 F8 ') ? ' 继续 F8 ' : ' F8 '
     if room >= strwidth(label)
-      var button = '%#SimpleTablineActive#' .. label
-      tools = can_resume ? ClickRegion(resume, button, 'TablineSessions') : button
+      tools = '%#SimpleTablineActive#' .. label
       room -= strwidth(label)
-    endif
-  elseif resume > 0
-    var caption = hint && room >= strwidth(' 继续 F8 ') ? ' 继续 F8 ' : can_resume ? ' 继续 ' : ' F8 '
-    if room >= strwidth(caption) && (can_resume || hint)
-      var button = '%#SimpleTablineActive#' .. caption
-      tools = can_resume ? ClickRegion(resume, button, 'TablineResume') : button
-      room -= strwidth(caption)
     endif
   endif
   for [i, key] in items(keys)
@@ -3120,7 +3137,7 @@ export def Tabline(): string
   var tree: list<any> = []
   var buttons = [0, 0, 0]
   var clickable = TabConfBool('simpletabline_clickable', true) && ClickSupported()
-  var can_resume = false
+  var direct = false
   var resume = 0
   var count = 0
   var hint = false
@@ -3128,8 +3145,7 @@ export def Tabline(): string
     tools = mapnew(TAB_TOOLS, (_, tool) => ToolKey(tool))
     buttons = FileButtons(editor, curbn, len(all))
     [resume, count] = ResumeTarget()
-    can_resume = resume > 0 && clickable && exists('*g:VimrcResumePress')
-      && exists('*g:VimrcFinderClicks') && g:VimrcFinderClicks()
+    direct = TabConfBool('simpletabline_clickable', true) && exists('*g:VimrcTerminalTools') && g:VimrcTerminalTools()
     hint = resume > 0 && maparg('<F8>', 'n') ==# '<Cmd>SimpleTerminalToggle<CR>'
     if exists(':SimpleRemoteTree') == 2
       var sidebar = TreeWindow()
@@ -3138,10 +3154,11 @@ export def Tabline(): string
       tree = [TreeKey(), sidebar > 0, align ? winwidth(sidebar) : 0]
     endif
   endif
-  var memo_key = TablineMemoKey(all, curbn, marks, tools, tree, buttons + [resume, count, hint ? 1 : 0, can_resume ? 1 : 0])
+  var memo_key = TablineMemoKey(all, curbn, marks, tools, tree, buttons + [resume, count, hint ? 1 : 0, direct ? 1 : 0])
   if memo_key ==# s_tabline_key
     return s_tabline_cache
   endif
+  s_tool_buttons = []
 
   var sep = RenderEscape(TabConfString('simpletabline_item_sep', ' | '))
   var show_keys = ConfBool('simpletabline_show_indexes', true)
@@ -3170,13 +3187,14 @@ export def Tabline(): string
   var spare = &columns - layout.width
   var s = ''
   if !empty(tree)
-    var tool = TreeTool(tree[0], tree[1], tree[2], spare, clickable)
+    # On a small screen keep room for the shell before adding the tree.
+    var minimum = direct && (resume > 0 || !empty(tools[2])) ? strwidth(' [终端] ') : 0
+    var tool = TreeTool(tree[0], tree[1], tree[2], spare - minimum, clickable, direct)
     s = tool[0]
     spare -= tool[1]
   endif
   # Only spend spare cells. Never remove another filename to make a
-  # button fit. Reserve compact navigation and action labels first.
-  # The optional host picker must not displace close or reopen.
+  # button fit. Keep enough space for two compact actions.
   var reserve = 2
   for [i, key] in items(tools[: 1])
     if !empty(key)
@@ -3289,10 +3307,58 @@ export def Tabline(): string
       endif
     endif
   endif
-  s ..= '%#SimpleTablineFill#%=' .. TabTools(tools, spare, clickable, resume, count, hint, can_resume)
+  s ..= '%#SimpleTablineFill#%=' .. (direct ? DirectTools(tools, spare, resume, count)
+    : TabTools(tools, spare, clickable, resume, count, hint))
   s_tabline_key = memo_key
   s_tabline_cache = s
   return s
+enddef
+
+# Revalidate the current layout and the drawn cells on both press and
+# release. A timer may have closed the session or changed the split.
+export def TerminalToolHit(): list<number>
+  if !s_enabled || !s_owns_tabline || s_pick_mode || &g:tabline !=# '%!simpleline#Tabline()'
+      || &showtabline == 0 || (&showtabline == 1 && tabpagenr('$') == 1)
+      || mode(1) !=# 'n' || !empty(popup_list()) || !exists('*g:VimrcTerminalTools') || !g:VimrcTerminalTools()
+    return []
+  endif
+  var point = getmousepos()
+  if point.screenrow != 1 || empty(Tabline())
+    return []
+  endif
+  for button in s_tool_buttons
+    var x = button.start
+    if point.screencol < x || point.screencol >= x + strwidth(button.label)
+      continue
+    endif
+    for c in button.label
+      if screenstring(1, x) !=# c
+        return []
+      endif
+      x += strwidth(c)
+    endfor
+    var editor = TabEditor()
+    return [button.id, win_getid(), bufnr(), editor, winbufnr(editor), TreeWindow(), winwidth(0), winheight(0), point.screencol]
+      + (button.id == 0 ? ResumeTarget() : [])
+  endfor
+  return []
+enddef
+
+export def TerminalToolClick(press: list<number>)
+  if empty(press) || press !=# TerminalToolHit()
+    return
+  endif
+  var id = press[0]
+  var info = {button: 'l', minwid: abs(id), nclicks: 1, mods: ''}
+  if id < 0
+    TreeAction(info)
+  elseif id > 0
+    TablineAction(info)
+  elseif press[-1] > 0
+    simpleterminal#PickLocal()
+  elseif press[-2] > 0
+    simpleterminal#ResumeLocal(press[-2])
+  endif
 enddef
 
 # ----------- Pick mode -----------

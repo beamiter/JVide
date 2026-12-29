@@ -41,19 +41,19 @@ export def Track(local: bool, owner: number, spec: dict<any>)
   endfor
   var marks: dict<dict<any>> = {}
   var paths: list<string> = []
-  var counts = {E: 0, W: 0}
+  var by_kind: dict<list<number>> = {E: [], W: []}
   for row in spec.items
     var path = get(row, 'filename', '')
     add(paths, path)
     var kind = get(row, 'type', '')
-    if has_key(counts, kind)
-      counts[kind] += 1
+    if has_key(by_kind, kind)
+      add(by_kind[kind], len(paths))
     endif
     if kind ==# 'E' || (kind ==# 'W' && !has_key(marks, path))
       marks[path] = {kind: kind, idx: len(paths)}
     endif
   endfor
-  stack[info.id] = {id: info.id, tick: info.changedtick, marks: marks, counts: counts,
+  stack[info.id] = {id: info.id, tick: info.changedtick, marks: marks, by_kind: by_kind,
     paths: paths, root: get(spec.context, 'root', ''), shell: Shell(spec.context)}
   if local
     setwinvar(win, 'jvide_location_history', stack)
@@ -121,7 +121,7 @@ export def Inherit(owner: number)
   endif
 enddef
 
-export def Marker(path: string): string
+export def Severity(path: string): string
   var result = ''
   for local in [false, true]
     var list = Current(local)
@@ -140,9 +140,9 @@ export def Marker(path: string): string
       continue
     endif
     if mark.kind ==# 'E'
-      return ' [E]'
+      return 'E'
     endif
-    result = ' [W]'
+    result = 'W'
   endfor
   return result
 enddef

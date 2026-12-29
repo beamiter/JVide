@@ -49,7 +49,7 @@ def LogPanel(panel: dict<any>, win: number, log: dict<any>)
   else
     panel.idx = get(log.positions, line('.', win), 0)
     panel.pos = (panel.idx > 0 ? string(panel.idx) : '-') .. '/' .. panel.total
-    panel.counts = {E: len(log.errors), W: log.warnings}
+    panel.by_kind = log.by_kind
     if panel.active
       panel.step = panel.total > 1 || panel.idx == 0
       if panel.idx > 0
@@ -57,7 +57,7 @@ def LogPanel(panel: dict<any>, win: number, log: dict<any>)
         extend(panel.hints, ['P 预览', '回车 打开'])
       endif
       add(panel.hints, '[q ]q 定位')
-      if !empty(log.errors)
+      if !empty(log.by_kind.E)
         add(panel.hints, '[e ]e 错误')
       endif
     endif
@@ -84,7 +84,7 @@ def ListPanel(panel: dict<any>, win: number, info: dict<any>)
   var can_visit = tracked && exists('*g:JVideVisitDiagnostic') && (panel.active || g:VimrcCanResumeTerminal())
   panel.step = can_visit && info.size > 1
   if tracked
-    panel.counts = get(list, 'counts', {})
+    panel.by_kind = get(list, 'by_kind', {})
   endif
   # After :only the list may be the last window. :cclose and :lclose
   # would raise E444, but the user can still open a result.
@@ -141,12 +141,12 @@ def ListPanel(panel: dict<any>, win: number, info: dict<any>)
   endif
 enddef
 
-# Status redraws only use metadata. Counts are captured once at import.
+# Severity indexes are built once at import. Drawing only needs their lengths.
 def Panel(win: number): dict<any>
   var buf = winbufnr(win)
   var panel: dict<any> = {active: win == win_getid(), local: win_gettype(win) ==# 'loclist',
     log: buf == get(g:, 'jvide_build_log_buffer', -1), short: '诊断', title: '', detail: '',
-    hints: [], actions: [], step: false, counts: {}, idx: 0, pos: ''}
+    hints: [], actions: [], step: false, by_kind: {}, idx: 0, pos: ''}
   if panel.log
     var log = getbufvar(buf, 'jvide_build_log', {})
     if empty(log)
@@ -186,7 +186,7 @@ def g:JVideDiagnosticsStatus(win: number, width: number): string
       room -= cells
     endif
   endfor
-  var detail = empty(panel.counts) ? panel.detail : 'E ' .. panel.counts.E .. '  W ' .. panel.counts.W
+  var detail = empty(panel.by_kind) ? panel.detail : 'E ' .. len(panel.by_kind.E) .. '  W ' .. len(panel.by_kind.W)
   var left = strwidth(detail) + 2 <= room ? ' ' .. detail : ''
   var head = panel.active ? '%#SimpleLineNormal#' : '%#SimpleLineInactive#'
   var body = panel.active ? '%#SimpleLineMid#' : '%#SimpleLineInactive#'
@@ -208,11 +208,11 @@ def g:JVideDiagnosticHit(repeated: bool = false): list<number>
     return []
   endif
   var action = Bar.Render(panel, winwidth(win), point).action
-  if action <= 0 || (repeated && index(['‹', '›'], Bar.Name(action)) < 0)
+  if action <= 0 || (repeated && index(['‹', '›', 'E', 'W'], Bar.Name(action)) < 0)
     return []
   endif
   return [action, win, winbufnr(win), win_getid(), bufnr(), b:changedtick, line('.'), col('.'),
-    panel.id, panel.tick, panel.idx, line('.', win), point.screenrow, point.screencol]
+    panel.id, panel.tick, panel.idx, line('.', win), winwidth(win), winheight(win), point.screenrow, point.screencol]
 enddef
 
 def g:JVideDiagnosticClick(press: list<number>)
@@ -222,7 +222,20 @@ def g:JVideDiagnosticClick(press: list<number>)
   var name = Bar.Name(press[0])
   var win = press[1]
   var panel = Panel(win)
-  if panel.log
+  if name ==# 'E' || name ==# 'W'
+    # The log indexes physical lines. A list indexes results. Both wrap
+    # without changing the selected result while browsing in the panel.
+    var here = panel.log ? line('.') : panel.idx
+    var entries = panel.by_kind[name]
+    var next = indexof(entries, (_, row) => row > here)
+    var row = entries[max([0, next])]
+    if panel.active
+      cursor(row, 1)
+      normal! zz
+    else
+      g:JVideVisitDiagnostic(panel.local, row, false)
+    endif
+  elseif panel.log
     if name ==# '返回' || name ==# '关闭'
       ReturnToSource()
     elseif name ==# '预览' || name ==# '打开'
@@ -319,6 +332,7 @@ def Preview(log: dict<any>, idx: number, previous: number = 0): number
     Move: function(Browse, [log, idx]),
   } : {}
   browse.expected = log.files[idx - 1]
+  browse.diagnostic = true
   return g:VimrcShowTextPreview(target.path, target.lnum, target.col,
     function(Jump, [log, idx]), '构建日志', browse)
 enddef
@@ -345,7 +359,7 @@ enddef
 # Moving inside the log must not select a quickfix list or open a file.
 def Step(delta: number, errors: bool = false)
   var log = b:jvide_build_log
-  var rows = errors ? log.errors : log.lines
+  var rows = errors ? log.by_kind.E : log.lines
   if log.changed != b:changedtick
     g:VimrcWarn('构建日志已变化')
     return
@@ -423,7 +437,7 @@ def g:JVideOpenDiagnostics()
     setline(1, map(lines, (_, line) => Results.LogText(line)))
   endif
   setlocal buftype=nofile bufhidden=hide nobuflisted nomodified nomodifiable readonly nomodeline
-  var log: dict<any> = {changed: b:changedtick, root: root, lines: [], errors: [], warnings: 0, positions: {}}
+  var log: dict<any> = {changed: b:changedtick, root: root, lines: [], by_kind: {E: [], W: []}, positions: {}}
   g:jvide_build_log_buffer = bufnr()
   b:jvide_build_log = log
   setlocal number norelativenumber nolist
@@ -446,10 +460,8 @@ def g:JVideOpenDiagnostics()
       var lnum = row.user_data.log_line
       add(log.lines, lnum)
       log.positions[lnum] = len(log.lines)
-      if row.type ==# 'E'
-        add(log.errors, lnum)
-      elseif row.type ==# 'W'
-        log.warnings += 1
+      if has_key(log.by_kind, row.type)
+        add(log.by_kind[row.type], lnum)
       endif
     endfor
     MarkLocations(rows)

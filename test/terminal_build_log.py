@@ -148,6 +148,27 @@ class BuildLog(unittest.TestCase):
                 self.quit()
                 self.doCleanups()
 
+    def test_severity_buttons_wrap_and_keep_panel_browsing_separate_from_selection(self):
+        data = (b"building\ntest.ts:1:1: warning: one\ntest.ts:1:2: error: two\ncontext\n"
+                b"test.ts:1:3: warning: three\nmore\ntest.ts:1:4: error: four\n")
+        self.launch("frost", data)
+        source = self.state(b"")
+        self.assertIn("[E 2] [W 2]", source["status"][-1])
+        fourth = self.state(self.click(source, "E") * 2)
+        self.assertEqual((fourth["kind"], fourth["idx"]), ("", 4))
+        first = self.state(self.click(fourth, "W"))
+        self.assertEqual(first["idx"], 1)
+        log = self.state(self.click(first, "志") + b"4G")
+        error = self.state(self.click(log, "E", 0))
+        self.assertEqual((error["pos"], error["idx"]), ([7, 1], 1))
+        warning = self.state(self.click(error, "W", 0))
+        self.assertEqual((warning["pos"], warning["idx"]), ([2, 1], 1))
+        panel = self.state(self.click(warning, "返", 0) + b"\x17j")
+        next_row = self.state(self.click(panel, "W"))
+        self.assertEqual((next_row["kind"], next_row["pos"][0], next_row["idx"]), ("quickfix", 3, 1))
+        self.assertEqual(self.state(self.click(next_row, "打"))["idx"], 3)
+        self.quit()
+
     def test_last_window_offers_to_open_the_result_without_an_invalid_close_button(self):
         self.launch("anvil", b"test.ts:1:1: error: first\n")
         only = self.state(b"\x17j:only\r")
@@ -175,13 +196,16 @@ class BuildLog(unittest.TestCase):
         (self.home / "local.log").write_text("out/test.ts:1:1: warning: local\n单价 #.rs:2:3: another\n")
         both = self.state(b":JVideDiagnostics! local.log\r")
         bar = next(i for i, text in enumerate(both["status"]) if "窗口诊断" in text)
-        self.assertIn("E 0  W 1", both["status"][bar])
+        self.assertIn("[W 1]", both["status"][bar])
+        self.assertNotIn("E 0", both["status"][bar])
         moved = self.state(self.click(both, "›", bar))
         self.assertEqual((moved["location"], moved["idx"], moved["file"]), (2, 1, self.first.name))
-        cleared = self.state(self.click(moved, "清", bar))
+        warning = self.state(self.click(moved, "W", bar))
+        self.assertEqual((warning["location"], warning["idx"], warning["file"]), (1, 1, "test.ts"))
+        cleared = self.state(self.click(warning, "清", bar))
         self.assertEqual((cleared["location"], cleared["windows"]), (0, 2))
         self.assertEqual(cleared["items"], both["items"])
-        self.assertEqual(self.state(b":lolder\r")["location"], 2)
+        self.assertEqual(self.state(b":lolder\r")["location"], 1)
         self.quit()
 
     def test_bar_clicks_yield_to_personal_settings_and_dragging(self):
@@ -303,7 +327,7 @@ class BuildLog(unittest.TestCase):
                                (b"\x17k", title("构建日志", readonly=True)),
                                (b"q", title("test.ts", issue="E")),
                                (b"A!\x1b vB", title("构建日志", others=True)),
-                               (b"q", title("test.ts", modified=True))):
+                               (b"q", title("test.ts", issue="E+"))):
             os.write(self.fd, keys)
             events = TITLE_EVENTS.findall(read_until(self.fd, expected))
             self.assertEqual(events[-1], expected)

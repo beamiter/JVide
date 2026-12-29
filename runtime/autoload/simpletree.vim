@@ -4618,6 +4618,13 @@ enddef
 export def DoubleClick(): string
   var point = getmousepos()
   if point.winid != win_getid() || point.winid != TreeWin() || point.line <= 0
+    # A click that opened the tree can leave its second press on the
+    # toolbar. Do not pass it to Vim as a request for a new tab page.
+    if point.screenrow == 1 && exists('*simpleline#TerminalToolHit')
+        && empty(mapcheck('<2-LeftDrag>', 'n')) && empty(mapcheck('<2-LeftRelease>', 'n'))
+        && !empty(simpleline#TerminalToolHit())
+      return "\<Ignore>"
+    endif
     return "\<2-LeftMouse>"
   endif
   # The first click already toggled this arrow. Ignore padding and rows

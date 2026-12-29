@@ -137,6 +137,7 @@ function! ButtonProbe(timer) abort
     let kind = mode() ==# 't' ? 'running' : s.title =~# '退出' ? 'failed' : 'transition'
   elseif mode(1) ==# 'n' && empty(win_gettype())
     let s.editor = [win_getid(), bufnr(), getline(1), &modified, getpos('.')]
+    let s.strip = map(range(1, &columns), {_, x -> screenstring(1, x)})
     let s.messages = map(getqflist(), {_,i -> i.text})
     let context = getqflist({'context':0}).context
     let s.origin = type(context) == v:t_dict ? get(context, 'session', 0) : 0
@@ -183,7 +184,10 @@ autocmd VimEnter * call timer_start(45, function('ButtonProbe'), {'repeat':-1})
                 back = self.probe(self.mouse(pos, "m"), "editor")
                 self.assertEqual(back["editor"], before["editor"])
                 self.assertEqual(back["returns"], 1)
-                named = self.probe(b":SimpleTerminalAlias @build\r" + HIDE, "running")
+                self.assertIn("[继续]", "".join(back["strip"]))
+                resume = (1 + back["strip"].index("继"), 1)
+                named = self.probe(b":SimpleTerminalAlias @build\r" + self.mouse(resume) + self.mouse(resume, "m"),
+                                   "running")
                 self.assertIn("@build", named["row"])
                 self.send(b"'input'\r", b"saved-input")
                 self.send(b'test "$pid" = "$$" && echo same-\'shell\'\r', b"same-shell")
