@@ -406,11 +406,21 @@ def ShellDirectory(root: string, path: string): string
   return ''
 enddef
 
+# A details editor lives in the Finder window. Resolve the project from
+# its original source again, even when only the root markers have changed.
+def g:JVideSessionInProject(path: string, cwd: string): bool
+  try
+    return !empty(ShellDirectory(g:VimrcProjectRoot(path, true), cwd))
+  catch /^Vim/
+    # The original source directory may no longer resolve.
+  endtry
+  return false
+enddef
+
 # Called in the source window before the embedded shell opens. Import()
 # checks the actual session and project again after the popup closes.
 def g:JVideCanImportSession(cwd: string): bool
-  return g:VimrcLocalTerminal() && Source()
-    && !empty(ShellDirectory(g:VimrcProjectRoot('', true), cwd))
+  return g:VimrcLocalTerminal() && Source() && g:JVideSessionInProject('', cwd)
 enddef
 
 def Complete(lead: string, _cmd: string, _pos: number): list<string>

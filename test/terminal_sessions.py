@@ -31,7 +31,7 @@ function! SessionProbe(timer) abort
     let rows = simpleterminal#HiddenLocals()
     let names = map(rows, {_, r -> r.alias})
     call echoraw(printf('[source:%s:%d:%d:%s]', join(names, ','), &modified, getcwd() ==# $HOME, v:errmsg))
-  elseif &buftype ==# 'nofile' && getline(4) =~# '@'
+  elseif &buftype ==# 'nofile' && getline(4) =~# '#\d'
     let state = {'row': line('.'), 'help': getline('$'), 'err': v:errmsg, 'popup': len(popup_list()),
           \ 'first': screenpos(win_getid(), 4, 1), 'last': screenpos(win_getid(), 5, 1),
           \ 'title': getline(1), 'extra': getline(3), 'rows': getline(4, 6),
@@ -44,6 +44,19 @@ function! SessionProbe(timer) abort
           let state[name] = screenpos(win_getid(), row, start + 2)
         endif
       endfor
+    endfor
+    for id in popup_list()
+      let pos = popup_getpos(id)
+      let heading = popup_getoptions(id).title
+      let key = stridx(heading, '[改名]')
+      if key >= 0
+        let state['改名'] = {'row': pos.line, 'endcol': pos.core_col + strwidth(strpart(heading, 0, key)) + 2}
+      elseif getwinvar(id, 'simplefinder_preview_owner', 0) == 0
+        let state['edit'] = heading
+        let state['note'] = getbufline(winbufnr(id), 1)[0]
+        let state['保存'] = {'row': pos.core_line + 1, 'endcol': pos.core_col + 2}
+        let state['取消'] = {'row': pos.core_line + 1, 'endcol': pos.core_col + 10}
+      endif
     endfor
     call writefile([json_encode(state)], $HOME .. '/picker')
     call echoraw('[picker:' .. matchstr(getline(4), '@\w\+') .. ']')
@@ -507,6 +520,93 @@ class Sessions(unittest.TestCase):
         self.send(HIDE + b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
         self.quit()
 
+    def test_alias_edit_preserves_session_selection_and_pending_input(self):
+        panel = self.panel(b":set mouse=a ttymouse=sgr mousetime=0\r vTh")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        selected = self.panel(self.click(panel, "last"))
+        details = self.panel(self.click(selected, "详情"))
+        editor = self.panel(self.click(details, "改名"))
+        self.assertIn("@root", editor["edit"])
+        duplicate = self.panel(b"\x15file" + self.click(editor, "保存"))
+        self.assertIn("已占用", duplicate["note"])
+        invalid = self.panel(b"\x151-bad\r")
+        self.assertIn("英文开头", invalid["note"])
+        cancelled = self.panel(self.click(invalid, "取消"))
+        self.assertEqual((cancelled["row"], cancelled["popup"]), (5, 1))
+        self.assertIn("@root", cancelled["details"][0])
+        editor = self.panel(self.click(cancelled, "改名"))
+        renamed = self.panel(b"\x15build" + self.click(editor, "保存"))
+        self.assertEqual((renamed["row"], renamed["popup"]), (5, 1))
+        self.assertIn("@build", renamed["details"][0])
+        self.assertIn("@build", renamed["rows"][1])
+        self.send(self.click(renamed, "返回"), b"[source:@file,@build:1:1:]")
+        self.send(b":SimpleTerminalLocal @build\r", b"[picker:@build]")
+        self.send(b"\r", b"[pending-input]")
+        self.send(b"'input' && test \"$root\" = \"$$\" && echo same-'root'\r", b"same-root")
+        self.send(HIDE + b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_alias_edit_on_filtered_original_returns_to_same_running_job(self):
+        shell = self.shell(b":set mouse=a ttymouse=sgr mousetime=0\r" + HIDE)
+        self.send(b"echo saved-", b"[pending-input]")
+        panel = self.panel(self.switch(shell) + b"@file")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        details = self.panel(self.click(panel, "详情"))
+        editor = self.panel(self.click(details, "改名"))
+        empty = self.panel(b"\x15\r", b"")
+        self.assertEqual(empty["row"], 4)
+        self.assertNotIn("@file", empty["details"][0])
+        self.assertIn("@root", empty["rows"][1])
+        editor = self.panel(self.click(empty, "改名"), b"")
+        self.assertNotIn("@file", editor["edit"])
+        changed = self.panel(b"server\r", b"@server")
+        self.assertIn("@server", changed["details"][0])
+        restored = self.shell(self.click(changed, "返回"))
+        self.assertEqual(shell["buf"], restored["buf"])
+        self.assertIn("@server", restored["row"])
+        self.send(b"'input' && test \"$file\" = \"$$\" && echo same-'file'\r", b"same-file")
+        self.send(HIDE + b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_alias_edit_rechecks_project_boundaries_before_saving(self):
+        panel = self.panel(b":set mouse=a ttymouse=sgr mousetime=0\r vTh")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        selected = self.panel(self.click(panel, "last"))
+        details = self.panel(self.click(selected, "详情"))
+        editor = self.panel(self.click(details, "改名"))
+        self.assertIn("@root", editor["edit"])
+        # A new nested project can exclude a running shell even though
+        # the originating editor's buffer, path and cwd have not changed.
+        (self.source.parent / "pyproject.toml").touch()
+        rejected = self.panel(b"\x15build" + self.click(editor, "保存"))
+        self.assertIn("项目已变化", rejected["note"])
+        self.send(self.click(rejected, "取消") + b"\x1b", b"[source:@file,@root:1:1:]")
+        panel = self.panel(b" vTh")
+        selected = self.panel(self.click(panel, "last"))
+        self.assertIn("@root", selected["rows"][1])
+        self.assertIn("仅恢复", selected["rows"][1])
+        self.assertNotIn("改名", self.panel(self.click(selected, "详情")))
+        self.send(b"\x1b:SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
+    def test_alias_edit_rejects_a_stale_visit(self):
+        panel = self.panel(b":set mouse=a ttymouse=sgr mousetime=0\r"
+                           b":autocmd BufEnter SimpleFinder ++once SimpleTerminalAlias @outside\r vTh")
+        if not panel["mouse"]:
+            self.skipTest("Finder clicks require KeyInputPre")
+        details = self.panel(self.click(panel, "详情"))
+        editor = self.panel(self.click(details, "改名"))
+        self.assertIn("@file", editor["edit"])
+        rejected = self.panel(b"\x15changed\r")
+        self.assertIn("已变化", rejected["note"])
+        cancelled = self.panel(b"\x1b")
+        self.send(self.click(cancelled, "返回"), b"[source:@outside,@root:1:1:]")
+        self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r", b"[source::1:1:]")
+        self.quit()
+
     def test_narrow_picker_and_mouse_opt_out(self):
         panel = self.panel(b":let g:simplefinder_panel_width = 24\r:set mouse=a ttymouse=sgr\r vTh")
         if not panel["mouse"]:
@@ -543,6 +643,11 @@ class Sessions(unittest.TestCase):
         older = self.panel(self.click(preview, "last"))
         self.assertIn("运行中", older["details"])
         self.assertEqual(older["details"][-1], str(self.project) + "/")
+        editor = self.panel(self.click(older, "改名"))
+        self.assertIn("@root", editor["edit"])
+        editor = self.panel(self.click(editor, "保存", "取消"))
+        self.assertEqual(editor["popup"], 2)
+        older = self.panel(self.click(editor, "取消"))
         cancelled = self.panel(self.click(older, "导入报错", "位置列表"))
         self.assertEqual((cancelled["popup"], cancelled["row"]), (1, 5))
         selected = self.panel(self.click(cancelled, "first"))
@@ -568,6 +673,7 @@ class Sessions(unittest.TestCase):
         self.assertNotIn("位置列表", panel)
         preview = self.panel(self.click(panel, "详情"), b"@other")
         self.assertIn("仅可恢复", preview["details"])
+        self.assertNotIn("改名", preview)
         selected = self.panel(self.click(preview, "last"), b"@other")
         self.assertIn("导入报错", selected)
         self.assertIn("位置列表", selected)

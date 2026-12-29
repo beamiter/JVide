@@ -156,6 +156,13 @@ Requires Vim 9.1 with |+terminal| and |+popupwin|.
                 show 仅恢复 and hide import actions. In narrow panels the
                 import buttons can move just below the search field.
 
+                In JVide click [改名] on a local project's details card.
+                The field starts with the selected alias and supplies @.
+                Click [保存] to save, or clear the field and click [移除]
+                to remove the alias. [取消] leaves the name unchanged.
+                The rules are the same as |:SimpleTerminalAlias|. Editing
+                a name does not switch sessions or send shell input.
+
                 Enter restores the selected running shell in job mode.
                 With |:JVideDiagnostics|, CTRL-V imports errors into
                 quickfix and CTRL-X into the source window's location

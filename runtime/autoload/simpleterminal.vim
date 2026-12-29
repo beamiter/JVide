@@ -975,6 +975,74 @@ def DirectoryLabel(parts: list<string>, paths: list<list<string>>): string
   return strtrans(join(reverse(parts[: depth]), '/'))
 enddef
 
+def LocalRow(item: dict<any>, compact: string, check_project: bool, limited: bool): dict<any>
+  var id = '#' .. item.bufnr
+  var title = empty(item.alias) ? id : id .. '  ' .. item.alias
+  var directory = strtrans(item.cwd)
+  var shown = strtrans(fnamemodify(item.cwd, ':~'))
+  var details = [title, item.current ? '当前会话' : '运行中']
+  if check_project
+    add(details, limited ? '仅可恢复' : '可导入报错')
+  endif
+  extend(details, ['', '启动目录', directory])
+  var label = (item.current ? '* ' : '  ') .. title .. '  '
+  if limited
+    label ..= '仅恢复  '
+  endif
+  # The shortest unique suffix fits more rows at 24 columns. Keep the
+  # complete path in the search field and the wrapped details card.
+  var short = !empty(compact) && strwidth(label .. shown) > 20
+  label ..= short ? compact : shown
+  var search = short ? label .. '  ' .. shown : label
+  if shown !=# directory
+    search ..= '  ' .. directory
+  endif
+  # Keep terminal output out of the picker. In particular, a Finder
+  # "bufnr" would enable buffer previews and unrelated buffer actions.
+  var row: dict<any> = {display: label, search: search,
+    terminal: item.bufnr, visit: item.visit, alias: item.alias, compact: compact,
+    keys: [id, item.alias], preview_title: '内嵌终端', preview_short_title: id, preview_wrap: true,
+    preview_lines: details}
+  if limited
+    row.hidden_buttons = ['vsplit', 'split', 'rename']
+    row.hint = '⏎ 恢复  ^f 搜索  ^e 预览  Esc 取消'
+  endif
+  return row
+enddef
+
+# Relabel the exact visit that was selected, never the F8 target by default.
+def RenameLocal(source: dict<any>, original: dict<any>, row: dict<any>, alias: string): dict<any>
+  var session = HiddenSession(IndexOfBuffer(row.terminal))
+  if empty(session) || session.visit != row.visit || get(session, 'alias', '') !=# row.alias
+      || !SessionAlive(session) || session.detached || !empty(get(g:, 'simpleremote_workspace', {}))
+      || win_id2win(source.win) <= 0 || winbufnr(source.win) != source.buf
+      || getwinvar(source.win, '&previewwindow') || getwinvar(source.win, '&diff')
+      || getcwd(win_id2win(source.win)) !=# source.cwd
+      || (!empty(source.path) && fnamemodify(bufname(source.buf), ':p') !=# source.path)
+      || (empty(source.path) && !empty(bufname(source.buf)))
+    return {error: '会话或来源已变化，请重新选择'}
+  endif
+  var path = empty(source.path) ? source.cwd : source.path
+  if !exists('*g:JVideSessionInProject') || !g:JVideSessionInProject(path, session.launch_dir)
+    return {error: '项目已变化，请重新选择会话'}
+  endif
+  if !empty(alias) && !AliasSelector(alias)
+    return {error: '英文开头，最多 32 位英文、数字、_ 或 -'}
+  endif
+  if AliasTaken(session, alias)
+    return {error: '名称已占用，请换一个'}
+  endif
+  session.alias = alias
+  # Returning to the shell that opened this picker still checks the alias.
+  if !empty(original) && original.terminal == row.terminal && original.visit == row.visit
+      && original.alias ==# row.alias
+    original.alias = alias
+  endif
+  var item = {bufnr: session.bufnr, visit: session.visit, alias: alias, cwd: session.launch_dir,
+    current: session.bufnr == CurrentBuffer()}
+  return {item: LocalRow(item, row.compact, true, false)}
+enddef
+
 export def PickLocal(query: string = ''): bool
   return ChooseLocal(query)
 enddef
@@ -995,41 +1063,9 @@ def ChooseLocal(query: string, original: dict<any> = {}): bool
   var paths = mapnew(shells, (_, item) => reverse(split(item.cwd, has('win32') ? '[/\\]' : '/')))
   for index in range(len(shells))
     var item = shells[index]
-    var id = '#' .. item.bufnr
-    var title = empty(item.alias) ? id : id .. '  ' .. item.alias
-    var directory = strtrans(item.cwd)
-    var shown = strtrans(fnamemodify(item.cwd, ':~'))
     # Snapshot availability in the source window, never on a Finder redraw.
-    # The diagnostics provider verifies the project again before importing.
     var limited = check_project && !g:JVideCanImportSession(item.cwd)
-    var details = [title, item.current ? '当前会话' : '运行中']
-    if check_project
-      add(details, limited ? '仅可恢复' : '可导入报错')
-    endif
-    extend(details, ['', '启动目录', directory])
-    var label = (item.current ? '* ' : '  ') .. title .. '  '
-    if limited
-      label ..= '仅恢复  '
-    endif
-    # The shortest unique suffix fits more rows at 24 columns. Keep the
-    # complete path in the search field and the wrapped details card.
-    var compact = DirectoryLabel(paths[index], paths)
-    var short = !empty(compact) && strwidth(label .. shown) > 20
-    label ..= short ? compact : shown
-    var search = short ? label .. '  ' .. shown : label
-    if shown !=# directory
-      search ..= '  ' .. directory
-    endif
-    # Keep terminal output out of the picker. In particular, a Finder
-    # "bufnr" would enable buffer previews and unrelated buffer actions.
-    var row: dict<any> = {display: label, search: search,
-      terminal: item.bufnr, visit: item.visit, alias: item.alias,
-      keys: [id, item.alias], preview_title: '内嵌终端', preview_wrap: true,
-      preview_lines: details}
-    if limited
-      row.hidden_buttons = ['vsplit', 'split']
-      row.hint = '⏎ 恢复  ^f 搜索  ^e 预览  Esc 取消'
-    endif
+    var row = LocalRow(item, DirectoryLabel(paths[index], paths), check_project, limited)
     add(rows, row)
   endfor
   if empty(rows)
@@ -1045,6 +1081,11 @@ def ChooseLocal(query: string, original: dict<any> = {}): bool
   var spec: dict<any> = {title: '内嵌终端 · 启动目录', query: query, items: rows,
     key: 'search', exact_key: 'keys', initial_preview: false, buttons: buttons,
     hint: '⏎ 恢复' .. extra .. '  ^f 搜索  ^e 预览  Esc 取消', Accept: function(PickLocalSession, [source])}
+  if check_project && exists('*g:JVideTerminalAlias') && exists('*g:JVideSessionInProject')
+    spec.EditLabel = g:JVideTerminalAlias
+    spec.Rename = function(RenameLocal, [source, original])
+    buttons.rename = '改名'
+  endif
   if !empty(original)
     spec.Cancel = function(PickLocalSession, [source, original, 'cancel'])
   endif
@@ -1170,6 +1211,14 @@ export def Select(name: string)
   SetCurrent(index)
 enddef
 
+def AliasTaken(session: dict<any>, alias: string): bool
+  if empty(alias)
+    return false
+  endif
+  var owner = FindSession(alias)
+  return owner >= 0 && s_sessions[owner] isnot session
+enddef
+
 export def SetAlias(name: string)
   var target = PopupAlive() ? winbufnr(s_popup) : CurrentBuffer()
   Prune()
@@ -1183,12 +1232,9 @@ export def SetAlias(name: string)
     Warn('alias must be @ followed by 1–32 ASCII letters, digits, _ or -, starting with a letter')
     return
   endif
-  if !empty(alias)
-    var owner = FindSession(alias)
-    if owner >= 0 && owner != index
-      Warn('alias already in use: ' .. alias)
-      return
-    endif
+  if AliasTaken(s_sessions[index], alias)
+    Warn('alias already in use: ' .. alias)
+    return
   endif
   s_sessions[index].alias = alias
   RefreshTitle(s_sessions[index])

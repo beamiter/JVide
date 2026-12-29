@@ -3200,6 +3200,19 @@ def PreviewUpdate()
     s_expand_start = strwidth(title) + 1
     title ..= ' ' .. EXPAND_HINT .. ' '
   endif
+  s_rename_start = -1
+  if supplied && CompactDetails(item) && has_key(s_list_hooks, 'EditLabel')
+      && index(HiddenButtons(s_cursor_idx), 'rename') < 0 && empty(s_mark_order)
+      && exists('#SimpleFinderMouse#KeyInputPre') && g:VimrcFinderClicks()
+    var button = '[' .. s_list_hooks.buttons.rename .. ']'
+    if strwidth(button) + 4 <= width
+      var room = width - strwidth(button) - 2
+      var name = strwidth(label) <= room ? label : AsString(get(item, 'preview_short_title', label))
+      var lead = ' ' .. TruncDisplay(name, room) .. ' '
+      s_rename_start = strwidth(lead)
+      title = lead .. button
+    endif
+  endif
   var wrap_text = supplied && type(get(item, 'preview_wrap', 0)) == v:t_bool && item.preview_wrap
   if s_preview_winid <= 0 || empty(popup_getpos(s_preview_winid))
     s_preview_winid = popup_create(lines, {
@@ -3297,6 +3310,8 @@ const PREVIEW_HEADER = -1
 const PREVIEW_CODE = -2
 const PREVIEW_EXPAND = -3
 const FOOTER = -4
+const PREVIEW_RENAME = -5
+var s_rename_start = -1
 
 def PanelHit(): list<number>
   var point = getmousepos()
@@ -3310,6 +3325,11 @@ def PanelHit(): list<number>
       return []
     endif
     var cell = point.screencol - pos.core_col
+    if point.screenrow == pos.line && s_rename_start >= 0 && cell >= s_rename_start
+        && cell < s_rename_start + strwidth(s_list_hooks.buttons.rename) + 2
+        && g:VimrcFinderClicks() && g:VimrcLocalTerminal()
+      return [PREVIEW_RENAME, point.screenrow, point.screencol, s_panel_tick, s_preview_frame]
+    endif
     if point.screenrow == pos.line && s_expand_start >= 0
         && cell >= s_expand_start && cell < s_expand_start + strwidth(EXPAND_HINT)
       return [PREVIEW_EXPAND, point.screenrow, point.screencol, s_panel_tick, s_preview_frame]
@@ -3443,6 +3463,11 @@ export def PanelRelease(second: bool = false)
         autocmd FocusLost,WinLeave,VimResized,VimSuspend * autocmd! SimpleFinderReturn
       augroup END
     endif
+    return
+  endif
+  if pressed[0] == PREVIEW_RENAME
+    var item = s_items[s_cursor_idx]
+    s_list_hooks.EditLabel(item, function(RenameResult, [item, s_list_generation]))
     return
   endif
   if pressed[0] == PREVIEW_EXPAND
@@ -7714,6 +7739,8 @@ enddef
 #   buttons dict<string>           optional captions for terminal mouse actions
 #                                  A row may hide some via hidden_buttons
 #                                  and supply its own hint for that case.
+#   EditLabel func(item, Commit)    open a label editor for a details card
+#   Rename func(item, value)       validate and return {item: ...} or {error: ...}
 #   Cancel  func()                 explicit cancellation in the original editor
 #   Accept  func(item, openmode)   what <CR> and friends do   (default: jump to
 #                                  the item's location)
@@ -7777,7 +7804,7 @@ export def Pick(spec: dict<any>)
   if type(buttons) == v:t_dict
     var captions: dict<string> = {}
     for [action, value] in items(buttons)
-      if index(['edit', 'vsplit', 'split', 'tabedit', 'preview'], action) >= 0 && type(value) == v:t_string
+      if index(['edit', 'vsplit', 'split', 'tabedit', 'preview', 'rename'], action) >= 0 && type(value) == v:t_string
           && !empty(trim(value)) && value !~# '[[:cntrl:]\[\]]'
         captions[action] = value
       endif
@@ -7790,6 +7817,12 @@ export def Pick(spec: dict<any>)
         endif
       endfor
       s_list_hooks.buttons = captions
+      if has_key(captions, 'rename') && type(get(spec, 'EditLabel', 0)) == v:t_func
+          && type(get(spec, 'Rename', 0)) == v:t_func
+          && spec.EditLabel != null_function && spec.Rename != null_function
+        s_list_hooks.EditLabel = spec.EditLabel
+        s_list_hooks.Rename = spec.Rename
+      endif
     endif
   endif
   var Validate = get(spec, 'Validate', null_function)
@@ -7808,6 +7841,36 @@ export def Pick(spec: dict<any>)
     s_cancel = {Cancel: Cancel}
   endif
   FilterList()
+enddef
+
+# Keep a provider's label editor in this picker. A delayed confirmation
+# must not change another result, even if the same panel is reused.
+def RenameResult(item: dict<any>, generation: number, value: string): string
+  if !FocusedPanel() || s_mode !=# 'list' || generation != s_list_generation
+      || s_panel_tick != b:changedtick || s_debounce_timer > 0 || s_loading || !empty(s_error)
+      || get(s_items, s_cursor_idx, {}) isnot item || !empty(s_mark_order)
+      || index(HiddenButtons(s_cursor_idx), 'rename') >= 0 || !g:VimrcFinderClicks()
+      || !g:VimrcLocalTerminal() || !LocalSourceOwner()
+    return '来源已变化，请重新选择'
+  endif
+  var identity = ItemIdentity(item)
+  var target = indexof(s_list_all, (_, entry) => ItemIdentity(entry) ==# identity)
+  if target < 0
+    return '会话已变化，请重新选择'
+  endif
+  var result = s_list_hooks.Rename(item, value)
+  if has_key(result, 'error')
+    return result.error
+  endif
+  extend(s_list_all[target], result.item)
+  # A filter matching only the previous name should not silently select
+  # the next result. Preserve it whenever the edited item still matches.
+  if !empty(s_query) && empty(FuzzyFilterLocal([s_list_all[target]], s_query, s_list_key))
+    SetQuery('')
+  endif
+  s_preview_key = ''
+  FilterList(identity)
+  return ''
 enddef
 
 def FilterList(restore: string = '')

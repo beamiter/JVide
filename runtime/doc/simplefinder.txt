@@ -1506,6 +1506,15 @@ simplefinder#Pick({spec})
                   An item can list unavailable actions in hidden_buttons
                   and supply its own hint. This affects presentation only.
                   The provider must still check the action in Accept.
+          EditLabel, Rename
+                  Optional pair for wrapped detail cards. Set buttons.rename
+                  to a caption. Clicking it calls EditLabel({item}, {Commit}).
+                  Call Commit({value}) to submit the edit. It returns an
+                  error string or an empty string on success. The provider
+                  validates and applies the change in Rename({item}, {value}),
+                  returning {error: message} or {item: updated_fields}.
+                  The picker keeps the row selected. It clears a filter only
+                  when the renamed row would otherwise disappear.
           Cancel  Optional function Cancel() called after Esc, CTRL-C or
                   the return button closes the picker and restores the
                   original source window and buffer. A resumed search
