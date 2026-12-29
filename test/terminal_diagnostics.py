@@ -159,8 +159,8 @@ endfunction
                 self.assertEqual(self.source.read_text(), "initial\n")
                 self.doCleanups()
 
-    def launch_refresh(self, host):
-        self.launch(host, "let g:simpleterminal_shell = '/bin/sh'", VIMRC_SKIP_PLUGINS="0", local=r"""
+    def launch_refresh(self, host, before=""):
+        self.launch(host, "let g:simpleterminal_shell = '/bin/sh'\n" + before, VIMRC_SKIP_PLUGINS="0", local=r"""
 let g:published = 0
 autocmd User SimpleResultsChanged let g:published += 1
 function! RefreshState() abort
@@ -171,13 +171,24 @@ function! RefreshState() abort
   endfor
   let s.source = [win_getid(), bufnr(), getpos('.'), getline(1), &modified, getcwd(), getreg('"')]
   let s.shells = simpleterminal#HiddenLocals()
+  let s.selected = simpleterminal#HiddenLocals(get(s.quickfix.context, 'session', -1))
   let s.can = [JVideCanRefreshDiagnostics(v:false), JVideCanRefreshDiagnostics(v:true)]
   let s.actions = VimrcWorkbenchCapabilities(['simple_host_refresh', 'simple_host_refresh_locations'])
+  let s.origins = VimrcWorkbenchCapabilities(['simple_host_origin', 'simple_host_origin_locations'])
   let s.message = get(split(execute('messages'), "\n"), -1, '')
   let s.published = g:published
   let s.error = v:errmsg
   call writefile([json_encode(s)], $HOME .. '/refresh')
   call echoraw('[refresh-state]')
+endfunction
+function! PanelState() abort
+  let fields = {'id':0, 'idx':0, 'changedtick':0}
+  let local = win_gettype() ==# 'loclist'
+  let p = {'list':local ? getloclist(0, fields) : getqflist(fields), 'key':maparg('s', 'n')}
+  let p.window = [win_getid(), bufnr(), win_gettype(), line('.')]
+  let p.error = v:errmsg
+  call writefile([json_encode(p)], $HOME .. '/panel')
+  call echoraw('[panel-state]')
 endfunction
 """)
 
@@ -186,6 +197,96 @@ endfunction
         state = json.loads((self.log.parent / "refresh").read_text())
         self.assertEqual(state["error"], "")
         return state
+
+    def panel_state(self, keys):
+        self.send(keys + b":call PanelState()\r", b"[panel-state]")
+        panel = json.loads((self.log.parent / "panel").read_text())
+        self.assertEqual(panel["error"], "")
+        return panel
+
+    def test_shell_panel_without_workbench_revalidates_the_editor_project(self):
+        self.launch_refresh("ember", "let g:vimrc_workbench_enable = 0")
+        self.send(b":call echoraw('[root=' .. VimrcCachedRoot() .. ']')\r", b"[root=]")
+        self.send(b":call simpleterminal#OpenLocal(VimrcProjectRoot('', v:true))\r", "F8 隐藏".encode())
+        self.send(b"original=$$; printf '\\n%s\\n' 'src/text.txt:1:2: original'; echo built-'one'\r", b"built-one")
+        self.refresh_state(b"\x1b[19~:JVideDiagnostics\r:cclose\r:JVideDiagnostics!\r:lclose\r")
+        for panel, close, bang in ((b":copen\r", b":cclose\r", ""), (b":lopen\r", b":lclose\r", "!")):
+            opened = self.panel_state(panel)
+            self.assertEqual(opened["key"], f"<Cmd>JVideDiagnosticsShell{bang}<CR>")
+            for action in (b"s", f":JVideDiagnosticsShell{bang}\r".encode()):
+                self.send(action, "F8 隐藏".encode())
+                self.send(b'test "$original" = "$$" && echo same-\'shell\'\r', b"same-shell")
+                self.assertEqual(self.panel_state(b"\x1b[19~"), opened)
+            # No window change or cache update. The new marker now owns
+            # the source. Both the shortcut and the runtime must refuse.
+            marker = self.source.parent / "pyproject.toml"
+            marker.touch()
+            self.send(b"s", "无法恢复原内嵌终端".encode())
+            self.send(b":let r = simpleterminal#HiddenLocals()[0]\r"
+                      b":call echoraw('[panel:' .. simpleterminal#ResumeLocal(r.bufnr, r.visit, v:true) .. ']')\r",
+                      b"[panel:v:false]")
+            self.assertEqual(self.panel_state(b""), opened)
+            marker.unlink()
+            self.refresh_state(close)
+        self.send(b":SimpleTerminalKill\r:call echoraw('ok:' .. v:errmsg .. '!')\r", b"ok:!")
+        self.quit()
+
+    def test_diagnostics_shell_and_f8_return_to_the_right_process_and_panel(self):
+        for host in terminal_host.HOSTS:
+            with self.subTest(host=host):
+                self.launch_refresh(host)
+                self.send(b"A dirty\x1b vTs", "F8 隐藏".encode())
+                self.send(b"build=$$; printf '\\n%s\\n' 'src/text.txt:1:2: build' 'src/text.txt:1:3: two'; "
+                          b"echo built-'first'\r", b"built-first")
+                # An unfinished command must remain untouched across both
+                # importing the output and returning to the original job.
+                self.send(b"echo saved-", b"saved-")
+                self.send(b"\x1b[19~:SimpleTerminalAlias @build\r:JVideDiagnostics @build\r:cclose\r"
+                          b":SimpleTerminalAlias @renamed\r vTs", "F8 隐藏".encode())
+                self.send(b"watch=$$; printf '\\n%s\\n' 'src/text.txt:1:4: watch' 'src/text.txt:1:5: next'; "
+                          b"echo watch-'ready'\r", b"watch-ready")
+                before = self.refresh_state(b"\x1b[19~:SimpleTerminalAlias @build\r:JVideDiagnostics! @build\r:lclose\r")
+                self.assertEqual(before["origins"], ["simple_host_origin", "simple_host_origin_locations"])
+                self.assertEqual(before["selected"], [before["shells"][1]])
+                # Vim shares the context dictionary. Redirecting it in
+                # place to a different live process must not grant access.
+                altered = self.refresh_state(b":let g:ctx = getqflist({'context':0}).context\r"
+                                             b":let g:saved = copy(g:ctx)\r"
+                                             b":call extend(g:ctx, getloclist(0, {'context':0}).context)\r"
+                                             b":JVideDiagnosticsShell\r")
+                self.assertEqual(altered["quickfix"]["changedtick"], before["quickfix"]["changedtick"])
+                self.assertEqual(altered["quickfix"]["context"], before["local"]["context"])
+                self.assertEqual(altered["origins"], ["simple_host_origin_locations"])
+                self.assertEqual(altered["actions"], ["simple_host_refresh_locations"])
+                self.assertIn("无法恢复原内嵌终端", altered["message"])
+                self.assertEqual(altered["shells"], before["shells"])
+                self.assertEqual(self.panel_state(b":copen\r")["key"], "")
+                self.assertEqual(self.refresh_state(b":cclose\r:call extend(g:ctx, g:saved)\r")["quickfix"],
+                                 before["quickfix"])
+                for kind, panel, close, bang, var, key in (
+                    ("quickfix", b":copen\r", b":cclose\r", "", b"build", b" vj"),
+                    ("loclist", b":lopen\r", b":lclose\r", "!", b"watch", b" vJ"),
+                ):
+                    opened = self.panel_state(panel + b"2G")
+                    self.assertEqual(opened["window"][2:], [kind, 2])
+                    self.assertEqual(opened["key"], f"<Cmd>JVideDiagnosticsShell{bang}<CR>")
+                    self.send(b"s", "F8 隐藏".encode())
+                    if not bang:
+                        self.send(b"'input'\r", b"saved-input")
+                    self.send(b'test "$$" = "$' + var + b'" && echo exact-\'panel\'\r', b"exact-panel")
+                    self.assertEqual(self.panel_state(b"\x1b[19~"), opened)
+                    self.send(close + key, "F8 隐藏".encode())
+                    self.send(b'test "$$" = "$' + var + b'" && echo exact-\'source\'\r', b"exact-source")
+                    after = self.refresh_state(b"\x1b[19~")
+                    for field in ("source", "quickfix", "local", "published"):
+                        self.assertEqual(after[field], before[field])
+                stopped = self.refresh_state(b":SimpleTerminalKill\r:SimpleTerminalKill\r")
+                self.assertEqual(stopped["origins"], [])
+                self.assertEqual(stopped["selected"], [])
+                self.quit()
+                self.assertEqual(self.source.read_text(), "initial\n")
+                self.assertFalse(self.log.exists())
+                self.doCleanups()
 
     def test_refresh_follows_original_process_and_selection(self):
         for host in terminal_host.HOSTS:
@@ -267,11 +368,49 @@ endfunction
             self.send(b":call setqflist([], 'a', {'idx': 1})\r"
                       b":call setloclist(0, [], 'a', {'idx': 1})\r", "JVide · text.txt".encode())
             edited = self.refresh_state(b"")
+            self.assertEqual(edited["origins"], [])
             self.send(keys, "JVide [E] · text.txt".encode())
             current = self.refresh_state(close)
+            self.assertEqual(current["origins"],
+                             ["simple_host_origin" if keys == b" vg" else "simple_host_origin_locations"])
             for key in ("quickfix", "local", "source", "shells"):
                 self.assertEqual(current[key], edited[key])
         self.send(b":SimpleTerminalKill\r:call echoraw('ok:' .. v:errmsg .. '!')\r", b"ok:!")
+        self.quit()
+
+    def test_refresh_requires_the_recorded_origin_even_after_clear(self):
+        self.launch_refresh("anvil")
+        self.send(b" vTs", "F8 隐藏".encode())
+        self.send(b"printf '\\n%s\\n' 'src/text.txt:1:1: original'; echo built-'one'\r", b"built-one")
+        self.send(b"\x1b[19~:JVideDiagnostics\r:cclose\r vTs", "F8 隐藏".encode())
+        self.send(b"printf '\\n%s\\n' 'src/text.txt:1:2: different'; echo built-'two'\r", b"built-two")
+        initial = self.refresh_state(b"\x1b[19~:JVideDiagnostics!\r:lclose\r"
+                                     b":let g:one = copy(getqflist({'context':0}).context)\r"
+                                     b":let g:two = copy(getloclist(0, {'context':0}).context)\r")
+        self.assertEqual(initial["can"], [True, True])
+        for kind, bang, setter, other, own, can in (
+            ("quickfix", b"", b":call setqflist(", b"g:two", b"g:one", [False, True]),
+            ("local", b"!", b":call setloclist(0, ", b"g:one", b"g:two", [True, False]),
+        ):
+            cleared = self.refresh_state(b":JVideDiagnosticsClear" + bang + b"\r")
+            self.assertEqual(cleared[kind]["items"], [])
+            self.assertEqual(cleared["can"], [True, True])
+            # Replacing context advances the tick without changing the
+            # list ID. A newly minted ID with a copied context is also stale.
+            for mutation in (b"[], 'a', {'context':" + other + b"})",
+                             b"[], ' ', {'context':" + own + b", 'items':[{'text':'copy'}]})"):
+                edited = self.refresh_state(setter + mutation + b"\r")
+                blocked = self.refresh_state(b":JVideDiagnosticsRefresh" + bang + b"\r")
+                self.assertIn("来源已变化", blocked["message"])
+                self.assertEqual(blocked["can"], can)
+                for field in ("quickfix", "local", "shells", "published"):
+                    self.assertEqual(blocked[field], edited[field])
+            back = b":lolder\r" if bang else b":colder\r"
+            restored = self.refresh_state(back + setter + b"[], 'a', {'context':" + own + b"})\r"
+                                          b":JVideDiagnosticsRefresh" + bang + b"\r")
+            self.assertEqual(restored[kind]["items"], initial[kind]["items"])
+            self.assertEqual(restored["shells"], initial["shells"])
+        self.send(b":SimpleTerminalKill\r:SimpleTerminalKill\r:call echoraw('ok:' .. v:errmsg .. '!')\r", b"ok:!")
         self.quit()
 
     def test_refresh_rejects_unrelated_lists_projects_and_reused_aliases(self):
@@ -286,6 +425,12 @@ endfunction
                                    b":let @\" = 'src/text.txt:1:2: own'\r:JVideDiagnostics! @\r:lclose\r:JVideReload\r")
         self.assertEqual(first["can"], [True, False])
         self.assertEqual(first["actions"], ["simple_host_refresh"])
+        self.assertEqual(first["origins"], ["simple_host_origin"])
+        opened = self.panel_state(b":copen\r")
+        self.assertEqual(opened["key"], "<Cmd>JVideDiagnosticsShell<CR>")
+        self.assertEqual(self.panel_state(b":call setqflist([{'text':'other'}])\r")["key"], "")
+        self.assertEqual(self.panel_state(b":colder\r"), opened)
+        self.assertEqual(self.refresh_state(b":cclose\r")["quickfix"], first["quickfix"])
 
         def rejected(keys, warning):
             current = self.refresh_state(keys)
@@ -295,7 +440,13 @@ endfunction
             return current["can"]
 
         rejected(b":JVideDiagnosticsRefresh!\r", "并非来自内嵌终端")
+        rejected(b":JVideDiagnosticsShell!\r", "无法恢复原内嵌终端")
+        self.assertEqual(self.panel_state(b":lopen\r")["key"], "")
+        rejected(b":lclose\r:let b:vimrc_remote_read = {'pending':1}\r:JVideDiagnosticsShell\r", "无法恢复原内嵌终端")
+        rejected(b":unlet b:vimrc_remote_read\r:let $SSH_TTY = 'pts/0'\r:JVideDiagnosticsShell\r", "无法恢复原内嵌终端")
+        self.send(b":unlet $SSH_TTY\r:call echoraw('local:' .. v:errmsg .. '!')\r", b"local:!")
         self.assertEqual(rejected(b":edit other/note.txt\r:JVideDiagnosticsRefresh\r", "当前项目"), [False, False])
+        rejected(b":JVideDiagnosticsShell\r", "无法恢复原内嵌终端")
         self.send(b":buffer 1\r\x1b[19~", "F8 隐藏".encode())
         self.send(b"seq 2050; echo clean-'ready'\r", b"clean-ready")
         rejected(b"\x1b[19~:JVideDiagnosticsRefresh\r", "没有可用的项目文件位置")
@@ -303,12 +454,14 @@ endfunction
         self.send(b"printf '\\n%s\\n' 'src/text.txt:1:2: wrong'; echo built-'two'\r", b"built-two")
         self.assertEqual(rejected(b"\x1b[19~:SimpleTerminalAlias @build\r:JVideDiagnosticsRefresh\r", "已退出"),
                          [False, False])
+        rejected(b":JVideDiagnosticsShell\r", "无法恢复原内嵌终端")
+        self.assertEqual(self.panel_state(b":copen\r")["key"], "")
         # Even a recycled terminal buffer number cannot identify the
         # original job once its channel has gone away.
-        first = self.refresh_state(b":let g:ctx = deepcopy(getqflist({'context':0}).context)\r"
+        first = self.refresh_state(b":cclose\r:let g:ctx = deepcopy(getqflist({'context':0}).context)\r"
                                    b":let g:ctx.session = simpleterminal#HiddenLocal()\r"
                                    b":call setqflist([], 'a', {'context':g:ctx})\r")
-        self.assertEqual(rejected(b":JVideDiagnosticsRefresh\r", "已退出"), [False, False])
+        self.assertEqual(rejected(b":JVideDiagnosticsRefresh\r", "来源已变化"), [False, False])
         self.send(b":SimpleTerminalKill\r:call echoraw('ok:' .. v:errmsg .. '!')\r", b"ok:!")
         self.quit()
 
@@ -318,6 +471,8 @@ let g:simpleterminal_shell = '/bin/sh'
 nnoremap <silent> <Space>vq <Cmd>call echoraw('[my-key]')<CR>
 nnoremap <silent> <Space>vg <Cmd>call echoraw('[my-refresh]')<CR>
 nnoremap <silent> <Space>vG <Cmd>call echoraw('[my-local-refresh]')<CR>
+nnoremap <silent> <Space>vj <Cmd>call echoraw('[my-shell]')<CR>
+nnoremap <silent> s <Cmd>call echoraw('[my-s]')<CR>
 """, VIMRC_SKIP_PLUGINS="0", local=r"""
 function! Actions() abort
   let ids = ['simple_host_quickfix', 'simple_host_locations', 'simple_host_clipboard']
@@ -334,7 +489,9 @@ endfunction
                   b"got=error: action")
         self.send(b" vg", b"[my-refresh]")
         self.send(b" vG", b"[my-local-refresh]")
-        self.send(b":SimpleTerminalKill\r:call Actions()\r", b"[actions:simple_host_clipboard]")
+        self.send(b" vj", b"[my-shell]")
+        self.send(b":copen\rs", b"[my-s]")
+        self.send(b":cclose\r:SimpleTerminalKill\r:call Actions()\r", b"[actions:simple_host_clipboard]")
         self.quit()
 
     def test_clipboard_never_pastes_and_rejects_a_late_result(self):

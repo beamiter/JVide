@@ -447,6 +447,16 @@ augroup simpleterminal_size
   autocmd VimResized * call ResizePopup()
 augroup END
 
+def NotifyLocal(event: string)
+  if !v:dying && exists('#User#' .. event)
+    try
+      execute 'silent doautocmd <nomodeline> User ' .. event
+    catch
+      # A broken observer must not abort a shell switch halfway through.
+    endtry
+  endif
+enddef
+
 def OpenPopup(session: dict<any>)
   Hide()
   s_popup = popup_create(session.bufnr, extend(PopupSize(session), {
@@ -469,6 +479,9 @@ def OpenPopup(session: dict<any>)
   # without queueing a keystroke that might reach the source window.
   if term_getstatus(session.bufnr) =~# 'normal'
     win_execute(s_popup, 'normal! i')
+  endif
+  if session.embedded
+    NotifyLocal('SimpleTerminalLocalShown')
   endif
 enddef
 
@@ -598,23 +611,39 @@ def HiddenSession(index: number): dict<any>
   return IsHiddenLocal(session) ? session : {}
 enddef
 
+export def VisibleLocal(): bool
+  if !PopupAlive() || !get(popup_getpos(s_popup), 'visible', 0)
+    return false
+  endif
+  var index = IndexOfBuffer(winbufnr(s_popup))
+  return index >= 0 && s_sessions[index].embedded && !s_sessions[index].remote
+enddef
+
 export def HiddenLocal(): number
   return get(HiddenSession(s_current), 'bufnr', 0)
 enddef
 
-export def HiddenLocals(): list<dict<any>>
+export def HiddenLocals(buf: number = 0): list<dict<any>>
   var rows: list<dict<any>> = []
   if empty(s_sessions) || TerminalPopup()
     return rows
   endif
   var current = CurrentBuffer()
   for session in s_sessions
+    # A diagnostic binding needs one job only. Avoid querying the state
+    # of every neighbouring terminal or sorting during a redraw.
+    if buf != 0 && session.bufnr != buf
+      continue
+    endif
     if IsHiddenLocal(session)
       add(rows, {bufnr: session.bufnr, visit: session.visit, current: session.bufnr == current,
         alias: get(session, 'alias', ''), cwd: session.launch_dir})
     endif
+    if buf != 0
+      return rows
+    endif
   endfor
-  return sort(rows, (a, b) => b.visit - a.visit)
+  return len(rows) < 2 ? rows : sort(rows, (a, b) => b.visit - a.visit)
 enddef
 
 def LocalSource(): bool
@@ -623,8 +652,18 @@ def LocalSource(): bool
     && (!exists('*g:VimrcCanPickTerminal') || g:VimrcCanPickTerminal())
 enddef
 
-export def ResumeLocal(buf: number, visit: number = -1): bool
-  if buf <= 0 || !LocalSource() || TerminalPopup()
+export def ResumeLocal(buf: number, visit: number = -1, panel: bool = false): bool
+  if buf <= 0 || TerminalPopup()
+    return false
+  endif
+  if panel
+    # Only the verified diagnostic panel for this exact job may act as an
+    # editor. Opening from the panel preserves its cursor and F8 return.
+    if visit <= 0 || &buftype !=# 'quickfix' || !exists('*g:JVideCanResumeDiagnostics')
+        || !g:JVideCanResumeDiagnostics(win_gettype() ==# 'loclist', buf)
+      return false
+    endif
+  elseif !LocalSource()
     return false
   endif
   var index = IndexOfBuffer(buf)
@@ -749,12 +788,8 @@ export def Hide()
     endif
   endif
   s_popup = 0
-  if embedded && !v:dying && exists('#User#SimpleTerminalLocalHidden')
-    try
-      silent doautocmd <nomodeline> User SimpleTerminalLocalHidden
-    catch
-      # A broken observer must not abort a shell switch halfway through.
-    endtry
+  if embedded
+    NotifyLocal('SimpleTerminalLocalHidden')
   endif
 enddef
 

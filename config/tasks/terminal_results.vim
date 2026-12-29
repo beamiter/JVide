@@ -23,28 +23,29 @@ def ListInfo(location: bool, fields: dict<any>): dict<any>
   return location ? getloclist(0, fields) : getqflist(fields)
 enddef
 
-def ShellContext(location: bool): dict<any>
-  var ctx = get(ListInfo(location, {context: 0}), 'context', {})
-  if TerminalView.Applies(ctx) && type(get(ctx, 'session', '')) == v:t_number && ctx.session > 0
-      && type(get(ctx, 'channel', '')) == v:t_number && ctx.channel >= 0
-      && type(get(ctx, 'root', 0)) == v:t_string && !empty(ctx.root)
-      && type(get(ctx, 'cwd', 0)) == v:t_string && !empty(ctx.cwd)
-    return ctx
+def ShellContext(location: bool, tracked: bool = false): dict<any>
+  var expected = tracked ? get(TerminalView.Current(location), 'shell', {}) : TerminalView.RefreshShell(location)
+  if empty(expected)
+    return {}
   endif
-  return {}
+  var ctx = TerminalView.Shell(get(ListInfo(location, {context: 0}), 'context', {}))
+  return expected ==# ctx ? ctx : {}
 enddef
 
 # The workbench only inspects metadata. Recheck the root and resolve the
 # launch directory on explicit refresh, before accepting the new results.
-def HiddenVisit(ctx: dict<any>): number
+def HiddenShell(ctx: dict<any>): dict<any>
   if exists('*simpleterminal#HiddenLocals') && exists('*simpleterminal#LocalOutput')
-    for shell in simpleterminal#HiddenLocals()
-      if shell.bufnr == ctx.session && Channel(shell.bufnr) == ctx.channel
-        return shell.visit
-      endif
-    endfor
+    var shell = get(simpleterminal#HiddenLocals(ctx.session), 0, {})
+    if !empty(shell) && shell.bufnr == ctx.session && Channel(shell.bufnr) == ctx.channel
+      return shell
+    endif
   endif
-  return -1
+  return {}
+enddef
+
+def HiddenVisit(ctx: dict<any>): number
+  return get(HiddenShell(ctx), 'visit', -1)
 enddef
 
 def g:JVideCanRefreshDiagnostics(location: bool): bool
@@ -53,6 +54,83 @@ def g:JVideCanRefreshDiagnostics(location: bool): bool
   endif
   var ctx = ShellContext(location)
   return !empty(ctx) && ctx.root ==# g:VimrcCachedRoot() && HiddenVisit(ctx) > 0
+enddef
+
+# A quickfix panel has no permanent owner. Require the editor from which
+# the user entered it, never an arbitrary window elsewhere in the tab.
+def ShellOwner(location: bool): number
+  if empty(win_gettype())
+    return g:VimrcCanResumeTerminal() ? win_getid() : 0
+  endif
+  if win_gettype() !=# (location ? 'loclist' : 'quickfix') || &buftype !=# 'quickfix'
+      || !g:VimrcLocalTerminal() || !g:VimrcProjectBuffer(bufnr())
+      || !empty(get(g:, 'simpleremote_workspace', {})) || !empty(get(g:, 'vimrc_remote_workspace', {}))
+      || get(g:, 'simpleremote_status', '') =~# '^connecting '
+    return 0
+  endif
+  var owner = TerminalView.Editor(location)
+  if owner <= 0 || !empty(win_gettype(owner)) || !empty(getwinvar(owner, '&buftype'))
+      || getwinvar(owner, '&diff') || getwinvar(owner, '&previewwindow')
+      || !g:VimrcProjectBuffer(winbufnr(owner)) || bufname(winbufnr(owner)) =~# '^\a[[:alnum:]+.-]*://'
+    return 0
+  endif
+  return owner
+enddef
+
+def OriginalShell(location: bool, opening: bool = false): dict<any>
+  var ctx = ShellContext(location, true)
+  if empty(ctx) || !exists('*simpleterminal#ResumeLocal')
+    return {}
+  endif
+  var owner = ShellOwner(location)
+  if !owner
+    return {}
+  endif
+  if !opening
+    # With the workbench disabled no project is cached. Keep the binding
+    # available and defer filesystem checks until the user invokes it.
+    var cached = g:VimrcCachedRoot(owner)
+    return empty(cached) || cached ==# ctx.root ? HiddenShell(ctx) : {}
+  endif
+  # Read the actual project on demand. Do not switch windows to open the
+  # popup: F8 should return to the same panel, on the same row.
+  var root = owner == win_getid() ? string(g:VimrcProjectRoot('', true))
+    : trim(win_execute(owner, 'echo g:VimrcCanResumeTerminal() ? string(g:VimrcProjectRoot("", v:true)) : ""'))
+  var shell = HiddenShell(ctx)
+  if root !=# string(ctx.root) || empty(shell) || ShellDirectory(ctx.root, shell.cwd) !=# ctx.cwd
+    return {}
+  endif
+  if !location && owner != win_getid()
+    w:jvide_quickfix_editor = owner
+  endif
+  return shell
+enddef
+
+def g:JVideCanResumeDiagnostics(location: bool, expected: number = 0): bool
+  # Only ResumeLocal(panel) supplies an expected buffer. Check its owner
+  # on disk here even if the caller bypassed the user command.
+  var shell = OriginalShell(location, expected > 0)
+  return !empty(shell) && (!expected || shell.bufnr == expected)
+enddef
+
+# Leave the next Space shortcut intact on narrow terminals. Vim's actual
+# message width accounts for both 'ruler' and 'showcmd'.
+def ActionWarning(message: string, brief: string)
+  if !g:VimrcLocalTerminal() || strdisplaywidth('[JVide] ' .. message) <= v:echospace
+    g:VimrcWarn(message)
+  else
+    echohl WarningMsg
+    echomsg strcharpart(brief, 0, max([0, v:echospace / 2]))
+    echohl None
+  endif
+enddef
+
+def ResumeShell(location: bool)
+  var panel = &buftype ==# 'quickfix'
+  var shell = OriginalShell(location, !panel)
+  if empty(shell) || !simpleterminal#ResumeLocal(shell.bufnr, shell.visit, panel)
+    ActionWarning('无法恢复原内嵌终端，请检查诊断来源、当前项目和会话状态', '原终端不可用')
+  endif
 enddef
 
 # Vim may reuse a buffer opened through a symlink for the real file.
@@ -65,6 +143,63 @@ def ItemPath(buf: number, expected: string = ''): string
   endtry
   return ''
 enddef
+
+# A successful build and an incomplete read can both have zero locations.
+# Only an explicit action may dismiss the last imported results. Check the
+# recorded list ID and tick, not just a provider's mutable context.
+def Clearable(location: bool, cached: bool): dict<any>
+  if !g:VimrcLocalTerminal() || !Source()
+    return {}
+  endif
+  var record = TerminalView.Current(location)
+  if empty(record) || empty(record.paths)
+    return {}
+  endif
+  var ctx = get(ListInfo(location, {context: 0}), 'context', {})
+  if !TerminalView.Applies(ctx) || type(get(ctx, 'root', 0)) != v:t_string || ctx.root !=# record.root
+      || TerminalView.Shell(ctx) !=# get(record, 'shell', {})
+    return {}
+  endif
+  var root = cached ? g:VimrcCachedRoot() : g:VimrcProjectRoot('', true)
+  return !empty(root) && root ==# record.root ? record : {}
+enddef
+
+def g:JVideCanClearDiagnostics(location: bool): bool
+  return !empty(Clearable(location, true))
+enddef
+
+def Clear(location: bool)
+  var record = Clearable(location, false)
+  if empty(record)
+    ActionWarning('请从同一项目的源码窗口清除导入的终端诊断', '无可清除项')
+    return
+  endif
+  request += 1
+  # Append at the end, even after :colder. Preserve newer history and the
+  # original shell identity, without copying any messages or log contents.
+  var context: dict<any> = {vimrc: 'terminal', root: record.root}
+  extend(context, get(record, 'shell', {}))
+  var spec = {nr: '$', title: 'JVide · 终端诊断已清除', items: [], context: context}
+  if (location ? setloclist(0, [], ' ', spec) : setqflist([], ' ', spec)) != 0
+    ActionWarning('无法清除终端诊断', '清除失败')
+    return
+  endif
+  TerminalView.Track(location, 0, spec)
+  if ListInfo(location, {winid: 0}).winid > 0
+    execute location ? 'lclose' : 'cclose'
+  endif
+  g:VimrcResultsChanged()
+  # Vim may reserve part of the command line for the ruler and showcmd.
+  # Don't require a second keypress just to dismiss a confirmation.
+  var message = location ? '窗口诊断已清除，:LLHistory 查看历史' : '终端诊断已清除，:QFHistory 查看历史'
+  if strdisplaywidth('[JVide] ' .. message) <= v:echospace
+    g:VimrcInfo(message)
+  elseif v:echospace >= 6
+    echo '已清除'
+  endif
+enddef
+
+command! -bang JVideDiagnosticsClear call Clear('<bang>' ==# '!')
 
 # Rereading a watch process should keep the selected error and leave room
 # in Vim's history. Compare the live list, since users can edit it in place.
@@ -144,7 +279,7 @@ def Publish(location: bool, root: string, cwd: string, lines: list<string>, labe
   endfor
   var rows = Results.Diagnostics(root, cwd, lines)
   if empty(rows)
-    g:VimrcWarn('没有可用的项目文件位置，原列表未变')
+    ActionWarning('没有可用的项目文件位置，原列表未变', '无有效位置')
     return
   endif
   var context: dict<any> = {vimrc: 'terminal', root: root, cwd: cwd}
@@ -184,23 +319,24 @@ enddef
 def Refresh(location: bool)
   request += 1
   if !g:VimrcCanResumeTerminal()
-    g:VimrcWarn('请从本地直连终端的源码窗口刷新诊断')
+    ActionWarning('请从本地直连终端的源码窗口刷新诊断', '请切回源码')
     return
   endif
   var ctx = ShellContext(location)
   if empty(ctx)
-    g:VimrcWarn((location ? '当前位置列表' : '当前 quickfix') .. '并非来自内嵌终端，原列表未变')
+    ActionWarning((location ? '当前位置列表' : '当前 quickfix') .. '并非来自内嵌终端或来源已变化，原列表未变',
+      '无原终端')
     return
   endif
   var root = g:VimrcProjectRoot('', true)
   if root !=# ctx.root
-    g:VimrcWarn('当前项目与原终端诊断不符，原列表未变')
+    ActionWarning('当前项目与原终端诊断不符，原列表未变', '项目不符')
     return
   endif
   var visit = HiddenVisit(ctx)
   var output = visit > 0 ? simpleterminal#LocalOutput('', ctx.session, visit) : {}
   if empty(output)
-    g:VimrcWarn('原内嵌终端已退出、未隐藏或启动目录不可用，原列表未变')
+    ActionWarning('原内嵌终端已退出、未隐藏或启动目录不可用，原列表未变', '原终端不可用')
     return
   endif
   PublishShell(location, root, output, ctx.cwd)
@@ -335,3 +471,4 @@ enddef
 
 command! -nargs=? -bang -complete=customlist,Complete JVideDiagnostics call Import('<bang>' ==# '!', <q-args>)
 command! -bang JVideDiagnosticsRefresh call Refresh('<bang>' ==# '!')
+command! -bang JVideDiagnosticsShell call ResumeShell('<bang>' ==# '!')

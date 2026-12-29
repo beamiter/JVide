@@ -65,6 +65,7 @@ var listener = 0
 var pending = -1
 var stale = true
 var other_changes = false
+var shell = false
 
 def g:VimrcTerminalTitle(): bool
   return active && !&title && empty(&titlestring) && get(g:, 'jvide_terminal_title', true)
@@ -130,22 +131,26 @@ def Recheck()
   endif
 enddef
 
+def ShowOtherChanges(): bool
+  if !get(g:, 'jvide_terminal_title_others', $JTERM_JVIDE_TUI ==# 'title-v1')
+    return false
+  endif
+  # SafeState also fires on cursor motion. Scan modified buffers only
+  # after a switch or an operation that could affect another buffer.
+  if stale
+    other_changes = OtherChanges()
+    stale = false
+  endif
+  return other_changes
+enddef
+
 def Marker(): string
   if &modified
     return ' [+]'
+  elseif ShowOtherChanges()
+    return ' [*]'
   endif
   var offered = $JTERM_JVIDE_TUI ==# 'title-v1'
-  if get(g:, 'jvide_terminal_title_others', offered)
-    # SafeState also fires on cursor motion. Scan modified buffers only
-    # after a switch or an operation that could affect another buffer.
-    if stale
-      other_changes = OtherChanges()
-      stale = false
-    endif
-    if other_changes
-      return ' [*]'
-    endif
-  endif
   if (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered)
     return ' [RO]'
   endif
@@ -193,7 +198,15 @@ def Refresh()
   endif
   Watch(!empty(label) && !&modified ? bufnr() : 0)
   var text = 'JVide'
-  if !empty(label)
+  # The child may set its own OSC title. Only publish a fixed label, never
+  # the command, alias or directory. The popup is current while typing.
+  if shell && simpleterminal#VisibleLocal()
+    if $JTERM_JVIDE_TUI ==# 'title-v1' && get(g:, 'jvide_terminal_title_shell', true)
+        && g:VimrcLocalTerminal() && empty(get(g:, 'simpleremote_workspace', {}))
+        && empty(get(g:, 'vimrc_remote_workspace', {}))
+      text ..= ShowOtherChanges() ? ' [SH*]' : ' [SH]'
+    endif
+  elseif !empty(label)
     text ..= Marker() .. ' · ' .. label
   elseif &buftype ==# 'nofile' || &buftype ==# 'quickfix'
     var panel = DiagnosticsLabel()
@@ -204,6 +217,19 @@ def Refresh()
   if text !=# previous
     echoraw("\e]2;" .. text .. "\x07")
     previous = text
+  endif
+enddef
+
+def ShellChanged()
+  shell = exists('*simpleterminal#VisibleLocal') && simpleterminal#VisibleLocal()
+  Invalidate()
+  if shell
+    # Terminal-Job mode need not reach SafeState before the next F8.
+    Refresh()
+  else
+    # Switching with F7 closes one popup just before opening the next.
+    # Wait until the switch is over to avoid flashing the filename.
+    Schedule(bufnr())
   endif
 enddef
 
@@ -238,6 +264,7 @@ def Start()
       autocmd CmdlineLeave : call Invalidate()
       autocmd CursorHold,FocusLost,FocusGained,BufWritePost * call Recheck()
       autocmd ShellCmdPost,VimResume * call Resume()
+      autocmd User SimpleTerminalLocalShown,SimpleTerminalLocalHidden call ShellChanged()
       autocmd OptionSet title,titlestring call YieldTitle()
     augroup END
     Refresh()

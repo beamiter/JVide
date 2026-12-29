@@ -219,6 +219,18 @@ does not change the original result or its jump target. An explicit
                         horizontal split or new tab. Requires a direct local
                         session in one of the five hosts.
 
+                                               *:JVideDiagnosticsShell*
+:JVideDiagnosticsShell[!]
+                        Return to the embedded shell that produced the
+                        current quickfix list (Space vj) or location list
+                        (!, Space vJ). In either list press s to return to
+                        its shell. A personal s mapping takes precedence.
+                        No text is sent. F8 hides the shell and returns to
+                        the same window and row. The shell becomes the
+                        current F8 target. An unrelated or replaced list,
+                        another project or a new job with the same alias
+                        cannot redirect the action.
+
                                                *:JVideDiagnosticsRefresh*
 :JVideDiagnosticsRefresh[!]
                         From a source window, read the original hidden
@@ -230,6 +242,19 @@ does not change the original result or its jump target. An explicit
                         with the same message in the same file. An exited
                         shell, a different project or no usable results
                         leaves the list intact.
+
+                                               *:JVideDiagnosticsClear*
+:JVideDiagnosticsClear[!]
+                        After a successful build, clear the current imported
+                        quickfix list (Space vx) or the window's location
+                        list (!, Space vX) from a local source window.
+                        This closes the corresponding panel and adds an
+                        empty entry to Vim's bounded history. Use :QFHistory
+                        or :LLHistory to restore earlier results. Other
+                        providers and projects are left alone. The original
+                        shell stays available for return and refresh. Old
+                        diagnostics still in scrollback may reappear on
+                        refresh. No shell output is erased.
 
 Use file:line[:column], GCC and Clang colour diagnostics, Rust arrows
 and panics, TypeScript, Pyright, Python tracebacks, short pytest output
@@ -293,7 +318,9 @@ reflect imported terminal diagnostics in the current quickfix list and
 the window's location list. An error takes priority over a warning.
 Only the current filename appears. The startup log and terminal diagnostics
 list use fixed labels without commands, paths or messages. Symlink targets
-are checked too.
+are checked too. A visible embedded local shell shows JVide [SH], or
+JVide [SH*] when an eligible local file has unsaved changes. Hiding the
+shell restores the editor title. The shell's own title is never forwarded.
 On exit, Vim restores the shell title. Hidden paths, remote projections,
 other special panels, common key files and unsafe labels fall back to
 JVide. Custom Vim title settings take precedence. Titles are for display
@@ -315,7 +342,10 @@ nested terminals. Set options in ~/.vimrc.before and restart Vim.
         host with OSC 2 and window title save/restore support.
                                             *g:jvide_terminal_title_others*
     let g:jvide_terminal_title_others = 0
-        Hide [*] while keeping the current filename and [+] marker.
+        Hide [*] and the star in [SH*]. Keep the filename and [+] marker.
+                                             *g:jvide_terminal_title_shell*
+    let g:jvide_terminal_title_shell = 0
+        Show only JVide while an embedded shell is visible.
                                           *g:jvide_terminal_title_readonly*
     let g:jvide_terminal_title_readonly = 0
         Hide [RO] while keeping both edit indicators.

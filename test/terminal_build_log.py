@@ -200,6 +200,37 @@ class BuildLog(unittest.TestCase):
                     self.assertNotIn(private, event)
         self.quit()
 
+    def test_clear_hides_only_the_selected_list_and_preserves_log_history(self):
+        original = self.launch("anvil", b"test.ts:1:1: error: failed\n")
+        (self.home / "local.log").write_text("out/test.ts:1:1: warning: optional\n")
+        both = self.state(b"A dirty\x1b:JVideDiagnostics! local.log\r")
+        self.assertEqual((both["windows"], both["location"]), (3, 1))
+        local = self.state(b" vx")
+        self.assertEqual((local["items"], local["windows"], local["location"]), ([], 2, 1))
+        self.assertNotEqual(local["id"], original["id"])
+        self.assertEqual(self.state(b":JVideDiagnosticsClear\r")["id"], local["id"])
+        clear = self.state(b" vX")
+        self.assertEqual((clear["location"], clear["windows"]), (0, 1))
+        self.assertTrue(clear["modified"])
+        self.assertEqual((clear["text"], clear["pos"]), (both["text"], both["pos"]))
+        back = self.state(b":lolder\r:colder\r")
+        self.assertEqual((back["id"], back["items"], back["location"]),
+                         (original["id"], original["items"], 1))
+        self.assertEqual(self.state(b" vB")["text"], "test.ts:1:1: error: failed")
+        self.assertEqual(self.state(b"q")["text"], both["text"])
+        self.quit()
+
+    def test_clear_rejects_other_projects_replaced_and_unrelated_lists(self):
+        original = self.launch("ember", b"test.ts:1:1: error: keep\n")
+        outside = self.state(b":edit ~/outside.rs\r vx")
+        self.assertEqual(outside["id"], original["id"])
+        changed = self.state(b":buffer #\r:call setqflist([{'text':'replaced'}], 'r')\r vx")
+        self.assertEqual(changed["items"], [["", "replaced"]])
+        unrelated = self.state(b":call setqflist([{'text':'ordinary'}])\r:JVideDiagnosticsClear\r")
+        self.assertEqual(unrelated["items"], [["", "ordinary"]])
+        self.assertEqual(unrelated["windows"], original["windows"])
+        self.quit()
+
     def test_terminal_lists_preview_browse_and_open_without_moving_on_cancel(self):
         data = "../单价 #.rs:2:3: error: one\ntest.ts(1,4): warning: two\n".encode()
         for local in (False, True):

@@ -44,7 +44,7 @@ def read_until(master, marker=None):
 
 
 class TerminalCursor(unittest.TestCase):
-    def launch(self, host, before="", steps=(), **overrides):
+    def launch(self, host, before="", steps=(), *, columns=80, **overrides):
         with tempfile.TemporaryDirectory(prefix="jvide-cursor-") as directory:
             home = Path(directory)
             env = dict(PATH=os.environ["PATH"], HOME=directory, LANG="C.UTF-8",
@@ -62,7 +62,7 @@ class TerminalCursor(unittest.TestCase):
                 argv += ["+qa!"]
             master, slave = pty.openpty()
             try:
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
                 with subprocess.Popen(argv, env=env, cwd=home, stdin=slave, stdout=slave, stderr=slave) as vim:
                     os.close(slave)
                     slave = None

@@ -28,8 +28,7 @@ enddef
 # Keep the original source intact. A split made from a two-line quickfix
 # window would only be two lines tall, so split its editor instead.
 def OpenSplit(menu: dict<any>, idx: number, split: string): bool
-  var owner = menu.local ? get(getloclist(menu.win, {filewinid: 0}), 'filewinid', 0)
-    : win_getid(winnr('#'))
+  var owner = View.Editor(menu.local)
   if owner <= 0 || !empty(win_gettype(owner)) || !empty(getwinvar(owner, '&buftype'))
       || getwinvar(owner, '&previewwindow') || !win_gotoid(owner) || win_getid() != owner
       || !g:VimrcLocalProjectSource(false)
@@ -89,7 +88,7 @@ enddef
 def Start()
   var local = win_gettype() ==# 'loclist'
   var list = View.Current(local)
-  if empty(list) || &buftype !=# 'quickfix' || !g:VimrcLocalTerminal()
+  if empty(list) || empty(list.paths) || &buftype !=# 'quickfix' || !g:VimrcLocalTerminal()
     g:VimrcWarn('请在终端诊断列表中选择一行')
     return
   endif
@@ -99,16 +98,41 @@ enddef
 
 command! JVideDiagnosticPreview call Start()
 
+const SHELL_KEYS = ['<Cmd>JVideDiagnosticsShell<CR>', '<Cmd>JVideDiagnosticsShell!<CR>']
+
 # Vim can reuse one quickfix buffer across several history entries.
 # Only remove our own binding and respect both global and local mappings.
 def Configure(install: bool = true)
+  var local = win_gettype() ==# 'loclist'
+  var list = View.Current(local)
   var binding = maparg('P', 'n', false, true)
-  if !empty(View.Current(win_gettype() ==# 'loclist'))
+  if !empty(list) && !empty(list.paths)
     if install && empty(binding)
       nnoremap <silent> <buffer> P <Cmd>JVideDiagnosticPreview<CR>
     endif
   elseif get(binding, 'buffer', 0) && binding.rhs ==# '<Cmd>JVideDiagnosticPreview<CR>'
     nunmap <buffer> P
+  endif
+
+  var available = !empty(get(list, 'shell', {})) && exists('*g:JVideCanResumeDiagnostics')
+    && g:JVideCanResumeDiagnostics(local)
+  var shell = maparg('s', 'n', false, true)
+  if available
+    if install && empty(shell)
+      if local
+        nnoremap <silent> <buffer> s <Cmd>JVideDiagnosticsShell!<CR>
+      else
+        nnoremap <silent> <buffer> s <Cmd>JVideDiagnosticsShell<CR>
+      endif
+    endif
+  elseif get(shell, 'buffer', 0) && index(SHELL_KEYS, shell.rhs) >= 0
+    nunmap <buffer> s
+  endif
+enddef
+
+def Recheck()
+  if maparg('P', 'n') ==# '<Cmd>JVideDiagnosticPreview<CR>' || index(SHELL_KEYS, maparg('s', 'n')) >= 0
+    Configure(false)
   endif
 enddef
 
@@ -119,7 +143,7 @@ augroup jvide_terminal_preview
   autocmd WinNew * if leaving > 0 | call View.Inherit(leaving) | endif
   autocmd FileType qf call Configure()
   autocmd BufEnter * if &buftype ==# 'quickfix' | call Configure() | endif
+  autocmd User SimpleTerminalLocalHidden if &buftype ==# 'quickfix' | call Configure() | endif
   # setqflist(..., 'r') can change the tick after FileType was delivered.
-  autocmd SafeState * if &buftype ==# 'quickfix' && maparg('P', 'n') ==# '<Cmd>JVideDiagnosticPreview<CR>'
-         | call Configure(false) | endif
+  autocmd SafeState * if &buftype ==# 'quickfix' | call Recheck() | endif
 augroup END

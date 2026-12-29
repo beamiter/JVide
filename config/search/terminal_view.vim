@@ -7,6 +7,18 @@ export def Applies(context: any): bool
     && context.vimrc ==# 'terminal'
 enddef
 
+# Vim shares a context dictionary with callers. Snapshot the identity
+# separately so an in-place edit cannot redirect a live shell binding.
+export def Shell(ctx: any): dict<any>
+  if Applies(ctx) && type(get(ctx, 'session', '')) == v:t_number && ctx.session > 0
+      && type(get(ctx, 'channel', '')) == v:t_number && ctx.channel >= 0
+      && type(get(ctx, 'root', 0)) == v:t_string && !empty(ctx.root)
+      && type(get(ctx, 'cwd', 0)) == v:t_string && !empty(ctx.cwd)
+    return {vimrc: 'terminal', session: ctx.session, channel: ctx.channel, root: ctx.root, cwd: ctx.cwd}
+  endif
+  return {}
+enddef
+
 # Keep the resolved filenames from import time. :file and :bwipeout can
 # retarget a quickfix item without changing the list tick. Keep no log text
 # and never fetch all the results from a title or statusline callback.
@@ -38,13 +50,13 @@ export def Track(local: bool, owner: number, spec: dict<any>)
     endif
   endfor
   stack[info.id] = {id: info.id, tick: info.changedtick, marks: marks,
-    paths: paths, root: get(spec.context, 'root', '')}
+    paths: paths, root: get(spec.context, 'root', ''), shell: Shell(spec.context)}
   if local
     setwinvar(win, 'jvide_location_history', stack)
   endif
 enddef
 
-export def Current(local: bool): dict<any>
+def Record(local: bool, require_tick: bool): dict<any>
   var owner = local && win_gettype() ==# 'loclist'
     ? get(getloclist(0, {filewinid: 0}), 'filewinid', 0) : win_getid()
   var stack = local ? getwinvar(owner, 'jvide_location_history', {}) : quickfix
@@ -54,7 +66,28 @@ export def Current(local: bool): dict<any>
   var fields = {id: 0, changedtick: 0}
   var info = local ? getloclist(owner, fields) : getqflist(fields)
   var list = get(stack, get(info, 'id', 0), {})
-  return !empty(list) && list.tick == info.changedtick ? list : {}
+  return !empty(list) && (!require_tick || list.tick == info.changedtick) ? list : {}
+enddef
+
+export def Current(local: bool): dict<any>
+  return Record(local, true)
+enddef
+
+# An index-only edit changes the tick. Only refresh can use this origin:
+# it must still match the live context and will verify the rows afresh.
+export def RefreshShell(local: bool): dict<any>
+  return get(Record(local, false), 'shell', {})
+enddef
+
+# Closing a terminal popup can leave winnr('#') at zero. Keep the editor
+# that owned the quickfix action, without guessing another split.
+export def Editor(local: bool): number
+  if local
+    return get(getloclist(0, {filewinid: 0}), 'filewinid', 0)
+  endif
+  var previous = winnr('#')
+  var owner = previous > 0 ? win_getid(previous) : get(w:, 'jvide_quickfix_editor', 0)
+  return owner > 0 && win_id2win(owner) > 0 ? owner : 0
 enddef
 
 # :split and :tab split clone the window's entire location stack. Each

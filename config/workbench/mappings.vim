@@ -46,6 +46,10 @@ const TERMINAL_KEYS = [
   ['vQ', 'JVideDiagnostics!', 'terminal-locations'],
   ['vg', 'JVideDiagnosticsRefresh', 'refresh-terminal-quickfix'],
   ['vG', 'JVideDiagnosticsRefresh!', 'refresh-terminal-locations'],
+  ['vj', 'JVideDiagnosticsShell', 'resume-quickfix-shell'],
+  ['vJ', 'JVideDiagnosticsShell!', 'resume-locations-shell'],
+  ['vx', 'JVideDiagnosticsClear', 'clear-terminal-quickfix'],
+  ['vX', 'JVideDiagnosticsClear!', 'clear-terminal-locations'],
   ['vD', 'JVideDiagnostics +', 'clipboard-diagnostics'],
 ]
 const LOCAL_KEYS = [

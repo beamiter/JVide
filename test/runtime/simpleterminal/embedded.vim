@@ -23,6 +23,9 @@ function! LocalBuffers() abort
   return map(simpleterminal#HiddenLocals(), {_, row -> row.bufnr})
 endfunction
 let g:local_returns = 0
+let g:local_visits = 0
+autocmd User SimpleTerminalLocalShown let g:local_visits += 1
+autocmd User SimpleTerminalLocalShown throw 'broken visit observer'
 autocmd User SimpleTerminalLocalHidden let g:local_returns += 1
 autocmd User SimpleTerminalLocalHidden throw 'broken return observer'
 
@@ -34,15 +37,19 @@ try
   call mkdir(s:one, 'p')
   call mkdir(s:two, 'p')
   let s:first = simpleterminal#OpenLocal(s:one)
+  call assert_true(simpleterminal#VisibleLocal())
   call assert_equal([], LocalBuffers())
   call assert_equal('user-next', maparg('<F7>', 't'))
   tnoremap <buffer> <S-F7> previous-local
   SimpleTerminalHide
+  call assert_false(simpleterminal#VisibleLocal())
   SimpleTerminalAlias @first
   let s:second = simpleterminal#OpenLocal(s:two)
   call assert_equal({}, simpleterminal#LocalOutput('@first'), 'terminal popup is still open')
   SimpleTerminalHide
   let s:snapshot = simpleterminal#HiddenLocals()
+  call assert_equal([s:snapshot[1]], simpleterminal#HiddenLocals(s:first))
+  call assert_equal([], simpleterminal#HiddenLocals(-1))
   call assert_equal([s:second, s:first], LocalBuffers())
   call assert_equal([v:true, v:false], map(copy(s:snapshot), {_, row -> row.current}))
   call assert_equal(s:one .. '/', s:snapshot[1].cwd)
@@ -67,14 +74,17 @@ try
 
   " Ordinary local and remote jobs are independent of the embedded list.
   SimpleTerminalNew!
+  call assert_false(simpleterminal#VisibleLocal())
   SimpleTerminalHide
   SimpleTerminalAlias @plain
   let s:remote = simpleterminal#Run('')
+  call assert_false(simpleterminal#VisibleLocal())
   SimpleTerminalHide
   SimpleTerminalAlias @remote
   let s:all = simpleterminal#State().sessions
   call assert_equal(4, len(s:all))
   call assert_equal(2, g:local_returns, 'only embedded shells announce a local return')
+  call assert_equal(2, g:local_visits, 'only embedded shells announce a local visit')
   call assert_true(s:all[-1].remote)
   call assert_equal(0, simpleterminal#HiddenLocal())
   call assert_equal({}, simpleterminal#LocalOutput())

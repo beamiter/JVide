@@ -151,11 +151,30 @@ jvide --diagnostics build.log
 再次读取同一会话，若报错列表未变，会保留当前选中项和列表历史。
 要读取同名日志文件，用 =:JVideDiagnostics ./@build=。
 
+想回到产生这批报错的终端，在诊断列表里按 =s= 。即使后来打开了别的终端，
+也能接着输入原来没打完的命令。按 =F8= 回到列表中的同一行。已有的 =s= 映射优先。
+从源码窗口也能直接操作，按小写键处理 quickfix，大写键只处理当前窗口的位置列表。
+
+| 从源码窗口操作 | quickfix | 窗口位置列表 |
+|-
+| 回到原进程，保留输入 | =Space vj= | =Space vJ= |
+| 重新读取原进程的输出 | =Space vg= | =Space vG= |
+| 清除这批报错，关闭对应列表 | =Space vx= | =Space vX= |
+| 查看列表历史 | =Space qh= | =Space qH= |
+
+也可用 =:JVideDiagnosticsShell[!]= 回到原进程。若进程已退出、项目已切换或
+列表被替换，JVide 不会打开同名的新会话。回到原进程后，=F8= 也会切换到这个终端。
+
 如果测试一直在后台运行，从源码窗口按 =Space vg= 刷新 quickfix，按 =Space vG=
 刷新窗口位置列表，也可执行 =:JVideDiagnosticsRefresh= 或 =:JVideDiagnosticsRefresh!= 。
 刷新会读取最初导入的隐藏进程，即使它改了别名或你后来又隐藏了别的终端。
 刷新不切换 F8 的目标，也不会重新执行命令。报错行号变化时，优先跟随同一文件中
 消息相同的报错。原进程已退出、项目已切换或没有有效位置时，保留原列表。
+
+确认构建通过后，按 =Space vx= 或 =Space vX= ，也可执行 =:JVideDiagnosticsClear[!]= 。
+只清除同一项目中导入的终端诊断，普通搜索结果不受影响。原列表可在历史里找回。
+清除后还能回到原进程或重新读取输出。终端滚动历史没有清空，刷新时还在其中的
+旧报错可能会再次出现。
 
 位置列表用 =:lfirst=、=]l= 和 =[l= 跳转。导入只读取这次指定的来源，不向
 shell 发送文本。支持 =文件:行[:列]=、GCC 和 Clang 彩色报错、Rust 的 =-->=
@@ -1893,6 +1912,10 @@ jvide src/cart.py:14:5
    要隐藏 =[*]= 或 =[RO]=，可在 =~/.vimrc.before= 中分别设置
    ~let g:jvide_terminal_title_others = 0~ 或 ~let g:jvide_terminal_title_readonly = 0~。
    标题还会检查符号链接指向的路径，受保护的目标只显示 JVide。
+   从 =Space vT s= 打开的内嵌终端显示 =JVide [SH]= ，有可公开显示的本地文件
+   尚未保存时显示 =JVide [SH*]= 。标题不含目录、命令、别名或进程号。
+   按 =F8= 隐藏后恢复原窗口标题。~let g:jvide_terminal_title_shell = 0~
+   隐藏这两种标记，~let g:jvide_terminal_title_others = 0~ 也会隐藏星号。
    退出 Vim 后恢复原 shell 标题，宿主的手动命名和隐私设置仍优先。
 2. 在源码里按 =Space vt=，在同一宿主新开一个项目根目录的 shell 窗口。
    用 =:JVideTerminal! frost= 可改在 Frost 打开当前文件所在目录。

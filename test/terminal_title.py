@@ -32,6 +32,70 @@ def profile(host):
 class TerminalTitle(unittest.TestCase):
     launch = tty.TerminalCursor.launch
 
+    def test_embedded_shell_never_exposes_its_title_or_alias(self):
+        before = """let g:simpleterminal_shell = '/bin/sh'
+let g:simplecc_prompt_install = 0
+call writefile(['source'], 'main.txt')
+call writefile(['main.txt:1:1: error: private'], 'build.log')
+"""
+        clean, dirty = title("main.txt"), title("main.txt", modified=True)
+        error = title("main.txt", issue="E")
+        shell, changed = title(issue="SH"), title(issue="SH*")
+        f8 = b"\x1b[19~"
+        steps = [(b"", title()), (b":edit main.txt\r", clean),
+                 (b":JVideDiagnostics build.log\r", error), (b" vTs", shell),
+                 (b"printf '\\033]2;private\\007'; echo one-'done'\r", b"one-done"),
+                 (f8, error), (b":SimpleTerminalAlias @private\rA!\x1b", dirty),
+                 (f8, changed), (b"exit 0\r", dirty), (b"u", error),
+                 (b" vx", clean), (b":colder\r", error)]
+        for host in ("anvil", "forge", "ember", "frost", "aether-kitty"):
+            with self.subTest(host=host):
+                _, _, output = self.launch(host, before, steps, VIMRC_SKIP_PLUGINS="0", **profile(host))
+                self.assertEqual(TITLE_EVENTS.findall(output), [
+                    SAVE, SAVE, title(), clean, error, shell, error, dirty, changed, dirty, error, clean,
+                    error, RESTORE, RESTORE,
+                ])
+
+    def test_shell_marker_respects_private_edits_and_preferences(self):
+        before = "let g:simpleterminal_shell = '/bin/sh'"
+        shell, clean = title(issue="SH"), title("notes.txt")
+        steps = [(b"", title()), (b":edit .env\rAsecret\x1b:hide edit notes.txt\r", clean),
+                 (b" vTs", shell), (b"\x1b[19~", clean),
+                 (b":let g:jvide_terminal_title_shell = 0\r\x1b[19~", title()),
+                 (b"echo still-'here'\r", b"still-here"), (b"exit 0\r", clean)]
+        _, _, output = self.launch("forge", before, steps, VIMRC_SKIP_PLUGINS="0", **profile("forge"))
+        self.assertEqual(TITLE_EVENTS.findall(output), [
+            SAVE, SAVE, title(), clean, shell, clean, title(), clean, RESTORE, RESTORE,
+        ])
+
+    def test_cleared_diagnostics_can_reopen_the_same_shell_and_refresh(self):
+        before = """let g:simpleterminal_shell = '/bin/sh'
+call writefile(['source'], 'main.txt')
+function! Actions() abort
+  let ids = ['simple_host_clear', 'simple_host_clear_locations',
+        \\ 'simple_host_origin', 'simple_host_origin_locations']
+  call echoraw('[actions:' .. join(VimrcWorkbenchCapabilities(ids), ',') .. ']')
+endfunction
+"""
+        clean, error = title("main.txt"), title("main.txt", issue="E")
+        f8, shell = b"\x1b[19~", title(issue="SH")
+        for clear, origin, refresh, suffix in [(b" vx", b" vj", b" vg", b""),
+                                               (b" vX", b" vJ", b" vG", b"_locations")]:
+            with self.subTest(clear=clear):
+                action = b"simple_host_origin" + suffix
+                steps = [(b"", title()), (b":edit main.txt\r", clean), (b" vTs", shell),
+                         (b"pid=$$; printf '\\nmain.txt:1: error\\n'; echo build-'one'\r", b"build-one"),
+                         (f8, clean), (b" vQ" if suffix else b" vq", error),
+                         (b":call Actions()\r", b"[actions:simple_host_clear" + suffix + b"," + action + b"]"),
+                         (clear, clean), (b":call Actions()\r", b"[actions:" + action + b"]"),
+                         (clear + origin, shell),
+                         (b'test "$pid" = "$$" && echo same-\'process\'\r', b"same-process"),
+                         (f8, clean), (refresh, error), (origin, shell), (b"exit 0\r", error)]
+                # The confirmation must not block the next action with a
+                # hit-enter prompt on a narrow terminal.
+                self.launch("frost", before, steps, columns=32 if suffix else 48,
+                            VIMRC_SKIP_PLUGINS="0", **profile("frost"))
+
     def test_terminal_diagnostics_follow_the_file_current_lists_and_privacy(self):
         before = r"""
 call writefile(['text'], 'main.py')

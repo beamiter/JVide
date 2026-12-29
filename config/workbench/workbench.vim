@@ -255,6 +255,10 @@ def InScope(entry: dict<string>, cache: dict<any>): bool
     return g:VimrcCanResumeTerminal() && exists(':SimpleCopyPaste') == 2
   elseif scope ==# 'host-refresh' || scope ==# 'host-refresh-locations'
     return exists('*g:JVideCanRefreshDiagnostics') && g:JVideCanRefreshDiagnostics(scope ==# 'host-refresh-locations')
+  elseif scope ==# 'host-origin' || scope ==# 'host-origin-locations'
+    return exists('*g:JVideCanResumeDiagnostics') && g:JVideCanResumeDiagnostics(scope ==# 'host-origin-locations')
+  elseif scope ==# 'host-clear' || scope ==# 'host-clear-locations'
+    return exists('*g:JVideCanClearDiagnostics') && g:JVideCanClearDiagnostics(scope ==# 'host-clear-locations')
   elseif scope ==# 'build-log'
     return exists('*g:JVideHasBuildLog') && g:JVideHasBuildLog()
   elseif scope ==# 'host-sessions'
@@ -672,8 +676,8 @@ def ForgetWindow(window: string)
   endif
 enddef
 
-def g:VimrcCachedRoot(): string
-  return get(get(roots, string(win_getid()), {}), 'project', '')
+def g:VimrcCachedRoot(window: number = 0): string
+  return get(get(roots, string(window > 0 ? window : win_getid()), {}), 'project', '')
 enddef
 
 def g:VimrcWorkbenchGit(): dict<any>
@@ -1159,11 +1163,17 @@ def EditorReport(native: bool): list<string>
         if exists(':JVideDiagnosticsRefresh') == 2
           add(rows, 'Refresh from original shell: Space vg (quickfix) / vG (location list)  ·  :JVideDiagnosticsRefresh[!]')
         endif
+        if exists(':JVideDiagnosticsShell') == 2
+          add(rows, 'Return to original shell: s in list or Space vj / vJ  ·  :JVideDiagnosticsShell[!]')
+        endif
       endif
       if exists(':SimpleCopyPaste') == 2
         add(rows, 'Clipboard errors: Space vD  ·  :JVideDiagnostics +')
       endif
       add(rows, 'Other sources: :JVideDiagnostics @ (unnamed register)  ·  :JVideDiagnostics build.log')
+      if exists(':JVideDiagnosticsClear') == 2
+        add(rows, 'Clear imported results: Space vx (quickfix) / vX (location list)  ·  :JVideDiagnosticsClear[!]')
+      endif
     endif
     return rows
   endif

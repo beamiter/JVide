@@ -19,7 +19,9 @@ $SIMPLECC_DEBUG	simplecc.txt	/*$SIMPLECC_DEBUG*
 :JVideDebug	jvide.txt	/*:JVideDebug*
 :JVideDiagnosticPreview	jvide.txt	/*:JVideDiagnosticPreview*
 :JVideDiagnostics	jvide.txt	/*:JVideDiagnostics*
+:JVideDiagnosticsClear	jvide.txt	/*:JVideDiagnosticsClear*
 :JVideDiagnosticsRefresh	jvide.txt	/*:JVideDiagnosticsRefresh*
+:JVideDiagnosticsShell	jvide.txt	/*:JVideDiagnosticsShell*
 :JVideFile	jvide.txt	/*:JVideFile*
 :JVideFollowTheme	jvide.txt	/*:JVideFollowTheme*
 :JVideHealth	jvide.txt	/*:JVideHealth*
@@ -580,6 +582,7 @@ g:jvide_terminal_title	jvide.txt	/*g:jvide_terminal_title*
 g:jvide_terminal_title_diagnostics	jvide.txt	/*g:jvide_terminal_title_diagnostics*
 g:jvide_terminal_title_others	jvide.txt	/*g:jvide_terminal_title_others*
 g:jvide_terminal_title_readonly	jvide.txt	/*g:jvide_terminal_title_readonly*
+g:jvide_terminal_title_shell	jvide.txt	/*g:jvide_terminal_title_shell*
 g:jvide_terminal_views	simpleline.txt	/*g:jvide_terminal_views*
 g:simplecc_auto_complete	simplecc.txt	/*g:simplecc_auto_complete*
 g:simplecc_auto_install	simplecc.txt	/*g:simplecc_auto_install*

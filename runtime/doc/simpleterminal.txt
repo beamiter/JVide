@@ -312,19 +312,27 @@ simpleterminal#OpenLocal({directory}): number
                 its terminal buffer number or -1 on failure. Used by the
                 |:JVideTerminals| picker. Does not send text to a shell or
                 change Vim's working directory.
+simpleterminal#VisibleLocal(): bool
+                True while the plugin's local OpenLocal popup is visible.
+                User SimpleTerminalLocalShown and SimpleTerminalLocalHidden
+                announce opening and hiding an embedded shell. Ordinary
+                terminal jobs and remote sessions do not send these events.
 simpleterminal#HiddenLocal(): number
                 Return the current hidden OpenLocal shell's buffer number
                 or zero. Safe to query while drawing the buffer bar.
-simpleterminal#HiddenLocals(): list<dict<any>>
+simpleterminal#HiddenLocals([{buf}]): list<dict<any>>
                 Return snapshots in most recently visited order, or an
                 empty list while a terminal popup is open. Each row holds
                 bufnr, visit (a serial), cwd (absolute launch directory),
-                alias and current (bool). Safe during buffer bar redraw.
-simpleterminal#ResumeLocal({buf} [, {visit}]): bool
+                alias and current (bool). With a nonzero buffer number,
+                return only its row or an empty list. Safe during redraw.
+simpleterminal#ResumeLocal({buf} [, {visit} [, {panel}]]): bool
                 Restore the current hidden shell. With a visit serial from
                 HiddenLocals(), select that exact hidden session, even if
                 another shell is current. Return false on a stale selection,
                 a busy popup or an unsuitable source window.
+                The panel flag is for |:JVideDiagnosticsShell|. It requires
+                a matching visit and a verified terminal diagnostics list.
 simpleterminal#PickLocal([query]): bool
                 Open |:SimpleTerminalLocal|. Return false if unavailable.
 simpleterminal#Run({command}): number

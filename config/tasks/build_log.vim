@@ -73,6 +73,11 @@ def g:JVideDiagnosticsStatus(win: number, width: number): string
       if maparg('P', 'n') ==# '<Cmd>JVideDiagnosticPreview<CR>' && !empty(TerminalView.Current(local))
         add(hints, 'P 预览')
       endif
+      if has_key(info.context, 'session') && exists('*g:JVideCanResumeDiagnostics')
+          && maparg('s', 'n') ==# '<Cmd>JVideDiagnosticsShell' .. (local ? '!' : '') .. '<CR>'
+          && g:JVideCanResumeDiagnostics(local)
+        add(hints, 's 原终端')
+      endif
       add(hints, 'q 关闭')
     elseif (!local || get(info, 'filewinid', 0) == win_getid())
         && empty(win_gettype()) && g:VimrcLocalSource(false)
@@ -83,8 +88,15 @@ def g:JVideDiagnosticsStatus(win: number, width: number): string
       add(hints, local ? '[l ]l 跳转' : '[q ]q 跳转')
       if has_key(info.context, 'session') && exists('*g:JVideCanRefreshDiagnostics')
           && g:JVideCanRefreshDiagnostics(local)
-          && maparg(local ? ' vG' : ' vg', 'n') ==# '<Cmd>JVideDiagnosticsRefresh' .. (local ? '!' : '') .. '<CR>'
-        add(hints, local ? 'Space vG 刷新' : 'Space vg 刷新')
+        if maparg(local ? ' vG' : ' vg', 'n') ==# '<Cmd>JVideDiagnosticsRefresh' .. (local ? '!' : '') .. '<CR>'
+          add(hints, local ? 'Space vG 刷新' : 'Space vg 刷新')
+        endif
+        # Refresh can rebuild tracking after an external index change.
+        # Returning to a shell requires the unmodified list right now.
+        if !empty(TerminalView.Current(local))
+            && maparg(local ? ' vJ' : ' vj', 'n') ==# '<Cmd>JVideDiagnosticsShell' .. (local ? '!' : '') .. '<CR>'
+          add(hints, local ? 'Space vJ 原终端' : 'Space vj 原终端')
+        endif
       endif
     endif
   else
