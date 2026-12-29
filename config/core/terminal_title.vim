@@ -147,7 +147,7 @@ enddef
 def Marker(): string
   var edit = &modified ? '+' : ShowOtherChanges() ? '*' : ''
   var offered = $JTERM_JVIDE_TUI ==# 'title-v1'
-  if empty(edit) && (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered)
+  if empty(edit) && (&readonly || !&modifiable) && get(g:, 'jvide_terminal_title_readonly', offered || get(g:, 'jvide_terminal_view', false))
     return ' [RO]'
   endif
   # Editing a file does not clear its imported results. Keep the severity

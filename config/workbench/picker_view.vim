@@ -557,6 +557,15 @@ def MenuButton(view: dict<any>, id: number): string
   if x < 0 || x >= pos.width + pos.scrollbar || y < 0 || y >= pos.height
     return 'outside'
   endif
+  # Optional row controls share the same press/release guard as the title.
+  # Use the popup buffer line so scrolling cannot retarget a pending click.
+  if mouse.winid == id && mouse.line > 0 && has_key(view, 'row_buttons')
+    var bounds = get(view.row_buttons, mouse.line, [])
+    var cell = mouse.screencol - pos.core_col
+    if !empty(bounds) && cell >= bounds[0] && cell < bounds[1] && cell < pos.core_width
+      return 'row:' .. mouse.line
+    endif
+  endif
   if y == 0 && popup_locate(mouse.screenrow, mouse.screencol) == id
     if !empty(view.field) && x >= view.field.start
       var at = get(view.field.hits, x - view.field.start, -1)
@@ -631,6 +640,14 @@ const HISTORY_GUIDE = ['Ctrl-R/Y 翻历史', 'Ctrl-↑↓ 同上']
 export def GuideKey(menu: dict<any>, id: number, key: string, rows: list<string>): bool
   var action = MenuGesture(menu, id, key)
   if action ==# 'held'
+    return true
+  elseif action =~# '^row:\d\+$' && has_key(menu, 'RowAction') && !has_key(menu, 'guide')
+    var mouse = getmousepos()
+    if menu.pressed_cell != [mouse.screenrow, mouse.screencol]
+      return true
+    endif
+    menu.RowAction(menu, id, str2nr(action[4 :]))
+    title_click = true
     return true
   elseif !empty(action) && has_key(menu, 'Activate') && has_key(menu.buttons, action)
       && index(['Esc', 'F1'], action) < 0 && !has_key(menu, 'guide')

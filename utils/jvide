@@ -61,6 +61,7 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
     jvide --git-changes --base origin/master --merge-base
     jvide --git-changes --path src --path 'tests/case[1].py'
     jvide --host anvil --terminal .
+    jvide --host forge --view --at 42:8 -- src/app.py
     jvide --host frost .
     jvide --host forge --workspace .
     jvide --here README.org
@@ -70,7 +71,8 @@ r"""Open JVide in Vim, a dedicated workbench or a plain terminal window.
 Positions use one-based lines and Vim UTF-8 byte columns. An existing
 literal filename wins, including one ending in a colon and digits.
 In an interactive shell started with --terminal, jvide stays in the
-current terminal by default. Pass multiple files to visit their locations
+current terminal by default. Use --view for a read-only copy of one
+file on disk in a new terminal window. Pass multiple files to visit their locations
 with :next and :previous. Use --host or JVIDE_HOST to pick a window.
 File lists use the same locations relative to the current directory.
 Empty records are skipped. Spaces and duplicate paths are preserved.
@@ -1980,6 +1982,30 @@ def open_diagnostics(source, env):
         os.execve(vim, argv, env)
 
 
+def view_in_terminal(program, path, at, env):
+    """Read disk in a separate PTY. Never type into a shell or share swap state."""
+    if not path.is_file() or not os.access(path, os.R_OK):
+        raise ValueError("--view needs one readable regular file")
+    vim = shutil.which("vim")
+    if not vim:
+        raise ValueError("Install Vim 9.1 or newer")
+    directory = os.getcwd()
+    name = str(path.absolute())
+    # A leading tilde below cwd can otherwise be expanded by netrw.
+    prefix = os.path.join(directory, "")
+    if name.startswith(prefix + "~"):
+        name = "./" + name[len(prefix):]
+    # Keep --no-restore first so older Ember/Frost builds reject the new
+    # arguments instead of silently opening their default workspace.
+    args = [program, "--no-restore", "--working-directory", directory, "--execute",
+            os.path.abspath(vim), "-N", "-u", str(VIMRC), "-R", "-n", "-i", "NONE",
+            "--cmd", "let g:jvide_terminal_view = 1",
+            "+setlocal readonly nomodifiable noswapfile"]
+    if at:
+        args.extend([f"+call cursor({at[0]}, {at[1]})", "+normal! zvzz"])
+    os.execve(program, [*args, "--", name], env)
+
+
 def in_place(files, layout, env, *, search=False, counts=None):
     vim = shutil.which("vim")
     if not vim:
@@ -2064,7 +2090,7 @@ LSP_PROBE_SERVERS = (
     "yaml-language-server", "taplo", "zls",
 )
 COMPLETION_FLAGS = (
-    "-H", "--host", "--here", "--tui", "--terminal", "--workspace",
+    "-H", "--host", "--here", "--tui", "--terminal", "--view", "--workspace",
     "--vsplit", "--split", "--tabs", "--literal", "--at",
     "--session", "--last-session",
     "--diagnostics", "--files-from", "--locations-from", "--review-from", "--rg-json", "--grep", "--git-changes",
@@ -2235,6 +2261,7 @@ def doctor(host, mode, as_json=False):
         "tui": "--tui · Vim in this terminal, automatic GUI off",
         "here": "--here · Vim on PATH, following shell routing",
         "terminal": f"--terminal · {host} shell window",
+        "view": f"--view · {host} read-only terminal window",
         "workspace": f"--workspace · {host} workspace",
         "ide": f"--host {host} · dedicated editor window",
     }[mode])
@@ -2268,6 +2295,8 @@ def main():
                         help="force terminal Vim here, disabling automatic GUI entry")
     target.add_argument("--terminal", dest="mode", action="store_const", const="terminal",
                         help="open a fresh plain shell window in a directory")
+    target.add_argument("--view", dest="mode", action="store_const", const="view",
+                        help="view one existing file read-only in a new terminal window")
     target.add_argument("--workspace", dest="mode", action="store_const", const="workspace",
                         help="open a terminal workspace in a directory")
     layout = opening.add_mutually_exclusive_group()
@@ -2276,7 +2305,7 @@ def main():
         layout.add_argument("--" + name, dest="layout", action="store_const", const=flag,
                             help=f"open two or more files {where} in this terminal (implies --tui)")
     opening.add_argument("--literal", action="store_true", help="treat a location suffix as part of the filename")
-    opening.add_argument("--at", metavar="LINE:BYTE", help="open one existing literal file at this position (implies --tui)")
+    opening.add_argument("--at", metavar="LINE:BYTE", help="open one existing literal file at this position (implies --tui unless using --view)")
     session_grp = opening.add_mutually_exclusive_group()
     session_grp.add_argument("--session", metavar="NAME",
                              help="restore a saved JVide session from XDG_STATE_HOME/vim/session (implies --tui)")
@@ -2619,9 +2648,10 @@ def main():
     elif not args.paths:
         args.paths = ["."]
     if args.at is not None:
-        if args.mode not in (None, "tui") or args.host or args.layout or args.doctor or args.setup_debug or len(args.paths) != 1:
-            parser.error("--at expects a single file in this terminal")
-        args.mode = "tui"
+        if ((args.mode != "view" and (args.mode not in (None, "tui") or args.host))
+                or args.layout or args.doctor or args.setup_debug or len(args.paths) != 1):
+            parser.error("--at expects one file in this terminal or with --view")
+        args.mode = args.mode or "tui"
         args.literal = True
     if args.layout:
         if args.mode not in (None, "tui") or args.host:
@@ -2668,11 +2698,12 @@ def main():
             line, _, column = args.at.partition(":")
             if not path.is_file():
                 raise ValueError("--at needs an existing file")
-            files = [(path, (position(line), position(column)))]
+            at = (position(line), position(column))
+            files = [(path, at)]
         if mode in ("terminal", "workspace") and not path.is_dir():
             raise ValueError(f"--{mode} needs an existing directory")
         env.pop("JVIDE_OPEN_AT", None)
-        if mode in ("tui", "terminal"):
+        if mode in ("tui", "terminal", "view"):
             terminal_environment(env)
         if mode in ("here", "tui"):
             if stdin_count or (args.grep is not None and sys.stdout.isatty()):
@@ -2686,6 +2717,8 @@ def main():
         program, source = binary(host)
         if not program:
             raise ValueError(f"Could not find {host}. Run {ROOT}/utils/terminal-dev.py {host} bundle")
+        if mode == "view":
+            view_in_terminal(program, path, at, env)
         if mode == "terminal":
             os.execve(program, [program, "--terminal", "--", str(path.absolute())], env)
         env["JTERM_VIM9_VIMRC"] = str(VIMRC)

@@ -35,6 +35,141 @@ class Picker(unittest.TestCase):
     resize = terminal_navigation.Navigation.resize
     click_title = terminal_navigation.Navigation.click_title
 
+    @staticmethod
+    def row_control(menu, row, offset=3):
+        pos = menu["pos"]
+        x = pos["core_col"] + pos["core_width"] - offset
+        y = pos["core_line"] + row - pos["firstline"]
+        return f"\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"
+
+    def test_view_in_another_host_preserves_the_draft_and_uses_the_clicked_row(self):
+        home = self.state.parent
+        folder = home / "项目" / "src"
+        folder.mkdir(parents=True)
+        (folder.parent / "Cargo.toml").touch()
+        file = folder / "-收银 # | ' $(touch BAD):1.py"
+        file.write_text("one\n中文 x\n")
+        for host in HOSTS:
+            (home / host).write_text(PROBE)
+            (home / host).chmod(0o700)
+        log = home / "handoff"
+        self.send(f":let $LOG = $HOME .. '/handoff'\r:let $PATH = $HOME .. ':' .. $PATH\r"
+                  f":execute 'edit ' .. fnameescape(\"项目/src/{file.name}\")\r"
+                  ":call setline(2, '中文 draft')\r:call cursor(2, 4)\r:JVideTerminals!\r")
+        menu = self.wait(lambda s: s.get("at") == 2 and "[查看磁盘]" in s["rows"][0])
+        self.assertEqual(menu["source"][:2], [2, 4])
+        self.assertTrue(menu["source"][-1])
+        for row in menu["rows"]:
+            self.assertTrue(row.endswith("[查看磁盘]"))
+        # A gesture across rows must not launch either destination.
+        self.send(self.row_control(menu, 1).split("M")[0] + "M" + self.row_control(menu, 3).split("M")[1])
+        self.wait(lambda s: s["mouse"][1] == menu["pos"]["core_line"] + 2)
+        self.assertFalse(log.exists())
+        self.assertEqual(menu["source"], self.wait(lambda s: "kind" in s)["source"])
+        self.send(self.row_control(menu, 5) * 2)
+        back = self.wait(lambda s: "kind" not in s and log.exists() and log.stat().st_size)
+        self.assertEqual(back["source"], menu["source"])
+        argv, env = json.loads(log.read_text())
+        self.assertEqual(argv[:5], [str(home / "aether"), "--no-restore", "--working-directory",
+                                    str(folder), "--execute"])
+        self.assertEqual(argv[-4:], ["+call cursor(2, 4)", "+normal! zvzz", "--", str(file)])
+        self.assertIn("-R", argv)
+        self.assertIn("-n", argv)
+        self.assertEqual(env["JTERM_VIM9_AUTO_GUI"], "0")
+        self.assertEqual(file.read_text(), "one\n中文 x\n")
+        self.assertFalse((folder / "BAD").exists())
+
+    def test_view_button_stays_aligned_on_local_builds_and_respects_mappings(self):
+        host = self.state.parent / "target/terminals/aether/current/aether"
+        host.parent.mkdir(parents=True)
+        host.write_text(PROBE)
+        host.chmod(0o700)
+        self.resize(17, 31)
+        self.send(":let g:jvide_root = $HOME\r:JVideTerminals\r")
+        menu = self.wait(lambda s: s.get("at") == 2 and s["screen"][1] == 31)
+        line = menu["rows"][-1]
+        self.assertTrue(line.endswith("[查看]"))
+        self.assertIn("本地构建", line)
+        self.assertEqual(len(line) + len("本地构建查看"), menu["pos"]["core_width"])
+        for key in ("LeftMouse", "LeftRelease", "LeftDrag"):
+            self.send(f"\x1b:nnoremap <buffer> <{key}> <Nop>\r:JVideTerminals\r")
+            self.wait(lambda s: s.get("at") == 2 and "[查看]" not in s["rows"][-1])
+            self.send(f"\x1b:nunmap <buffer> <{key}>\r:JVideTerminals\r")
+            self.wait(lambda s: s.get("at") == 2 and "[查看]" in s["rows"][-1])
+
+    def test_view_rechecks_sensitive_and_changed_links(self):
+        home = self.state.parent
+        (home / "forge").write_text(PROBE)
+        (home / "forge").chmod(0o700)
+        (home / ".env").write_text("private\n")
+        link = home / "current.txt"
+        (home / "public.txt").write_text("public\n")
+        link.symlink_to("public.txt")
+        log = home / "opened"
+        self.resize(16, 32)
+        self.send(":let $LOG = $HOME .. '/opened'\r:let $PATH = $HOME .. ':' .. $PATH\r"
+                  ":edit current.txt\r:JVideTerminals\r")
+        menu = self.wait(lambda s: "[查看]" in s.get("rows", ["", ""])[1])
+        link.unlink()
+        link.symlink_to(".env")
+        self.send(self.row_control(menu, 2))
+        self.wait(lambda s: "kind" not in s)
+        self.send(":JVideTerminals\r")
+        hidden = self.wait(lambda s: s.get("at") == 2)
+        self.assertNotIn("查看", "".join(hidden["rows"]))
+        self.assertFalse(log.exists())
+
+    def test_real_viewer_exits_by_mouse_only_while_it_is_a_clean_single_file(self):
+        home = self.state.parent
+        # Substitute only the host's PTY allocation. Exec the exact Vim argv
+        # from the launcher on a second PTY with the original editor still open.
+        program = home / "forge"
+        program.write_text('#!/bin/sh\nset -eu\ncd "$3"\nshift 4\nexec "$@"\n')
+        program.chmod(0o700)
+        (home / ".vimrc.before").write_text("set t_u7= t_RV= t_RF= t_RB= mousetime=0\n")
+        (home / ".vimrc.local").write_text(r"""
+function! InspectView() abort
+  redraw!
+  let cells = map(range(1, &columns), {_, c -> screenstring(1, c)})
+  let status = join(map(range(1, &columns), {_, c -> screenstring(&lines - 1, c)}), '')
+  call writefile([json_encode([cells, status, &readonly, &modifiable, &swapfile, line('.'), col('.'), v:errmsg])], $HOME .. '/view')
+  call echoraw('[inspected]')
+endfunction
+""")
+        env = dict(HOME=str(home), PATH=os.pathsep.join([str(home), str(Path(VIM).parent), os.environ["PATH"]]),
+                   TERM="xterm-256color", TERM_PROGRAM="forge", LANG="C.UTF-8",
+                   VIMRC_SKIP_PLUGINS="0", VIMRC_SKIP_UPDATE_CHECK="1")
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 22, 80, 0, 0))
+            proc = subprocess.Popen([ROOT / "utils/jvide", "--host", "forge", "--view", "--at", "3:4", "--", "text"],
+                                    stdin=slave, stdout=slave, stderr=slave, cwd=home, env=env)
+        finally:
+            os.close(slave)
+        self.addCleanup(proc.wait, 5)
+        self.addCleanup(proc.kill)
+        read_until(master, b"JVide [RO]")
+
+        def inspect(keys=b""):
+            os.write(master, keys + b":call InspectView()\r")
+            read_until(master, b"[inspected]")
+            return json.loads((home / "view").read_text())
+
+        cells, status, *state = inspect()
+        self.assertEqual(state, [1, 0, 0, 3, 4, ""])
+        self.assertIn("[RO]", status)
+        self.assertNotIn("[-]", status)
+        self.assertIn("[退出查看]", "".join(cells))
+        self.assertNotIn("退出查看", "".join(inspect(b":split\r")[0]))
+        self.assertNotIn("退出查看", "".join(inspect(b":close\r:setlocal modifiable\r")[0]))
+        restored = inspect(b":setlocal nomodifiable\r")[0]
+        x = restored.index("退") + 2
+        os.write(master, f"\x1b[<0;{x};1M\x1b[<0;{x};1m".encode())
+        read_until(master)
+        self.assertEqual(proc.wait(5), 0)
+        self.assertIsNone(self.vim.poll())
+
     def test_narrow_toolbar_keeps_the_directory_host_and_hidden_shell(self):
         project = self.state.parent / "[新窗]"
         folder = project / "src"

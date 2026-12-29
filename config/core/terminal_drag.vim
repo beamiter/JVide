@@ -7,6 +7,7 @@ var timer = -1
 var drag_command = false
 var bar_press: list<number> = []
 var last_tool_col = 0
+var dismissed_cell: list<number> = []
 const SID = str2nr(matchstr(expand('<SID>'), '\d\+'))
 
 def Stop()
@@ -70,6 +71,13 @@ def g:VimrcDiagnosticClicks(): bool
     && get(g:, 'simpleline_clickable', true) && g:VimrcLocalTerminal() && OwnsRelease()
 enddef
 
+# The first release can dismiss a popup, exposing the source under the
+# pointer. Only Vim's repeated click at that cell belongs to the same gesture.
+def g:VimrcDismissedCell()
+  var point = getmousepos()
+  dismissed_cell = [win_getid(), bufnr(), point.screenrow, point.screencol]
+enddef
+
 def TerminalPress()
   if v:char !=# "\<LeftMouse>" || !get(v:event, 'typed', false)
       || mode(1) !=# 'n'
@@ -79,6 +87,7 @@ def TerminalPress()
   var mods = getcharmod()
   if mods == 0
     last_tool_col = 0
+    dismissed_cell = []
   else
     # Only consider repeated left clicks without other modifiers.
     if index([32, 64, 96], mods) < 0
@@ -90,6 +99,11 @@ def TerminalPress()
         return
       endif
     endfor
+    if !empty(dismissed_cell) && empty(popup_list()) && OwnsRelease()
+        && dismissed_cell == [win_getid(), bufnr(), point.screenrow, point.screencol]
+      v:char = "\<Ignore>"
+      return
+    endif
   endif
   if point.screenrow == 1 && exists('*simpleline#TerminalToolHit')
     var tool = simpleline#TerminalToolHit()

@@ -41,7 +41,10 @@ if exists('+guicursor') && get(g:, 'jvide_mode_cursor', true)
   endif
 endif
 
-if plain_tty && get(g:, 'jvide_terminal_title', $JTERM_JVIDE_TUI ==# 'title-v1')
+# The dedicated viewer owns its PTY. A command launch intentionally has
+# no interactive-shell capability, so opt in only for this Vim process.
+var viewer = get(g:, 'jvide_terminal_view', false)
+if plain_tty && get(g:, 'jvide_terminal_title', viewer || $JTERM_JVIDE_TUI ==# 'title-v1')
     && has('unix') && exists('*echoraw') && exists('+t_ST')
     && (&term ==# 'jterm-256color' || &term =~# '^xterm\%(-.*\)\?$')
   execute 'source ' .. fnameescape(g:jvide_root .. '/config/core/terminal_title.vim')

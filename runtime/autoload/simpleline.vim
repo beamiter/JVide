@@ -1644,6 +1644,10 @@ def TerminalStatusline(compact: bool): string
     var flags = (&modified ? '+' : '') .. (&readonly || !&modifiable ? 'RO' : '')
     filename ..= '%#SimpleLineDiagWarn#' .. flags
     room -= len(flags)
+  elseif &readonly && !&modifiable && !&modified
+    # A read-only viewer needs one clear signal, not two flags for it.
+    filename ..= '%#SimpleLineDiagWarn# [RO] '
+    room -= 6
   else
     filename ..= '%#SimpleLineDiagWarn#%( %m%r%) '
     room -= (&modified || !&modifiable ? 4 : 0) + (&readonly ? 5 : 0)
@@ -2412,9 +2416,10 @@ def ComputeVisible(
     buf_keys: dict<string>,
     pick_mode: bool = false,
     index_capacity: number = 0,
-    marks: dict<string> = {}
+    marks: dict<string> = {},
+    reserved_cells: number = 0
 ): dict<any>
-  var cols = max([&columns, 1])
+  var cols = max([&columns - reserved_cells, 1])
   var powerline = SeparatorStyle() !=# 'plain'
         \ && ConfBool('simpleline_nerdfont', true)
   # Measure the whole tab row, ignoring wrap padding in the active split.
@@ -2434,6 +2439,8 @@ def ComputeVisible(
 
   if s_tab_name_mode ==# 'unique'
     UniqueTabNames(all)
+  elseif reserved_cells > 0
+    all[0].tab_label = BufDisplayName(all[0])
   endif
 
   var cur_idx = -1
@@ -2479,7 +2486,7 @@ def ComputeVisible(
   enddef
 
   var all_idx = range(len(all))
-  if s_tab_name_mode ==# 'unique' && DisplayWidth(all_idx) > cols
+  if (s_tab_name_mode ==# 'unique' || reserved_cells > 0) && DisplayWidth(all_idx) > cols
     # Preserve the index, file extension and modified flag. Ordinary names
     # stay whole; leave space for neighbours when one label dominates.
     var terminal = TabConfBool('simpletabline_terminal_ui', false)
@@ -2874,15 +2881,26 @@ enddef
 const DIAGNOSTICS = 4
 const LOCATIONS = 5
 
-const TOOL_ORDER = [0, DIAGNOSTICS, LOCATIONS, 3, 1, 2]
+const EXIT_VIEW = 6
+const TOOL_ORDER = [EXIT_VIEW, 0, DIAGNOSTICS, LOCATIONS, 3, 1, 2]
 
-def ToolNames(keys: list<string>, resume: number, count: number, results: list<number>): list<string>
+# Only the single-purpose --view PTY gets an exit button. A user who
+# opened another file or started a shell now owns a regular workspace.
+def CanExitView(): bool
+  return get(g:, 'jvide_terminal_view', false) && &readonly && !&modifiable
+    && empty(&buftype) && argc() == 1 && fnamemodify(argv(0), ':p') ==# expand('%:p')
+    && tabpagenr('$') == 1 && winnr('$') == 1 && empty(getbufinfo({bufmodified: 1}))
+    && (!exists('*term_list') || empty(term_list()))
+enddef
+
+def ToolNames(keys: list<string>, resume: number, count: number, results: list<number>, exit_label: string): list<string>
   var names = [resume <= 0 ? '' : count > 0 ? printf('会话 %d', count) : '继续']
   for [i, key] in items(keys)
     add(names, empty(key) ? '' : TAB_TOOLS[i][0])
   endfor
   add(names, results[0] > 0 ? '诊断 ' .. results[0] : '')
   add(names, results[1] > 0 ? '本窗 ' .. results[1] : '')
+  add(names, exit_label)
   return names
 enddef
 
@@ -2910,7 +2928,7 @@ def DirectTools(names: list<string>, space: number): string
   endfor
   var edge = &columns
   var tools = ''
-  for id in [3, 2, 1, 0, DIAGNOSTICS, LOCATIONS]
+  for id in [EXIT_VIEW, 3, 2, 1, 0, DIAGNOSTICS, LOCATIONS]
     if has_key(chosen, id)
       edge -= strwidth(chosen[id])
       var color = id == 0 ? '%#SimpleTablineActive#' : '%#SimpleTablineAction#'
@@ -3178,7 +3196,9 @@ export def Tabline(): string
       tree = [TreeKey(), sidebar > 0, align ? winwidth(sidebar) : 0]
     endif
   endif
-  var memo_key = TablineMemoKey(all, curbn, marks, tools, tree, buttons + results + [resume, count, hint ? 1 : 0, direct ? 1 : 0])
+  var viewer = direct && len(all) == 1 && CanExitView()
+  var memo_key = TablineMemoKey(all, curbn, marks, tools, tree,
+    buttons + results + [resume, count, hint ? 1 : 0, direct ? 1 : 0, viewer ? 1 : 0])
   if memo_key ==# s_tabline_key
     return s_tabline_cache
   endif
@@ -3191,7 +3211,11 @@ export def Tabline(): string
   for binfo in all
     empty_keys[string(binfo.bufnr)] = ''
   endfor
-  var layout = ComputeVisible(all, curbn, empty_keys, false, show_keys ? 10 : 0, marks)
+  # In a single-file viewer the way out takes precedence over a long
+  # name. Keep its suffix visible and shorten the exit label on tiny grids.
+  var exit_label = viewer ? (&columns >= 24 ? '退出查看' : '退出') : ''
+  var exit_width = viewer ? strwidth(' [' .. exit_label .. '] ') : 0
+  var layout = ComputeVisible(all, curbn, empty_keys, false, show_keys ? 10 : 0, marks, exit_width)
   var visible: list<number> = layout.ids
   AssignDigitsForVisible(visible)
 
@@ -3210,7 +3234,7 @@ export def Tabline(): string
   var use_powerline = (style !=# 'plain') && ConfBool('simpleline_nerdfont', true)
   var spare = &columns - layout.width
   var s = ''
-  var names = direct ? ToolNames(tools, resume, count, results) : []
+  var names = direct ? ToolNames(tools, resume, count, results, exit_label) : []
   if !empty(tree)
     # Keep the primary action visible when the directory button appears.
     var minimum = 0
@@ -3372,7 +3396,7 @@ export def TerminalToolHit(): list<number>
     endfor
     var editor = TabEditor()
     return [button.id, win_getid(), bufnr(), editor, winbufnr(editor), TreeWindow(), winwidth(0), winheight(0), point.screencol]
-      + (button.id == 0 ? ResumeTarget() : button.id >= DIAGNOSTICS ? g:JVideHiddenDiagnostics(button.id == LOCATIONS) : [])
+      + (button.id == 0 ? ResumeTarget() : index([DIAGNOSTICS, LOCATIONS], button.id) >= 0 ? g:JVideHiddenDiagnostics(button.id == LOCATIONS) : [])
   endfor
   return []
 enddef
@@ -3385,6 +3409,10 @@ export def TerminalToolClick(press: list<number>)
   var info = {button: 'l', minwid: abs(id), nclicks: 1, mods: ''}
   if id < 0
     TreeAction(info)
+  elseif id == EXIT_VIEW
+    if CanExitView() && len(ListedNormalBuffers()) == 1
+      quit
+    endif
   elseif id >= DIAGNOSTICS
     g:JVideReopenDiagnostics(id == LOCATIONS, press[9 :])
   elseif id > 0

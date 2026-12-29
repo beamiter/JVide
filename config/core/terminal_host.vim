@@ -117,9 +117,10 @@ def CopyDirectory(directory: bool, expected: string = '')
   Copied('cd ', Location.CopyDirectory(path))
 enddef
 
-# The working directory is the only project data a new shell needs. Never
-# send buffer contents or construct an Ex or shell command from a filename.
-def Launch(name: string, directory: bool, expected: string = '', embedded: bool = false)
+# Only the dedicated read-only action passes a file. A plain shell
+# continues to receive just its initial directory.
+def Launch(name: string, directory: bool, expected: string = '', embedded: bool = false,
+    view: bool = false)
   var path = CheckedDirectory(directory, expected)
   if empty(path)
     return
@@ -139,11 +140,21 @@ def Launch(name: string, directory: bool, expected: string = '', embedded: bool 
     return
   endif
   try
-    var child = job_start([cli, '--host', host, '--terminal', '--', path], {
+    var args = [cli, '--host', host]
+    var options: dict<any> = {
       in_io: 'null', out_io: 'null', err_io: 'null', stoponexit: '', exit_cb: Exited,
-    })
+    }
+    if view
+      options.cwd = path
+      extend(args, ['--view', '--at', printf('%d:%d', line('.'), col('.')), '--', expand('%:p')])
+    else
+      extend(args, ['--terminal', '--', path])
+    endif
+    var child = job_start(args, options)
     if job_status(child) ==# 'fail'
       g:VimrcWarn('无法启动 ' .. host)
+    elseif view
+      g:VimrcInfo('正在打开 ' .. host .. (&modified ? ' · 只读磁盘版' : ' · 只读'))
     endif
   catch
     g:VimrcWarn('无法启动 ' .. host)
@@ -160,7 +171,8 @@ def Origin(host: string): string
 enddef
 
 const ROW_COLORS = [['Title', '[1-5]'], ['MoreMsg', '.*\zs当前'],
-    ['Comment', '.*\zs\%(PATH\|本地\%(构建\)\?\|未找到\|缺失\)$']]
+    ['Comment', '.*\zs\%(PATH\|本地\%(构建\)\?\|未找到\|缺失\)\ze\%($\|  \[\)'],
+    ['Special', '.*\zs\[\%(新窗查看\|查看磁盘\|查看\)\]$']]
 const GUIDE = ['↑↓ j/k 移动', '1–5    选中宿主', 'Tab    项目根目录 / 文件目录',
   'Enter  新开终端窗口', '双击   新开终端窗口', 'a f e  按首字母循环选中',
   'r      刷新宿主路径', '点目录 切换目标目录', '滚轮   移动', 'Esc    取消', 'F1     返回']
@@ -292,6 +304,11 @@ def Render(id: number, menu: dict<any>, current: number)
   menu.pressed = ''
   Heading(menu)
   var lines: list<string> = []
+  menu.row_buttons = {}
+  var view = menu.location && has_key(menu, 'toolbar') && width >= 26
+    && exists('*g:VimrcFinderClicks') && g:VimrcFinderClicks()
+  var label = width < 34 ? '[查看]' : &modified ? '[查看磁盘]' : '[新窗查看]'
+  var tail = strwidth(label) + 2
   for [i, host] in items(HOSTS)
     var here = host ==# menu.host
     var name = toupper(host[0]) .. host[1 :]
@@ -307,10 +324,43 @@ def Render(id: number, menu: dict<any>, current: number)
     elseif width < 24
       origin = empty(menu.rows[i]) ? '缺失' : origin ==# 'PATH' ? origin : '本地'
     endif
-    add(lines, View.Aligned(left, origin, width))
+    if view && !empty(menu.rows[i])
+      if strwidth(left .. origin) + tail >= width
+        left = printf('%d %s', i + 1, name) .. (here ? ' 当前' : '')
+        origin = origin ==# '本地构建' ? '本地' : origin
+      endif
+      var prefix = View.Pad(left, width - tail - strwidth(origin) - 1)
+      add(lines, prefix .. ' ' .. origin .. '  ' .. label)
+      menu.row_buttons[i + 1] = [width - strwidth(label), width]
+    else
+      add(lines, View.Aligned(left, origin, width))
+    endif
   endfor
   View.MenuColors(id, ROW_COLORS)
   View.MenuList(menu, id, lines, current, max([1, &lines - 5]))
+enddef
+
+# The clicked row, not the previously selected host, owns the action.
+def ViewFile(menu: dict<any>, id: number, row: number)
+  var host = HOSTS[row - 1]
+  if !g:VimrcFinderClicks()
+    return
+  endif
+  var origin = Origin(host)
+  if empty(origin) || origin !=# menu.rows[row - 1]
+    menu.rows = mapnew(HOSTS, (_, name) => Origin(name))
+    Render(id, menu, row)
+    g:VimrcWarn(empty(origin) ? '未找到 ' .. host : '宿主已变化，请重新选择')
+    return
+  endif
+  popup_close(id)
+  g:VimrcDismissedCell()
+  if menu.source !=# [win_getid(), bufnr(), expand('%:p')] || !g:VimrcCanCopyLocation()
+      || !Location.Readable(menu.source[2], menu.target)
+    g:VimrcWarn('来源文件已变化，请重新选择终端')
+    return
+  endif
+  Launch(host, menu.directory, menu.path, false, true)
 enddef
 
 def SwitchDirectory(menu: dict<any>, id: number)
@@ -436,6 +486,8 @@ def Pick(directory: bool)
   menu.embedded = has('terminal') && exists(':SimpleTerminalNew') == 2 && g:VimrcLocalTerminal()
   menu.sessions = g:VimrcHasLocalSessions()
   menu.location = g:VimrcCanCopyLocation()
+  menu.target = menu.location ? Location.PublicTarget(menu.source[2]) : ''
+  menu.RowAction = ViewFile
   menu.copy_dir = g:VimrcCanCopyDirectory()
   menu.help = copy(GUIDE)
   if menu.copy_dir
@@ -445,6 +497,7 @@ def Pick(directory: bool)
   if menu.location
     add(menu.controls, ['y', ' 复制定位'])
     insert(menu.help, 'y      复制在新窗口定位到当前文件行列的命令', 4)
+    insert(menu.help, '点查看  在对应终端只读打开当前文件的磁盘版', 4)
   endif
   if menu.sessions
     add(menu.controls, ['h', ' 会话'])

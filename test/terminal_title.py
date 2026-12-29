@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 import terminal_cursor as tty
+import terminal_drag
 
 
 SAVE, RESTORE = b"\x1b[22;2t", b"\x1b[23;2t"
@@ -31,6 +32,39 @@ def profile(host):
 
 class TerminalTitle(unittest.TestCase):
     launch = tty.TerminalCursor.launch
+
+    def test_narrow_viewer_keeps_an_exit_button_beside_long_names(self):
+        # Use the same Vim startup marker as --view, with no host title hint.
+        term = terminal_drag.Drag()
+        filename = "订单归档与报告汇总计算模块.py"
+
+        def launch(home):
+            (home / filename).write_text("one\ntwo\n")
+            return [tty.VIM, "-N", "-u", tty.ROOT / ".vimrc", "-R", "-n", "-i", "NONE",
+                    "--cmd", "let g:jvide_terminal_view = 1", "--cmd", "set t_u7= t_RV= t_RF= t_RB=",
+                    "+setlocal readonly nomodifiable noswapfile", "--", filename]
+
+        with term.editor("forge", term.file_setup, launch=launch) as editor:
+            if not editor["key_input"]:
+                self.skipTest("Vim lacks KeyInputPre")
+            for width in (40, 24, 22, 32, 20):
+                term.resize(width)
+                cells = term.wait(lambda s: s["size"][0] == width)["strip"]
+                label = "".join(cells)
+                self.assertIn("[退出查看]" if width >= 24 else "[退出]", label)
+                self.assertIn("订", label)
+                self.assertIn(".py", label)
+            x = cells.index("退") + 2
+            term.mouse("down", 1, x)
+            term.mouse("up", 1, x)
+            self.assertEqual(term.vim.wait(5), 0)
+
+        # The same options in an ordinary Vim session do not opt in.
+        with term.editor("forge", term.file_setup):
+            term.send(":setlocal readonly nomodifiable\r")
+            term.wait(lambda s: "[RO]" in s["bar"])
+            term.resize(22)
+            self.assertNotIn("退出", "".join(term.wait()["strip"]))
 
     def test_embedded_shell_never_exposes_its_title_or_alias(self):
         before = """let g:simpleterminal_shell = '/bin/sh'

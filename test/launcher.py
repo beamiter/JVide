@@ -156,6 +156,30 @@ print(json.dumps(result))
         self.assertEqual(env["JTERM_VIM9_AUTO_GUI"], "0")
         self.assertNotIn("JTERM_VIM9_HOST_TOKEN", env)
 
+    def test_view_hands_off_only_a_literal_file_and_position_to_a_fresh_pty(self):
+        self.env.update(JTERM_VIM9_HOST_SOCKET="old", JTERM_VIM9_ROOT="old", JVIDE_OPEN_AT="old",
+                        JTERM_VIM9_TOKEN="old", JTERM_JVIDE_TUI="title-v1", JTERM_JVIDE_BACKGROUND="dark")
+        file = self.cwd / "-x ' $(touch BAD) #.py:9:3"
+        file.write_text("a\n中文 x\n")
+        for host in HOSTS:
+            argv, cwd, env = self.invoke("--host", host, "--view", "--at", "2:4", "--", file.name)
+            self.assertEqual(cwd, str(self.cwd))
+            self.assertEqual(argv, [str(self.bin / host), "--no-restore", "--working-directory", cwd,
+                                    "--execute", str(self.bin / "vim"), "-N", "-u", str(self.profile),
+                                    "-R", "-n", "-i", "NONE", "--cmd", "let g:jvide_terminal_view = 1",
+                                    "+setlocal readonly nomodifiable noswapfile",
+                                    "+call cursor(2, 4)", "+normal! zvzz", "--", str(file)])
+            self.assertEqual(env["JTERM_VIM9_AUTO_GUI"], "0")
+            self.assertIsNone(env["JVIDE_OPEN_AT"])
+            self.assertFalse(any("old" in (value or "") for value in env.values()))
+            self.assertNotIn("JTERM_JVIDE_TUI", env)
+            self.assertNotIn("JTERM_JVIDE_BACKGROUND", env)
+        argv, _, _ = self.invoke("--view", self.source.name + ":2:7")
+        self.assertEqual(argv[-4:], ["+call cursor(2, 7)", "+normal! zvzz", "--", str(self.source)])
+        for args in (["."], ["missing"], ["--terminal"], ["--tui"], ["--split", "a", "b"],
+                     ["--at", "2:0", self.source.name], [self.source.name, self.source.name]):
+            self.invoke("--view", *args, ok=False)
+
     def test_terminal_window_uses_a_literal_directory_and_drops_native_bootstrap(self):
         directory = self.cwd / "-项目 | # :2"
         directory.mkdir()
