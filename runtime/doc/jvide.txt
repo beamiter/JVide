@@ -113,6 +113,17 @@ Below 24 columns the button reads [退出].
 The button is available in a clean, single-file view without other tabs,
 splits or terminals. Set g:jvide_terminal_title to 0 to skip title updates.
 
+In a source preview, click a code position, then [终端]. Select [新窗查看]
+on the target terminal's row to view that position in the file on disk.
+The second Vim starts in the file's directory and leaves the preview open.
+[查看磁盘] means the preview includes local edits that stay in this Vim.
+If the file or its diagnostic list changes during selection, preview again.
+
+For results from "jvide --diagnostics", [日志] shows the original output
+at the highlighted result. From a marked log line, [列表] locates its
+diagnostic without jumping to source. [返回] restores the previous view.
+Use [更多] on narrow status lines to reach these actions.
+
                                                         *:JVideTerminal*
 :JVideTerminal[!] [host]
                         Open a new local shell window at the current project

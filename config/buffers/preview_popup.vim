@@ -513,6 +513,9 @@ enddef
 def Activate(menu: dict<any>, id: number, action: string)
   if has_key(menu, 'saved')
     InputKey(menu, action)
+  elseif action ==# 'terminal'
+    menu.hit.step = 0
+    g:VimrcPreviewTerminals(menu)
   elseif action ==# 'H'
     SelectHunk(menu)
   elseif action ==# '+' || action ==# '-'
@@ -757,6 +760,8 @@ def g:VimrcShowTextPreview(path: string, lnum: number, column: number, Accept: f
   var history: list<string> = []
   var menu: dict<any> = {lines: snapshot.lines, buf: buf, tick: buf > 0 ? getbufvar(buf, 'changedtick') : 0,
     name: Card.Display(fnamemodify(path, ':~:.')), label: empty(label) ? '' : label .. ' · ',
+    target: empty(expected) ? Location.PublicTarget(path) : expected,
+    on_disk: buf == 0 || filereadable(path),
     modified: buf > 0 && getbufvar(buf, '&modified') ? ' [+]' : '',
     path: path, expected: expected, lnum: row, column: col, original: [row, col], selected: false, first: 0,
     anchor: 0, anchor_column: 0, growth: {}, hunk_error: '',

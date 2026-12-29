@@ -53,7 +53,13 @@ function! Watch(timer) abort
     let s.name = expand('%:t')
     let s.bar = join(map(range(1, &columns), {_,c -> screenstring(&lines - 1, c)}), '')
     let s.strip = map(range(1, &columns), {_,c -> screenstring(1, c)})
-    let s.hosts = !empty(filter(popup_list(), {_, id -> getwinvar(id, 'jvide_terminals', 0)}))
+    let hosts = get(filter(popup_list(), {_, id -> getwinvar(id, 'jvide_terminals', 0)}), 0, 0)
+    let s.hosts = hosts > 0
+    if hosts
+      let s.host_frame = popup_getpos(hosts)
+      let s.host_title = popup_getoptions(hosts).title
+      let s.host_rows = getbufline(winbufnr(hosts), 1, '$')
+    endif
     let s.history = len(g:vimrc_closed_buffers)
     let panel = get(filter(popup_list(), {_, id -> getwinvar(id, 'vimrc_closed_files', 0)}), 0, 0)
     let s.closed = panel ? getbufline(winbufnr(panel), 1, '$') : []

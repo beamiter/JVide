@@ -219,6 +219,11 @@ export def TreeButtons(menu: dict<any>): bool
     && exists('*g:VimrcDiagnosticClicks') && g:VimrcDiagnosticClicks()
 enddef
 
+def CanView(menu: dict<any>): bool
+  return menu.local_terminal && menu.on_disk && !empty(menu.target)
+    && exists('*g:VimrcPreviewTerminals') && exists('*g:VimrcFinderClicks') && g:VimrcFinderClicks()
+enddef
+
 # Use screen cells, including both cells of each wide character. A path
 # containing a button caption must never acquire an action of its own.
 def Button(menu: dict<any>, title: string, key: string, label: string): string
@@ -263,20 +268,23 @@ def ButtonTitle(menu: dict<any>, location: string, away: bool, visible: string):
   var width = menu.width
   var browsing = has_key(menu.browse, 'Move')
   var tree = TreeButtons(menu)
+  var terminal = width >= 32 && CanView(menu)
+  var compact = terminal && width < 40
   var changed = width < 38 && !empty(menu.modified) ? '+' : menu.modified
-  var actions = [[width < 28 ? '[×]' : '[返回]', 'Esc']]
+  var actions = [[compact || width < 28 ? '[×]' : '[返回]', 'Esc']]
   var room = width - strwidth(actions[0][0]) - 1
   # Leave space for a file suffix and at least the line number.
   var line = ':' .. menu.lnum
   var reserve = strwidth(line .. changed) + 5
   room = Include(actions, [['[打开]', 'Enter']], room, reserve + (browsing ? strwidth('‹ › ') : 0))
-  var title = width >= 52 ? (menu.selected ? ' 选中 ' : ' 预览 ') : ''
+  var viewer = terminal ? strwidth(' [终端]') : 0
+  var title = width >= (terminal ? 84 : 52) ? (menu.selected ? ' 选中 ' : ' 预览 ') : ''
   if browsing
     var progress = printf('%*d/%d', strlen(string(menu.browse.count)), menu.browse.at, menu.browse.count)
     var pad = width >= 40 ? ' ' : ''
-    var gap = room - reserve - strwidth(title .. '‹› ')
+    var gap = room - reserve - viewer - strwidth(title .. '‹› ')
     if gap >= 1
-      if gap < strwidth(pad .. progress .. pad)
+      if (compact && width < 36) || gap < strwidth(pad .. progress .. pad)
         progress = ' '
         pad = ''
       endif
@@ -291,10 +299,15 @@ def ButtonTitle(menu: dict<any>, location: string, away: bool, visible: string):
   endif
   room -= strwidth(title .. changed)
   var address = ':' .. location
-  if room < strwidth(address) + 5
+  # The chooser always shows both coordinates. On a narrow preview keep
+  # a readable file suffix in preference to the byte column.
+  if room < strwidth(address) + viewer + (terminal ? min([8, strwidth(menu.name)]) : 5)
     address = line
   endif
   room -= strwidth(address)
+  if terminal
+    room = Include(actions, [['[终端]', 'terminal']], room, min([5, strwidth(menu.name)]))
+  endif
   if away || menu.selected
     room = Include(actions, [away ? ['[回看]', 'zz'] : ['[原位]', '.']], room, 9)
   endif
@@ -454,5 +467,9 @@ export def Title(menu: dict<any>, last: number): string
     hints = [neighbors .. select .. '/ 查找 : 定位 Enter 打开 F1', neighbors .. select .. 'Enter 打开 F1',
       '[ ] ' .. select .. 'F1', select .. 'F1', 'H 选块'] + hints
   endif
-  return View.MenuTitle(menu, name .. ' ' .. position, width, range, JumpHints(menu, hints))
+  var view = width >= 32 && CanView(menu)
+  # Spend the range counter before losing the actions for the current mark.
+  var heading = View.MenuTitle(menu, name .. ' ' .. position, width - (view ? 7 : 0),
+    view ? '' : range, JumpHints(menu, hints))
+  return view ? Button(menu, heading .. ' ', 'terminal', '[终端]') : heading
 enddef

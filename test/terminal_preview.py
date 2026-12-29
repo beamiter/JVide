@@ -2,12 +2,14 @@
 """Select a destination inside a read-only preview using terminal Vim."""
 
 import hashlib
+import json
 import os
 import shlex
 import unicodedata
 import unittest
 
 import terminal_drag
+from terminal_host import HOSTS, PROBE
 
 
 class Preview(unittest.TestCase):
@@ -54,6 +56,152 @@ call setreg('"', 'untouched')
 let g:watch_arguments = 1
 call writefile(['text:80:8: error: one', 'other:1:2: warning: two'], 'build.log')
 """
+
+    def install_hosts(self):
+        home = self.pty.state.parent
+        for host in HOSTS:
+            exe = home / host
+            exe.write_text(PROBE)
+            exe.chmod(0o700)
+        self.pty.send(":let $LOG = $HOME .. '/handoff'\r:let $PATH = $HOME .. ':' .. $PATH\r")
+        return home / "handoff"
+
+    def view_in(self, menu, host, count=1):
+        frame = menu["host_frame"]
+        index = HOSTS.index(host)
+        self.assertIn("查看", menu["host_rows"][index])
+        x = frame["core_col"] + frame["core_width"] - 2
+        y = frame["core_line"] + index - frame["firstline"] + 1
+        for _ in range(count):
+            self.pty.mouse("down", y, x)
+            self.pty.mouse("up", y, x)
+
+    def test_preview_terminal_uses_the_mark_without_opening_a_diagnostic(self):
+        with self.pty.editor("forge", self.diagnostic_setup()) as state:
+            if not state["key_input"]:
+                self.skipTest("requires KeyInputPre")
+            log = self.install_hosts()
+            home = log.parent
+            folder = home / "项目"
+            folder.mkdir()
+            path = folder / "商品 ' #.py"
+            path.write_text("one\n中文\n")
+            (home / "build.log").write_text("text:2:1: error: first\n项目/商品 ' #.py:2:1: error: second\n")
+            self.pty.send("i草稿\x1b:JVideDiagnostics build.log\r\x17jP]")
+            peek = self.pty.wait(lambda s: s.get("marked") == "中")
+            self.click(peek, 2, 6 + 2)
+            chosen = self.pty.wait(lambda s: s.get("marked") == "文")
+            self.title_click(chosen, "[终端]", 2)
+            menu = self.pty.wait(lambda s: s["hosts"])
+            self.assertIn("商品 ' #.py:2:4", menu["host_title"])
+            self.assertIn("只读", menu["host_title"])
+            self.assertNotIn("内嵌", menu["host_title"])
+            self.view_in(menu, "aether", 2)
+            back = self.pty.wait(lambda s: not s["hosts"] and log.exists() and log.stat().st_size)
+            self.pty.pump(.2)
+            argv, _ = json.loads(log.read_text())
+            self.assertEqual(argv[:5], [str(home / "aether"), "--no-restore", "--working-directory", str(folder), "--execute"])
+            self.assertEqual(argv[-4:], ["+call cursor(2, 4)", "+normal! zvzz", "--", str(path)])
+            for key in ("win", "line", "col", "qfidx", "peek_title", "peek_top", "marked", "preview"):
+                self.assertEqual(back[key], chosen[key], key)
+            self.pty.send("\x1b\x17k")
+            self.pty.wait(lambda s: s["name"] == "text" and s["modified"] and "草稿" in s["text"])
+
+    def test_preview_terminal_cancel_and_revalidate_unloaded_history(self):
+        with self.pty.editor("anvil", self.copy_setup()) as state:
+            if not state["key_input"]:
+                self.skipTest("requires KeyInputPre")
+            log = self.install_hosts()
+            first = self.open_history(edit=True)
+            self.title_click(first, "[终端]")
+            menu = self.pty.wait(lambda s: s["hosts"])
+            self.assertIn("text:80:8", menu["host_title"])
+            self.pty.resize(40)
+            self.pty.send("\x1b")
+            back = self.pty.wait(lambda s: not s["hosts"])
+            self.assertEqual([row.rstrip() for row in back["preview"]], [row.rstrip() for row in first["preview"]])
+            self.assertFalse(log.exists())
+            self.pty.resize(80)
+            peek = self.pty.wait(lambda s: s.get("peek_title") == first["peek_title"])
+            self.title_click(peek, "[终端]")
+            hosts = self.pty.wait(lambda s: s["hosts"])
+            (log.parent / "text").write_text("replaced\n")
+            self.view_in(hosts, "ember")
+            refused = self.pty.wait(lambda s: not s["hosts"])
+            self.pty.pump(.2)
+            self.assertFalse(log.exists())
+            self.assertFalse(refused["loaded"])
+            self.assertTrue(refused["modified"])
+            self.assertEqual(refused["copied"], first["copied"])
+            self.assertEqual(refused["preview"], first["preview"])
+
+    def test_preview_terminal_rechecks_the_disk_even_for_a_loaded_buffer(self):
+        for dirty, replacement in ((False, b"changed\n"), (True, b"\0\0"), (True, None)):
+            with self.subTest(dirty=dirty, replacement=replacement), self.pty.editor(
+                    "forge", self.diagnostic_setup()) as state:
+                if not state["key_input"]:
+                    self.skipTest("requires KeyInputPre")
+                log = self.install_hosts()
+                self.pty.resize(40)
+                self.pty.send(("i草稿\x1b" if dirty else "") + ":JVideDiagnostics build.log\r\x17jP")
+                peek = self.pty.wait(lambda s: "[终端]" in s.get("peek_title", ""))
+                self.title_click(peek, "[终端]")
+                menu = self.pty.wait(lambda s: s["hosts"])
+                self.assertIn("磁盘版" if dirty else "只读", menu["host_title"])
+                source = log.parent / "text"
+                if replacement is not None:
+                    source.write_bytes(replacement)
+                self.view_in(menu, "frost")
+                back = self.pty.wait(lambda s: not s["hosts"])
+                self.assertEqual(back["preview"], peek["preview"])
+                if replacement is not None:
+                    self.pty.pump(.2)
+                    self.assertFalse(log.exists())
+                else:
+                    self.pty.wait(lambda s: log.exists() and log.stat().st_size)
+                    argv, _ = json.loads(log.read_text())
+                    self.assertEqual(argv[-4:], ["+call cursor(80, 8)", "+normal! zvzz", "--", str(source)])
+                    self.assertNotIn("草稿", log.read_text() + source.read_text())
+
+    def test_preview_terminal_rechecks_diagnostic_owner(self):
+        # A background result can replace the list without closing either
+        # popup or changing the underlying window and buffer numbers.
+        replace = r"""
+function! ReplaceDiagnostics(timer) abort
+  if filereadable($HOME .. '/replace')
+    call timer_stop(a:timer)
+    let entries = [{'filename': 'other', 'lnum': 1, 'text': 'new result'}]
+    if win_gettype() ==# 'loclist'
+      call setloclist(0, entries, 'r')
+      let result = getloclist(0)
+    else
+      call setqflist(entries, 'r')
+      let result = getqflist()
+    endif
+    call writefile([result[0].text], $HOME .. '/replaced')
+  endif
+endfunction
+autocmd VimEnter * call timer_start(40, function('ReplaceDiagnostics'), {'repeat': -1})
+"""
+        for bang in ("", "!"):
+            with self.subTest(local=bool(bang)), self.pty.editor("forge", self.diagnostic_setup() + replace) as state:
+                if not state["key_input"]:
+                    self.skipTest("requires KeyInputPre")
+                log = self.install_hosts()
+                self.pty.send(f":JVideDiagnostics{bang} build.log\r\x17jP")
+                peek = self.pty.wait(lambda s: "text:80:8" in s.get("peek_title", ""))
+                self.title_click(peek, "[终端]")
+                menu = self.pty.wait(lambda s: s["hosts"])
+                (log.parent / "replace").touch()
+                done = log.parent / "replaced"
+                self.pty.wait(lambda s: done.exists() and done.stat().st_size)
+                self.assertEqual(done.read_text().strip(), "new result")
+                self.view_in(menu, "ember")
+                back = self.pty.wait(lambda s: not s["hosts"])
+                self.pty.pump(.2)
+                self.assertFalse(log.exists())
+                self.assertEqual(back["preview"], peek["preview"])
+                self.assertEqual(back["win"], peek["win"])
 
     def test_diagnostic_title_browse_drag_cancel_and_open(self):
         for bang in ("", "!"):

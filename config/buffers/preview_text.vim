@@ -11,7 +11,9 @@ def Unavailable(message: string): dict<any>
   return {lines: [], buf: 0, error: message}
 enddef
 
-def g:VimrcPreviewText(path: string, expected: string = ''): dict<any>
+# A separate terminal reads the disk version even if a loaded buffer
+# owns this preview. Apply the same bounds and text checks to both.
+def g:VimrcPreviewText(path: string, expected: string = '', disk: bool = false): dict<any>
   if !empty(get(g:, 'simpleremote_workspace', {})) || !empty(get(g:, 'vimrc_remote_workspace', {}))
       || get(g:, 'simpleremote_status', '') =~# '^connecting '
       || (exists('*g:SimpleRemoteIsVirtual') && g:SimpleRemoteIsVirtual())
@@ -32,7 +34,7 @@ def g:VimrcPreviewText(path: string, expected: string = ''): dict<any>
     var lines: list<string> = []
     var buf = 0
     # A literal match is important for paths containing [brackets].
-    for info in getbufinfo({bufloaded: 1})
+    for info in disk ? [] : getbufinfo({bufloaded: 1})
       if info.name !=# path
         continue
       endif
