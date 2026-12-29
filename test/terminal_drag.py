@@ -244,7 +244,7 @@ autocmd CursorHold * let g:idle_column = getmousepos().screencol
             if select.select([self.fd], [], [], max(0, end - time.monotonic()))[0]:
                 self.tail = (self.tail + os.read(self.fd, 65536))[-500:]
 
-    def wait(self, predicate):
+    def wait(self, predicate=None):
         deadline = time.monotonic() + 10
         last = {}
         while time.monotonic() < deadline:
@@ -255,7 +255,7 @@ autocmd CursorHold * let g:idle_column = getmousepos().screencol
                 # Vim's rename can briefly remove the previous sample.
                 continue
             self.assertFalse(last["error"], last)
-            if predicate(last):
+            if predicate is None or predicate(last):
                 return last
         self.fail(f"last observation {last}, PTY ending {self.tail!r}")
 
@@ -673,7 +673,7 @@ set mousetime=1000
                           and s["mouse"]["screenrow"] == row + target)
                 self.mouse("down", row + target, x)
                 self.pump(.08)
-                self.assertEqual(json.loads(self.state.read_text())["origin"], menu["origin"])
+                self.assertEqual(self.wait()["origin"], menu["origin"])
                 self.mouse("up", row + target, x)
                 back = self.wait(lambda s: not s["results"] and s["windows"] == 2)
                 self.assertEqual(back["origin"], initial["origin"])
@@ -788,11 +788,11 @@ let g:simplefinder_preview = 1
             self.mouse("down", y + 2, edge)  # Vim's truncation marker.
             self.mouse("up", y + 2, edge)
             self.pump(.1)
-            self.assertEqual(json.loads(self.state.read_text())["finder_title"], menu["finder_title"])
+            self.assertEqual(self.wait()["finder_title"], menu["finder_title"])
             self.mouse("down", y, x)  # A clipped prefix is not a source character.
             self.mouse("up", y, x)
             self.pump(.1)
-            self.assertEqual(json.loads(self.state.read_text())["finder_title"], menu["finder_title"])
+            self.assertEqual(self.wait()["finder_title"], menu["finder_title"])
             cell = x + menu["finder_rows"][offset].index("中")
             self.mouse("down", y, cell)
             self.mouse("up", y, cell)
@@ -801,7 +801,7 @@ let g:simplefinder_preview = 1
             self.mouse("down", y + 1, x + 20)  # Empty space on the right.
             self.mouse("up", y + 1, x + 20)
             self.pump(.1)
-            self.assertEqual(json.loads(self.state.read_text())["finder_title"], picked["finder_title"])
+            self.assertEqual(self.wait()["finder_title"], picked["finder_title"])
             self.mouse("down", y + 3, edge)  # Right half of the final 中.
             self.mouse("up", y + 3, edge)
             self.wait(lambda s: "选中 83:31" in s["finder_title"])

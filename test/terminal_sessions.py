@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 """Exercise hidden shells, editor focus and child PTYs in real Vim."""
+import fcntl
+import json
+import os
+import signal
+import struct
+import termios
 import unittest
 
 import terminal_host
@@ -101,6 +107,236 @@ autocmd VimEnter * call timer_start(60, function('ReadSplits'), {'repeat': -1})
         self.send(b"y", b"[read:initial local:external edit:1:1:]")
         self.send(b":call echoraw('selected=' .. getreg('\"'))\r", b"selected=init")
         self.quit()
+
+
+class TitleButton(unittest.TestCase):
+    launch = terminal_host.Host.launch
+    send = terminal_host.Host.send
+    quit = terminal_host.Host.quit
+
+    def open_editor(self, host, settings="", **env):
+        self.launch(host, "let g:simpleterminal_shell = '/bin/sh'", VIMRC_SKIP_PLUGINS="0",
+                    **env, local=settings + r"""
+set mouse=a ttymouse=sgr
+let g:returns = 0
+autocmd User SimpleTerminalLocalHidden let g:returns += 1
+function! ButtonProbe(timer) abort
+  let s = {'error':v:errmsg, 'returns':g:returns, 'size':&columns,
+        \ 'handler':exists('#simpleterminal_button#KeyInputPre')}
+  if win_gettype() ==# 'popup' && exists('b:simpleterminal_remote')
+    let p = popup_getpos(win_getid())
+    let s.buf = bufnr()
+    let s.title = popup_getoptions(win_getid()).title
+    let cells = map(range(p.col + 1, p.col + p.width - 2), {_, x -> screenstring(p.line, x)})
+    let s.row = join(cells, '')
+    let s.read = [p.col + 1 + index(cells, '导'), p.line]
+    let s.pos = [p.col + p.width - 5, p.line]
+    let s.body = [p.core_col + 2, p.core_line + 1]
+    let s.width = strwidth(s.title)
+    let s.limit = p.width - 2
+    let kind = mode() ==# 't' ? 'running' : s.title =~# '退出' ? 'failed' : 'transition'
+  elseif mode(1) ==# 'n' && empty(win_gettype())
+    let s.editor = [win_getid(), bufnr(), getline(1), &modified, getpos('.')]
+    let s.messages = map(getqflist(), {_,i -> i.text})
+    let context = getqflist({'context':0}).context
+    let s.origin = type(context) == v:t_dict ? get(context, 'session', 0) : 0
+    let s.panel = getqflist({'winid':0}).winid
+    let kind = 'editor'
+  else
+    return
+  endif
+  call writefile([json_encode(s)], $HOME .. '/header.new')
+  call rename($HOME .. '/header.new', $HOME .. '/header')
+  call echoraw(printf('[header:%s:%d]', kind, &columns))
+endfunction
+autocmd VimEnter * call timer_start(45, function('ButtonProbe'), {'repeat':-1})
+""")
+
+    def probe(self, keys, kind, width=105):
+        marker = f"[header:{kind}:{width}]".encode()
+        self.send(keys, marker)
+        self.send(b"", marker)
+        state = json.loads((self.log.parent / "header").read_text())
+        self.assertEqual(state["error"], "")
+        if kind == "editor":
+            self.assertFalse(state["handler"])
+        else:
+            self.assertLessEqual(state["width"], state["limit"])
+        return state
+
+    @staticmethod
+    def mouse(pos, event="M", button=0):
+        return f"\x1b[<{button};{pos[0]};{pos[1]}{event}".encode()
+
+    def test_mouse_hide_preserves_pending_input_and_returns_to_the_same_split(self):
+        for host in terminal_host.HOSTS:
+            with self.subTest(host=host):
+                self.open_editor(host)
+                before = self.probe(b":vsplit\rA dirty\x1b", "editor")
+                running = self.probe(b" vTs", "running")
+                self.assertIn("[ F8 隐藏 ]", running["row"])
+                self.assertIn("启动 -目录", running["row"])
+                self.send(b"pid=$$; PS1=ready-'shell>'\r", b"ready-shell>")
+                self.send(b"echo saved-", b"saved-")
+                pos = running["pos"]
+                self.probe(self.mouse(pos), "running")
+                back = self.probe(self.mouse(pos, "m"), "editor")
+                self.assertEqual(back["editor"], before["editor"])
+                self.assertEqual(back["returns"], 1)
+                named = self.probe(b":SimpleTerminalAlias @build\r" + HIDE, "running")
+                self.assertIn("@build", named["row"])
+                self.send(b"'input'\r", b"saved-input")
+                self.send(b'test "$pid" = "$$" && echo same-\'shell\'\r', b"same-shell")
+                self.probe(b"exit 0\r", "editor")
+                self.quit()
+                self.assertEqual(self.source.read_text(), "initial\n")
+                self.doCleanups()
+
+    def test_drag_keyboard_and_inner_mouse_client_are_not_button_clicks(self):
+        self.open_editor("frost")
+        running = self.probe(b" vTs", "running")
+        pos, body = running["pos"], running["body"]
+        down, up = self.mouse(pos), self.mouse(pos, "m")
+        self.probe(down + self.mouse(body, button=32) + up, "running")
+        self.probe(down + self.mouse((pos[0] + 1, pos[1]), "m"), "running")
+        self.send(down + b"echo can-" + up + b"'cel'\r", b"can-cel")
+        # The inner PTY requests SGR reporting. Only clicks in its text
+        # area should appear in the byte stream, even across hide/resume.
+        (self.log.parent / "listen.py").write_text(r"""
+import os, termios, tty
+old = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    os.write(1, b"\x1b[?1002h\x1b[?1006hlistener-ready\r\n")
+    data = b""
+    while not data.endswith(b"q"):
+        data += os.read(0, 1024)
+        if data.endswith(b"m"):
+            os.write(1, b"client-click\r\n")
+    with open(os.path.expanduser("~/received"), "wb") as f:
+        f.write(data)
+finally:
+    os.write(1, b"\x1b[?1002l\x1b[?1006l")
+    termios.tcsetattr(0, termios.TCSANOW, old)
+""")
+        self.send(b"python3 -B ~/listen.py; echo client-'done'\r", b"listener-ready")
+        self.send(self.mouse(body) + self.mouse(body, "m"), b"client-click")
+        self.assertEqual(self.probe(down + up, "editor")["returns"], 1)
+        self.probe(HIDE, "running")
+        self.send(b"q", b"client-done")
+        self.assertEqual((self.log.parent / "received").read_bytes(), b"\x1b[<0;3;2M\x1b[<0;3;2mq")
+        self.probe(b"exit 0\r", "editor")
+        self.quit()
+
+    def test_import_click_reads_the_visible_shell_and_preserves_its_input(self):
+        self.open_editor("aether")
+        self.probe(b"A dirty\x1b vTs", "running")
+        self.send(b"echo 'src/text.txt:1:3: error: other'; echo other-'ready'\r", b"other-ready")
+        before = self.probe(HIDE, "editor")
+        shell = self.probe(b" vT\ts", "running")
+        self.assertIn("[导入报错] [ F8 隐藏 ]", shell["row"])
+        self.send(b"pid=$$; echo 'text.txt:1:2: error: chosen'; echo linter-'ready'\r", b"linter-ready")
+        self.send(b"echo saved-", b"saved-")
+        read = shell["read"]
+        # Start on the bracket, then on the label to avoid a double click.
+        self.probe(self.mouse((read[0] - 1, read[1])) + self.mouse(shell["pos"], "m"), "running")
+        state = self.probe(self.mouse(read) + self.mouse(read, "m"), "editor")
+        self.assertEqual(state["messages"], ["error: chosen"])
+        self.assertEqual(state["origin"], shell["buf"])
+        self.assertGreater(state["panel"], 0)
+        self.assertEqual(state["editor"], before["editor"])
+        self.assertEqual(state["returns"], 2)
+        again = self.probe(b":cclose\r" + HIDE, "running")
+        self.assertEqual(again["buf"], shell["buf"])
+        output = self.send(b"'input' && test \"$pid\" = \"$$\" && echo same-'shell'\r", b"same-shell")
+        self.assertIn(b"saved-input", output)
+        self.probe(b"exit 0\r", "editor")
+        self.probe(b":SimpleTerminalKill\r", "editor")
+        self.quit()
+
+    def test_import_from_an_unnamed_local_buffer_uses_its_working_directory(self):
+        self.open_editor("ember")
+        before = self.probe(b":cd %:h:h\r:enew\riNotes\x1b", "editor")
+        shell = self.probe(b" vTs", "running")
+        self.assertIn("[导入报错]", shell["row"])
+        self.send(b"echo 'src/text.txt:1:2: error: local'; echo done-'now'\r", b"done-now")
+        state = self.probe(self.mouse(shell["read"]) + self.mouse(shell["read"], "m"), "editor")
+        self.assertEqual(state["messages"], ["error: local"])
+        self.assertEqual(state["editor"], before["editor"])
+        self.assertEqual(state["editor"][2:4], ["Notes", 1])
+        self.probe(b":SimpleTerminalKill\r", "editor")
+        self.quit()
+
+    def test_import_rechecks_the_source_after_hide_and_skips_other_projects(self):
+        self.open_editor("forge", r"""
+autocmd User SimpleTerminalLocalHidden ++once let b:vimrc_remote_read = {'pending': 1}
+""")
+        shell = self.probe(b":call setqflist([{'text':'keep'}])\r vTs", "running")
+        self.assertIn("[导入报错]", shell["row"])
+        self.send(b"echo 'src/text.txt:1:1: error: blocked'; echo output-'ready'\r", b"output-ready")
+        state = self.probe(self.mouse(shell["read"]) + self.mouse(shell["read"], "m"), "editor")
+        self.assertEqual(state["messages"], ["keep"])
+        self.assertEqual(state["panel"], 0)
+        other = self.log.parent / "other"
+        other.mkdir()
+        (other / "other.txt").write_text("another project\n")
+        (other / "pyproject.toml").touch()
+        shell = self.probe(b":unlet b:vimrc_remote_read | edit other/other.txt\r" + HIDE, "running")
+        self.assertNotIn("[导入报错]", shell["row"])
+        self.assertIn("[ F8 隐藏 ]", shell["row"])
+        self.probe(b"exit 0\r", "editor")
+        self.quit()
+
+    def test_failed_exit_keeps_the_alias_and_button_after_resize(self):
+        self.open_editor("forge")
+        self.probe(b" vTs", "running")
+        self.probe(HIDE + b":SimpleTerminalAlias @build\r", "editor")
+        self.probe(HIDE, "running")
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 28, 0, 0))
+        os.kill(self.proc.pid, signal.SIGWINCH)
+        narrow = self.probe(b"\x15", "running", 28)
+        self.assertIn("@build", narrow["row"])
+        self.assertIn("[ F8 隐藏 ]", narrow["row"])
+        self.assertNotIn("[导入报错]", narrow["row"])
+        self.probe(b"exit 7\r", "failed", 28)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 56, 0, 0))
+        os.kill(self.proc.pid, signal.SIGWINCH)
+        failed = self.probe(b"", "failed", 56)
+        self.assertIn("退出码 7", failed["row"])
+        self.assertIn("@build", failed["row"])
+        self.assertIn("[ F8 返回 ]", failed["row"])
+        self.assertNotIn("[导入报错]", failed["row"])
+        pos = failed["pos"]
+        self.probe(self.mouse(pos) + self.mouse(pos, "m"), "editor", 56)
+        self.quit()
+
+    def test_personal_terminal_mappings_have_priority(self):
+        self.open_editor("ember", r"""
+tnoremap <silent> <LeftMouse> <Cmd>call echoraw('[personal-mouse]')<CR>
+tnoremap <silent> <F8> <Cmd>call echoraw('[personal-f8]')<CR>
+""")
+        running = self.probe(b" vTs", "running")
+        self.assertNotIn("F8", running["title"])
+        self.assertNotIn("[", running["title"])
+        self.assertFalse(running["handler"])
+        self.send(self.mouse(running["body"]), b"[personal-mouse]")
+        self.send(HIDE, b"[personal-f8]")
+        self.probe(b"exit 0\r", "editor")
+        self.quit()
+
+    def test_opt_out_and_ssh_skip_the_mouse_handler(self):
+        for settings, environment in (("let g:jvide_terminal_mouse = 0", ""), ("", "ssh")):
+            with self.subTest(settings=settings, environment=environment):
+                self.open_editor("forge", settings, SSH_TTY=environment)
+                # Bypass the host chooser, which itself is local only.
+                shell = self.probe(b":call simpleterminal#OpenLocal(expand('%:p:h'))\r", "running")
+                self.assertIn("F8 隐藏", shell["row"])
+                self.assertNotIn("[", shell["row"])
+                self.assertFalse(shell["handler"])
+                self.probe(HIDE, "editor")
+                self.probe(b":SimpleTerminalKill\r", "editor")
+                self.quit()
+                self.doCleanups()
 
 
 class Sessions(unittest.TestCase):

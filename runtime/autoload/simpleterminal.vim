@@ -389,34 +389,223 @@ def TitleTail(text: string, room: number): string
   return tail
 enddef
 
+# A terminal popup bypasses popup filters. Vim's native X closes on press
+# and delivers the release to the editor underneath. Instead, own only a
+# gesture that starts inside our visible button, after user mappings.
+var button: dict<any> = {}
+var importSource: dict<any> = {}
+var pressed: list<number> = []
+
+augroup simpleterminal_button
+  autocmd!
+augroup END
+
+def ButtonEnabled(input: string): bool
+  if !exists('##KeyInputPre') || !exists('*g:VimrcLocalTerminal') || !g:VimrcLocalTerminal()
+      || !ConfFlag('jvide_terminal_mouse', true) || !ConfFlag('simpleterminal_border', true)
+      || &mouse !~# '[an]' || &ttymouse !=# 'sgr'
+    return false
+  endif
+  if input ==# 'n' && exists('*g:VimrcFinderClicks') && g:VimrcFinderClicks()
+    return true
+  endif
+  return empty(mapcheck('<LeftMouse>', input)) && empty(mapcheck('<LeftDrag>', input))
+    && empty(mapcheck('<LeftRelease>', input))
+enddef
+
+def ButtonSpot(): list<number>
+  var point = getmousepos()
+  if empty(button) || win_getid() != s_popup || bufnr() != button.terminal
+      || point.winid != s_popup || point.winrow != 1
+      || get(popup_getoptions(s_popup), 'title', '') !=# button.title
+      || !ButtonEnabled(mode(1))
+    return []
+  endif
+  var first = button.first
+  var last = button.last
+  if point.wincol < first && button.read > 0
+    last = first - 2
+    first = button.read
+  endif
+  # Check the actual drawn cells too. A resize can clip a title before
+  # VimResized runs, and another popup may cover the button.
+  var left = point.screencol - point.wincol
+  if point.wincol < first || point.wincol > last
+      || screenstring(point.screenrow, left + first) !=# '['
+      || screenstring(point.screenrow, left + last) !=# ']'
+    return []
+  endif
+  return [s_popup, point.screenrow, point.screencol, first]
+enddef
+
+def CanImport(session: dict<any>): bool
+  return session.embedded && session.running && !session.remote && !session.detached
+    && exists('*g:JVideSessionDiagnostics') && exists('*g:JVideCanImportSession')
+    && LocalSource() && g:JVideCanImportSession(session.launch_dir)
+enddef
+
+def TitleAction(target: dict<any>, spot: list<number>, _timer: number)
+  # KeyInputPre runs under textlock. Do not queue a key for a different
+  # popup, or for the editor if the shell exits before the timer fires.
+  if v:dying || mode(1) !~# '^[tn]$' || button isnot target || spot !=# ButtonSpot()
+    return
+  endif
+  if spot[3] == target.first
+    Hide()
+    return
+  endif
+  var index = IndexOfBuffer(target.terminal)
+  if index < 0 || empty(importSource) || s_sessions[index].visit != target.visit
+      || !SessionAlive(s_sessions[index])
+    return
+  endif
+  # Hiding can run user observers. Recheck the originating window and the
+  # exact visit before letting the provider read this one hidden shell.
+  var session = s_sessions[index]
+  var source = importSource
+  Hide()
+  if source !=# LocalContext() || session.visit != target.visit || !CanImport(session)
+      || HiddenSession(IndexOfBuffer(target.terminal)) isnot session
+    Warn('内嵌终端或来源窗口已变化，请重新选择')
+    return
+  endif
+  g:JVideSessionDiagnostics(target.terminal, target.visit, false)
+enddef
+
+def CancelPress()
+  if !empty(pressed)
+    pressed = [-1]
+  endif
+enddef
+
+def TitleInput()
+  if win_getid() != s_popup
+    if !PopupAlive()
+      # popup_clear(true) bypasses a popup's close callback.
+      ForgetButton(s_popup, 0)
+    endif
+    return
+  endif
+  if v:char ==# "\<LeftMouse>"
+    pressed = get(v:event, 'typed', false) && getcharmod() == 0 ? ButtonSpot() : []
+    if !empty(pressed)
+      v:char = "\<Ignore>"
+    endif
+  elseif !empty(pressed)
+    if v:char ==# "\<LeftDrag>"
+      CancelPress()
+      v:char = "\<Ignore>"
+    elseif v:char ==# "\<LeftRelease>"
+      # The regular editor's drag handler re-emits a normal-mode release.
+      if getcharmod() == 0 && (mode(1) ==# 'n' || get(v:event, 'typed', false))
+          && pressed ==# ButtonSpot()
+        timer_start(0, function(TitleAction, [button, pressed]))
+      endif
+      pressed = []
+      v:char = "\<Ignore>"
+    elseif v:char !=# "\<Ignore>"
+      CancelPress()
+    endif
+  endif
+enddef
+
+def SetButton(next: dict<any>)
+  if empty(next) != empty(button)
+    if empty(next)
+      autocmd! simpleterminal_button
+    else
+      autocmd simpleterminal_button KeyInputPre t,n call TitleInput()
+      autocmd simpleterminal_button FocusLost,VimSuspend,CmdlineEnter * call CancelPress()
+    endif
+  endif
+  button = next
+enddef
+
+def ForgetButton(popup: number, _result: any)
+  if popup != s_popup
+    return
+  endif
+  SetButton({})
+  importSource = {}
+  pressed = []
+enddef
+
+def SessionLabel(session: dict<any>, room: number): string
+  var alias = get(session, 'alias', '')
+  var id = '#' .. session.bufnr
+  var name = empty(alias) ? id : id .. ' ' .. alias
+  if !session.running
+    var status = '退出码 ' .. session.status
+    if strwidth(status) > room
+      status = '退出 ' .. session.status
+    endif
+    if strwidth(status .. '  ' .. name) > room
+      return !empty(alias) && strwidth(status .. ' ' .. alias) <= room ? status .. ' ' .. alias : status
+    endif
+    name = status .. '  ' .. name
+  elseif strwidth(name) > room
+    # Aliases are ASCII. Keep the @ and the beginning of the chosen name.
+    return empty(alias) || room < 3 ? id : strlen(alias) <= room
+      ? alias : strpart(alias, 0, room - strwidth('…')) .. '…'
+  endif
+  var space = room - strwidth(name) - 1
+  if space < 2
+    return name
+  endif
+  var leaf = fnamemodify(session.launch_dir, ':h:t')
+  var dir = empty(leaf) ? session.launch_dir : leaf
+  var label = '启动 ' .. strtrans(dir)
+  if strwidth(label) > space
+    label = '…' .. TitleTail(dir, space - strwidth('…'))
+  endif
+  return label ==# '…' ? name : name .. ' ' .. label
+enddef
+
 def PopupTitle(session: dict<any>): string
-  var alias: string = get(session, 'alias', '')
   if !get(session, 'embedded', false)
+    var alias = get(session, 'alias', '')
     var label = strtrans(get(session, 'name', 'terminal'))
     return empty(alias) ? $' {label} ' : $' {alias} · {label} '
   endif
-  if !session.running && session.status != 0
-    return $' 退出码 {session.status}  F8 返回 '
-  endif
-  var prefix = $' #{session.bufnr}'
-  var leaf = fnamemodify(session.launch_dir, ':h:t')
-  var title = (empty(alias) ? '' : alias .. ' · ') .. '启动 ' .. (empty(leaf) ? session.launch_dir : leaf)
-  var hint = '  F8 隐藏 '
-  var width = PopupWidth()
-  var room = width - strwidth(prefix .. ' ' .. hint)
-  if room > 0
-    var shown = strtrans(title)
-    if strwidth(shown) > room
-      shown = '…' .. TitleTail(title, room - strwidth('…'))
-    endif
-    if strwidth(shown) <= room
-      return prefix .. ' ' .. shown .. hint
+  var width = PopupWidth() - (ConfFlag('simpleterminal_border', true) ? 0 : 2)
+  var action = session.running ? '隐藏' : '返回'
+  var input = session.running ? 't' : 'n'
+  var active = s_popup > 0 && win_getid() == s_popup && bufnr() == session.bufnr
+  var mapping = maparg('<F8>', input)
+  var mapped = !active || mapping ==? '<Plug>(simpleterminal-toggle)' || mapping ==? '<Cmd>SimpleTerminalToggle<CR>'
+    || mapping ==? '<C-\><C-N><Cmd>SimpleTerminalToggle<CR>'
+  var clickable = active && ButtonEnabled(input)
+  var hint = mapped ? 'F8 ' .. action : clickable ? action : session.running ? '运行中' : '已退出'
+  if clickable
+    hint = '[ ' .. hint .. ' ]'
+    if width < strwidth(hint) + 10 && !session.running
+      hint = '[ ' .. action .. ' ]'
     endif
   endif
-  if strwidth(prefix .. hint) <= width
-    return prefix .. hint
+  var suffix = clickable ? ' ' .. hint : '  ' .. hint .. ' '
+  var room = width - strwidth(suffix) - 1
+  var read = ' [导入报错]'
+  var showRead = clickable && session.running && !empty(importSource) && room >= strwidth(read) + 16
+  if showRead
+    suffix = read .. suffix
+    room -= strwidth(read)
   endif
-  return width >= strwidth(hint) ? hint : ' F8 '
+  var label = SessionLabel(session, room)
+  if strwidth(label) > room
+    label = ''
+  endif
+  var title = ' ' .. label
+  if clickable && room >= 0
+    var gap = room - strwidth(label)
+    title ..= gap > 0 ? ' ' .. repeat(strwidth('─') == 1 ? '─' : ' ', gap - 1) : ''
+    title ..= suffix
+    var first = width - strwidth(hint) + 2
+    SetButton({title: title, terminal: session.bufnr, visit: session.visit,
+      first: first, last: width + 1, read: showRead ? first - strwidth(read) : 0})
+    return title
+  endif
+  SetButton({})
+  return room >= 0 ? title .. suffix : width >= strwidth(action) ? action : 'F8'
 enddef
 
 def PopupWidth(): number
@@ -434,6 +623,7 @@ def PopupSize(session: dict<any>): dict<any>
 enddef
 
 def ResizePopup()
+  CancelPress()
   if PopupAlive()
     var idx = IndexOfBuffer(winbufnr(s_popup))
     if idx >= 0
@@ -459,6 +649,7 @@ enddef
 
 def OpenPopup(session: dict<any>)
   Hide()
+  importSource = session.embedded && ButtonEnabled('t') && CanImport(session) ? LocalContext() : {}
   s_popup = popup_create(session.bufnr, extend(PopupSize(session), {
     pos: 'center',
     border: ConfFlag('simpleterminal_border', true) ? [1, 1, 1, 1] : [0, 0, 0, 0],
@@ -481,6 +672,10 @@ def OpenPopup(session: dict<any>)
     win_execute(s_popup, 'normal! i')
   endif
   if session.embedded
+    if exists('##KeyInputPre') && exists('*g:VimrcLocalTerminal') && g:VimrcLocalTerminal()
+      popup_setoptions(s_popup, {callback: ForgetButton})
+      RefreshTitle(session)
+    endif
     NotifyLocal('SimpleTerminalLocalShown')
   endif
 enddef
@@ -490,6 +685,7 @@ def RefreshTitle(session: dict<any>)
   # and the popup keeps the title it was created with. Only our own popup, and
   # only when it is showing this very session.
   if PopupAlive() && winbufnr(s_popup) == get(session, 'bufnr', -1)
+    CancelPress()
     popup_setoptions(s_popup, {title: PopupTitle(session)})
   endif
 enddef

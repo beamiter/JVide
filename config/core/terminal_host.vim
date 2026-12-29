@@ -165,7 +165,62 @@ const GUIDE = ['↑↓ j/k 移动', '1–5    选中宿主', 'Tab    项目根�
   'Enter  新开终端窗口', '双击   新开终端窗口', 'a f e  按首字母循环选中',
   'r      刷新宿主路径', '点目录 切换目标目录', '滚轮   移动', 'Esc    取消', 'F1     返回']
 
+def Folder(menu: dict<any>, budget: number): string
+  var name = menu.directory ? '文件目录' : '项目根目录'
+  if strwidth(name) > budget
+    name = menu.directory ? '文件' : '项目'
+  endif
+  var room = min([20, budget - strwidth(name) - 1])
+  if room >= 4
+    var path = Card.Display(fnamemodify(menu.path, ':~'))
+    var shown = Card.Clip(path, room, true)
+    var slash = stridx(shown, '/')
+    name ..= ' ' .. (shown !=# path && slash >= 0 ? '…' .. strpart(shown, slash) : shown)
+  endif
+  return name
+enddef
+
+# The directory is a separate button. Only the fixed captions below can
+# become actions, even for a directory whose name contains a caption.
+def ButtonHeading(menu: dict<any>)
+  var choices = [['[新窗]', '', 'Enter']]
+  if menu.embedded
+    insert(choices, ['[内嵌]', '', 's'])
+  endif
+  if menu.sessions
+    add(choices, ['[会话]', '', 'h'])
+  endif
+  if menu.location
+    add(choices, ['[复制定位]', '', 'y'])
+  endif
+  if menu.copy_dir
+    add(choices, ['[复制 cd]', '', 'd'])
+  endif
+  extend(choices, [['[刷新]', '', 'r'], ['[帮助]', '', 'F1'], ['[关闭]', '', 'Esc']])
+  # Allow for the directory brackets, spacing and the 1/5 counter.
+  var budget = menu.width - (menu.width < 26 ? 9 : 10)
+  var reserve = strwidth(Folder(menu, 20))
+  var buttons: list<string> = []
+  for [label, _, key] in choices
+    var size = strwidth(label) + (empty(buttons) ? 0 : 1)
+    var minimum = key ==# 's' || key ==# 'Enter' ? 4 : reserve
+    if budget >= minimum + size
+      add(buttons, label)
+      budget -= size
+    endif
+  endfor
+  menu.name = '[' .. Folder(menu, budget) .. ']'
+  menu.controls = choices
+  menu.hints = [join(buttons, ' ')]
+enddef
+
 def Heading(menu: dict<any>)
+  if g:VimrcLocalTerminal() && &ttymouse ==# 'sgr' && &mouse =~# '[an]'
+      && get(g:, 'jvide_terminal_mouse', true)
+    ButtonHeading(menu)
+    return
+  endif
+  menu.controls = menu.key_controls
   var actions = 'Tab 切换  Enter 新窗' .. (menu.embedded ? '  s 内嵌' : '')
   var compact = menu.embedded ? 'Tab  Enter  s 内嵌' : 'Tab  Enter'
   var extra = (menu.sessions ? '  h 会话' : '') .. (menu.location ? '  y 复制定位' : '')
@@ -180,17 +235,7 @@ def Heading(menu: dict<any>)
   if budget >= 12 + strwidth(extra)
     budget -= strwidth(extra)
   endif
-  menu.name = menu.directory ? '文件目录' : '项目根目录'
-  if strwidth(menu.name) > budget
-    menu.name = menu.directory ? '文件' : '项目'
-  endif
-  var room = min([20, budget - strwidth(menu.name) - 1])
-  if room >= 4
-    var path = Card.Display(fnamemodify(menu.path, ':~'))
-    var shown = Card.Clip(path, room, true)
-    var slash = stridx(shown, '/')
-    menu.name ..= ' ' .. (shown !=# path && slash >= 0 ? '…' .. strpart(shown, slash) : shown)
-  endif
+  menu.name = Folder(menu, budget)
   menu.hints = empty(extra) ? [] : [actions .. extra .. '  r 刷新  F1  Esc',
     actions .. extra .. '  r 刷新  F1', actions .. extra .. '  F1', actions .. extra,
     compact .. extra .. '  F1', compact .. extra]
@@ -368,6 +413,7 @@ def Pick(directory: bool)
     insert(menu.help, 's      在 Vim 内新建本地 shell', 4)
     insert(menu.help, 'F8     隐藏或恢复内嵌终端', 5)
   endif
+  menu.key_controls = menu.controls
   var id = popup_menu([''], {
     filter: function(HandleKey, [menu]), mapping: false, drag: false, wrap: false,
   })

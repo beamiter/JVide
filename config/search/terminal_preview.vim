@@ -28,7 +28,7 @@ enddef
 # Keep the original source intact. A split made from a two-line quickfix
 # window would only be two lines tall, so split its editor instead.
 def OpenSplit(menu: dict<any>, idx: number, split: string): bool
-  var owner = View.Editor(menu.local)
+  var owner = empty(win_gettype()) ? menu.win : View.Editor(menu.local)
   if owner <= 0 || !empty(win_gettype(owner)) || !empty(getwinvar(owner, '&buftype'))
       || getwinvar(owner, '&previewwindow') || !win_gotoid(owner) || win_getid() != owner
       || !g:VimrcLocalProjectSource(false)
@@ -85,15 +85,28 @@ def Browse(menu: dict<any>, idx: number, preview: number, delta: number)
   endif
 enddef
 
-def Start()
-  var local = win_gettype() ==# 'loclist'
+def g:JVideVisitDiagnostic(local: bool, at: number, preview: bool)
   var list = View.Current(local)
-  if empty(list) || empty(list.paths) || &buftype !=# 'quickfix' || !g:VimrcLocalTerminal()
+  if empty(list) || at < 1 || at > len(list.paths) || !g:VimrcLocalTerminal()
+      || (&buftype ==# 'quickfix' ? win_gettype() !=# (local ? 'loclist' : 'quickfix')
+        : !g:VimrcCanResumeTerminal())
     g:VimrcWarn('请在终端诊断列表中选择一行')
     return
   endif
-  var at = line('.')
-  Preview({list: list, local: local, win: win_getid(), buf: bufnr(), line: at}, at)
+  var menu = {list: list, local: local, win: win_getid(), buf: bufnr(), line: line('.')}
+  if preview
+    Preview(menu, at)
+  else
+    Accept(menu, at)
+  endif
+enddef
+
+def Start()
+  if &buftype !=# 'quickfix'
+    g:VimrcWarn('请在终端诊断列表中选择一行')
+    return
+  endif
+  g:JVideVisitDiagnostic(win_gettype() ==# 'loclist', line('.'), true)
 enddef
 
 command! JVideDiagnosticPreview call Start()

@@ -319,6 +319,13 @@ a line in that split. The action runs on release. A drag cancels it. Set
 g:simpleline_clickable to 0 to disable these status line actions. The
 buffer bar uses its own g:simpletabline_clickable switch.
 
+In local terminal Vim the same g:simpleline_clickable option controls
+the buttons on |:JVideDiagnostics| lists and the |:JVideBuildLog| view.
+These buttons work with |KeyInputPre| and the default SGR mouse mappings
+even on Vim builds without statusline_click. A click must start and end
+on the same cell. Drag the bar to resize a split. With mouse reporting
+disabled or custom mouse mappings in place, the bar shows key hints.
+
 The 目录 button toggles the tree. With a local tree on the left the bar
 can also show 定位 and 刷新 above it. Files take priority in narrow windows.
 The terminal buffer bar reuses an editor already showing the chosen file

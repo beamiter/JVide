@@ -55,6 +55,51 @@ const REOPEN_FILE = 4
 const RESUME_SHELL = 5
 const PICK_SHELL = 6
 const PICK_CLOSED = 7
+const DIAGNOSTIC = 8
+
+# KeyInputPre also works in Vim 9.1 builds without statusline_click.
+# Observe left clicks on a status row. The editor still owns the
+# press, so a drag resizes the split instead of activating the button.
+def g:VimrcDiagnosticClicks(): bool
+  return exists('##KeyInputPre') && get(g:, 'simpleline_terminal_ui', false)
+    && get(g:, 'simpleline_clickable', true) && g:VimrcLocalTerminal() && OwnsRelease()
+enddef
+
+def DiagnosticPress()
+  if v:char !=# "\<LeftMouse>" || !get(v:event, 'typed', false)
+      || mode(1) !=# 'n' || !exists('*g:JVideDiagnosticHit')
+    return
+  endif
+  var point = getmousepos()
+  if point.line != 0 || point.winid <= 0 || point.winrow != winheight(point.winid) + 1
+    return
+  endif
+  # Vim counts rapid clicks in the same cell as double/triple/quadruple
+  # clicks. Allow this only for paging, unless the user mapped the gesture.
+  var mods = getcharmod()
+  if mods != 0
+    if index([32, 64, 96], mods) < 0
+      return
+    endif
+    var prefix = '<' .. (1 + mods / 32) .. '-Left'
+    for key in ['Mouse>', 'Drag>', 'Release>']
+      if !empty(mapcheck(prefix .. key, 'n'))
+        return
+      endif
+    endfor
+  endif
+  var hit = g:JVideDiagnosticHit(mods != 0)
+  if !empty(hit)
+    BarPress({button: 'l', nclicks: 1, mods: ''}, point.winid, DIAGNOSTIC, mods)
+    if !empty(bar_press)
+      extend(bar_press, hit)
+      # A native double press in quickfix opens the row immediately.
+      if mods != 0
+        v:char = "\<Ignore>"
+      endif
+    endif
+  endif
+enddef
 
 def g:VimrcResumePress(info: dict<any>, choose: bool = false): number
   return BarPress(info, win_getid(), choose ? PICK_SHELL : RESUME_SHELL, info.minwid)
@@ -150,6 +195,23 @@ def BarAction(win: number, buf: number, part: number, serial: number)
 enddef
 
 def Keyboard()
+  # Counted releases bypass the plain <LeftRelease> mapping. Run the
+  # same validated command after KeyInputPre leaves textlock.
+  if !empty(bar_press) && bar_press[2] == DIAGNOSTIC && bar_press[3] != 0
+    if v:char ==# "\<LeftDrag>"
+      Stop()
+      return
+    elseif v:char ==# "\<LeftRelease>" && get(v:event, 'typed', false)
+      var point = getmousepos()
+      if bar_press[3] == getcharmod() && bar_press[4] == point.screenrow && bar_press[5] == point.screencol
+        feedkeys(Release(), 'in')
+        v:char = "\<Ignore>"
+      else
+        Stop()
+      endif
+      return
+    endif
+  endif
   # A typed prefix (g, f, a count) can leave Visual mode and the mouse
   # position unchanged. Ignore the mapping result and our own normal! keys.
   # Vim also marks CursorHold as typed when the button outlasts 'updatetime'.
@@ -268,6 +330,11 @@ def Release(): string
   if !empty(press)
     var point = getmousepos()
     if press[4] == point.screenrow && press[5] == point.screencol
+      if press[2] == DIAGNOSTIC
+        # A native release would focus the list before previewing the
+        # source. Only consume a click. A drag has already cancelled it.
+        return "\<Cmd>call JVideDiagnosticClick(" .. string(press[6 :]) .. ")\<CR>"
+      endif
       return "\<LeftRelease>\<Cmd>call " .. expand('<SID>') .. 'BarAction('
         .. join(press[0 : 3], ', ') .. ")\<CR>"
     endif
@@ -304,6 +371,12 @@ def Install()
   xnoremap <silent> <expr> <LeftDrag> <SID>Drag()
   nnoremap <silent> <expr> <LeftRelease> <SID>Release()
   xnoremap <silent> <expr> <LeftRelease> <SID>Release()
+  if exists('##KeyInputPre') && g:VimrcLocalTerminal()
+    augroup jvide_diagnostic_clicks
+      autocmd!
+      autocmd KeyInputPre n call DiagnosticPress()
+    augroup END
+  endif
   augroup jvide_terminal_drag
     autocmd SafeState * call Idle()
     autocmd FocusLost,WinLeave,BufLeave,WinResized,VimResized,VimSuspend,CmdlineEnter * call Stop()

@@ -34,7 +34,8 @@ Requires Vim 9.1 with |+terminal| and |+popupwin|.
                 Inside the popup <F8> does the same, <F7> and <S-F7> cycle.
                 A shell started with s in |:JVideTerminals| closes its
                 popup on success. On failure the popup keeps the output
-                and shows the exit code until you press <F8>.
+                and shows the exit code until you return to the editor.
+                See |simpleterminal-title| for the mouse controls.
 
 :SimpleTerminalShow                             *:SimpleTerminalShow*
 :SimpleTerminalHide                             *:SimpleTerminalHide*
@@ -179,6 +180,25 @@ No keys are bound by default.  Map the <Plug> targets yourself: >
 
 Inside the popup <F8> toggles it and <F7> / <S-F7> cycle. These buffer
 mappings are installed only for keys without a terminal-mode mapping.
+
+                                                *simpleterminal-title*
+In a direct local JVide terminal, an embedded shell shows its number,
+alias and launch directory on the top border. On narrow screens the exit
+code and alias take priority over the directory.
+
+    [ F8 隐藏 ]   Hide the popup and return to the original window. Reopen
+                  it to continue typing in the same shell.
+    [ F8 返回 ]   Return after a failed shell exit.
+    [导入报错]    Hide and read this shell's output into the quickfix list.
+                  This needs a live shell started inside the current
+                  project, a local source window and room for both buttons.
+
+Press and release the left mouse button on the same cell. Dragging cancels
+the click. These controls send no input to the shell. Clicks in the text
+area still belong to the terminal. The buttons require |KeyInputPre|, SGR
+mouse reporting and |g:simpleterminal_border|. They respect personal mouse
+mappings and g:jvide_terminal_mouse. A custom <F8> binding takes priority
+over the default, and the button omits its key hint.
 
 ==============================================================================
 3. OPTIONS                                      *simpleterminal-options*

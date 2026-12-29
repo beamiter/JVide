@@ -1055,7 +1055,7 @@ command TestReset call echoraw("\e]111\x07")
     def embedded_shell(self, edited):
         unchanged = ("tick", "win", "text", "line", "column", "modified", "gutter")
         self.type(" vT")
-        self.wait("embedded shell action", lambda s: "s 内嵌" in s.get("hosts", ""))
+        self.wait("embedded shell action", lambda s: "内嵌" in s.get("hosts", ""))
         self.type("s")
         session = self.wait("shell inside Vim", lambda s: s.get("embedded") and s["mode"] == "t")
         self.type("original=$$; pwd > .inside")

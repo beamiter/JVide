@@ -219,7 +219,7 @@ class Navigation(unittest.TestCase):
         self.assertIn("项目根目录", menu["title"])
         self.assertIn("当前", menu["rows"][menu["at"] - 1])
         self.assertIn("本地构建", menu["rows"][-1])
-        self.click_title(menu, "Tab")
+        self.click_title(menu, "项")
         menu = self.wait(lambda s: "文件目录" in s.get("title", ""))
         self.assertIn("src", menu["title"])
         self.mouse(menu, 5)
@@ -240,8 +240,9 @@ class Navigation(unittest.TestCase):
                   f":edit {folder.name}/cart.py\r")
         original = self.wait(lambda s: s["text"] == "" and s["mode"] == "n")["source"]
         self.send(":JVideTerminals!\r")
-        menu = self.wait(lambda s: "s 内嵌" in s.get("title", "") and "嵌" in s["border"])
-        self.assertIn("Enter", menu["title"])
+        menu = self.wait(lambda s: "[内嵌]" in s.get("title", "") and "嵌" in s["border"])
+        self.assertIn("[新窗]", menu["title"])
+        self.assertNotIn("Enter", menu["title"])
         self.assertIn("结算", menu["title"])
         self.click_title(menu, "嵌")
         shell = self.wait(lambda s: s["mode"] == "t")
@@ -255,16 +256,34 @@ class Navigation(unittest.TestCase):
         self.assertEqual(back["source"], original)
         self.send(":SimpleTerminalKill\r")
 
-    def test_missing_window_keeps_choice_and_clicking_enter_rechecks_program(self):
+    def test_host_caption_help_close_and_keyboard_fallback(self):
+        self.resize(25, 100)
+        self.send(" vT5")
+        menu = self.wait(lambda s: s.get("at") == 5 and "[关闭]" in s.get("title", ""))
+        self.click_title(menu, "帮", 1)
+        help_view = self.wait(lambda s: "按键" in s.get("title", "") and "返" in s["border"])
+        self.click_title(help_view, "返")
+        restored = self.wait(lambda s: s.get("at") == 5 and "关" in s.get("border", []))
+        self.click_title(restored, "关")
+        self.assertEqual(self.wait(lambda s: "kind" not in s)["source"], self.origin)
+        self.send(":set mouse=\r vT")
+        keys = self.wait(lambda s: "Enter 新窗" in s.get("title", ""))
+        self.assertNotIn("[新窗]", keys["title"])
+        self.send("\t")
+        self.wait(lambda s: "文件目录" in s.get("title", ""))
+        self.send("q")
+        self.assertEqual(self.wait(lambda s: "kind" not in s)["source"], self.origin)
+
+    def test_missing_window_keeps_choice_and_clicking_new_window_rechecks_program(self):
         home = self.state.parent
         checkout = home / "JVide"
         (checkout / "utils").mkdir(parents=True)
         shutil.copy2(ROOT / "utils/jvide", checkout / "utils/jvide")
         self.resize(25, 100)
         self.send(":let g:jvide_root = $HOME .. '/JVide'\r:let $PATH = $HOME\r vT")
-        menu = self.wait(lambda s: "Enter 新窗" in s.get("title", ""))
+        menu = self.wait(lambda s: "[新窗]" in s.get("title", ""))
         self.assertIn("未找到", menu["rows"][1])
-        self.click_title(menu, "Enter")
+        self.click_title(menu, "新")
         self.send("3\t")
         kept = self.wait(lambda s: s.get("at") == 3 and "文件目录" in s["title"])
         self.assertEqual(menu["id"], kept["id"])
@@ -273,7 +292,7 @@ class Navigation(unittest.TestCase):
         host = home / "ember"
         host.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/opened\"\n")
         host.chmod(0o700)
-        self.click_title(kept, "Enter", offset=7)
+        self.click_title(kept, "窗", offset=1)
         self.wait(self.host_arguments_ready)
         self.assertEqual((home / "opened").read_text().splitlines(), ["--terminal", "--", str(home)])
 
@@ -309,7 +328,7 @@ class Navigation(unittest.TestCase):
         host.chmod(0o700)
         self.resize(25, 100)
         self.send(":let g:jvide_root = $HOME .. '/JVide'\r:let $PATH = $HOME\r:JVideTerminals!\r")
-        menu = self.wait(lambda s: "r 刷新" in s.get("title", "") and "刷" in s["border"])
+        menu = self.wait(lambda s: "[刷新]" in s.get("title", "") and "刷" in s["border"])
         self.assertIn("PATH", menu["rows"][1])
         host.rename(home / "frost")
         self.send("\r")  # vanished after opening, so update all rows and keep the menu

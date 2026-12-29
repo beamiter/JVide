@@ -124,14 +124,14 @@ to see which launch mode will be used.
                         Press a, f or e to cycle by initial. Press r to
                         check all launchers again without losing your
                         selection or changing the target directory.
-                        Enter, a click on the Enter hint or a double-click
-                        opens the selected host. Missing hosts leave the
-                        picker open. With |+terminal|, s starts a local
+                        Click [新窗], double-click a host or press Enter
+                        to open a new window. Missing hosts leave the
+                        picker open. With |+terminal|, [内嵌] or s starts a local
                         |simpleterminal| shell in Vim at the shown directory,
                         regardless of the selected host. F8 hides or restores
                         that shell. Click the resume button on the buffer
                         bar to return to the same running shell. For
-                        multiple shells, click the count or press h to
+                        multiple shells, click [会话] or press h to
                         choose by alias or launch directory. See
                         |:SimpleTerminalLocal| and |:SimpleTerminalToggle|.
                         Press y for |:JVideCopyLocation|, then choose a
@@ -207,6 +207,20 @@ Terminal results show the severity, file, position and message. Long
 names keep distinguishing directories where possible. Shortening a row
 does not change the original result or its jump target. An explicit
 'quickfixtextfunc' takes precedence.
+
+In a local embedded shell, click [导入报错] on the top border to hide
+the shell and import its results. See |simpleterminal-title|.
+
+In direct terminal Vim the diagnostic status line offers mouse buttons.
+With the source focused, click ‹ or › to jump to a result. In the list
+or log, the arrows only move the cursor. Click [预览] to preview, [打开]
+to open the selection, [日志] to see the build output or [返回] to go
+back to the original view. For a live shell, [原终端] resumes the same
+process and [刷新] reads its output again from the source window.
+
+[关闭] hides the list. [清除] also clears the current diagnostics and
+keeps the previous results in list history. The buttons adapt to the
+available width. See |g:simpleline_clickable| for mouse requirements.
 
                                                *:JVideDiagnosticPreview*
 :JVideDiagnosticPreview

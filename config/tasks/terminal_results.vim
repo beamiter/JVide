@@ -48,12 +48,19 @@ def HiddenVisit(ctx: dict<any>): number
   return get(HiddenShell(ctx), 'visit', -1)
 enddef
 
+# With the workbench disabled no project is cached. Keep the UI available
+# and defer filesystem checks until the user invokes the action.
+def MayMatchProject(root: string, win: number = 0): bool
+  var cached = g:VimrcCachedRoot(win)
+  return !empty(root) && (empty(cached) || cached ==# root)
+enddef
+
 def g:JVideCanRefreshDiagnostics(location: bool): bool
   if !g:VimrcCanResumeTerminal()
     return false
   endif
   var ctx = ShellContext(location)
-  return !empty(ctx) && ctx.root ==# g:VimrcCachedRoot() && HiddenVisit(ctx) > 0
+  return !empty(ctx) && MayMatchProject(ctx.root) && HiddenVisit(ctx) > 0
 enddef
 
 # A quickfix panel has no permanent owner. Require the editor from which
@@ -87,10 +94,7 @@ def OriginalShell(location: bool, opening: bool = false): dict<any>
     return {}
   endif
   if !opening
-    # With the workbench disabled no project is cached. Keep the binding
-    # available and defer filesystem checks until the user invokes it.
-    var cached = g:VimrcCachedRoot(owner)
-    return empty(cached) || cached ==# ctx.root ? HiddenShell(ctx) : {}
+    return MayMatchProject(ctx.root, owner) ? HiddenShell(ctx) : {}
   endif
   # Read the actual project on demand. Do not switch windows to open the
   # popup: F8 should return to the same panel, on the same row.
@@ -160,7 +164,10 @@ def Clearable(location: bool, cached: bool): dict<any>
       || TerminalView.Shell(ctx) !=# get(record, 'shell', {})
     return {}
   endif
-  var root = cached ? g:VimrcCachedRoot() : g:VimrcProjectRoot('', true)
+  if cached
+    return MayMatchProject(record.root) ? record : {}
+  endif
+  var root = g:VimrcProjectRoot('', true)
   return !empty(root) && root ==# record.root ? record : {}
 enddef
 
@@ -384,6 +391,13 @@ def ShellDirectory(root: string, path: string): string
     # The directory may have disappeared or become a cyclic symlink.
   endtry
   return ''
+enddef
+
+# Called in the source window before the embedded shell opens. Import()
+# checks the actual session and project again after the popup closes.
+def g:JVideCanImportSession(cwd: string): bool
+  return g:VimrcLocalTerminal() && Source()
+    && !empty(ShellDirectory(g:VimrcProjectRoot('', true), cwd))
 enddef
 
 def Complete(lead: string, _cmd: string, _pos: number): list<string>

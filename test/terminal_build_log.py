@@ -22,7 +22,7 @@ function! LogState() abort
   let q = getqflist({'idx':0, 'items':0, 'id':0})
   let state = {'tty': VimrcLocalTerminal(), 'err': v:errmsg,
         \ 'preview_key': maparg('P', 'n'), 'location': getloclist(0, {'idx':0}).idx,
-        \ 'status': [], 'windows': winnr('$'), 'tabs': tabpagenr('$'),
+        \ 'status': [], 'bars': [], 'windows': winnr('$'), 'tabs': tabpagenr('$'),
         \ 'top': line('w0'), 'relative': &relativenumber,
         \ 'file': expand('%:t'), 'text': getline('.'), 'pos': [line('.'), col('.')],
         \ 'id': q.id, 'idx': q.idx, 'items': map(q.items, {_, r -> [r.type, r.text]}),
@@ -32,8 +32,9 @@ function! LogState() abort
   for win in getwininfo()
     if win.tabnr == tabpagenr() && win.winnr > 0
       let row = win.winrow + win.height
-      call add(state.status, join(map(range(win.wincol, win.wincol + win.width - 1),
-            \ {_, col -> screenstring(row, col)}), ''))
+      let cells = map(range(win.wincol, win.wincol + win.width - 1), {_, col -> screenstring(row, col)})
+      call add(state.status, join(cells, ''))
+      call add(state.bars, [row, win.wincol, cells])
     endif
   endfor
   if has('signs')
@@ -108,6 +109,117 @@ class BuildLog(unittest.TestCase):
         self.assertFalse((self.home / "BAD").exists())
         self.assertEqual(self.first.read_text(), "first\nsecond\n")
 
+    @staticmethod
+    def click(state, label, panel=-1, offset=0):
+        row, start, cells = state["bars"][panel]
+        # Use screen cells, including the second half of a wide character.
+        col = start + cells.index(label) + offset
+        return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
+
+    def test_diagnostics_mouse_round_trip_across_hosts(self):
+        data = "test.ts:1:1: warning: first\n../单价 #.rs:2:3: error: second\n".encode()
+        for host in HOSTS:
+            with self.subTest(host=host):
+                self.launch(host, data, settings="set mousetime=0\n")
+                source = self.state(b"A dirty\x1b")
+                for label in ("E 1", "W 1", "[日志]", "[预览]", "[关闭]"):
+                    self.assertIn(label, source["status"][-1])
+                self.assertNotIn("Space", source["status"][-1])
+                cancel = self.state(self.click(source, "预", offset=1) + b"]q")
+                for field in ("file", "kind", "id", "idx", "modified", "pos", "text"):
+                    self.assertEqual(cancel[field], source[field], field)
+                log = self.state(self.click(cancel, "志"))
+                self.assertEqual(log["kind"], "nofile")
+                moved = self.state(self.click(log, "›", 0))
+                self.assertEqual((moved["pos"], moved["idx"]), ([2, 1], 1))
+                back = self.state(self.click(moved, "返", 0))
+                self.assertEqual((back["text"], back["pos"]), (source["text"], source["pos"]))
+                next_file = self.state(self.click(back, "›"))
+                self.assertEqual((next_file["file"], next_file["pos"]), (self.first.name, [2, 3]))
+                previous = self.state(self.click(next_file, "‹"))
+                self.assertTrue(previous["modified"])
+                panel = self.state(b"\x17j")
+                cursor = self.state(self.click(panel, "›"))
+                self.assertEqual((cursor["kind"], cursor["pos"][0], cursor["idx"]), ("quickfix", 2, 1))
+                selected = self.state(self.click(cursor, "打"))
+                self.assertEqual((selected["file"], selected["idx"]), (self.first.name, 2))
+                hidden = self.state(self.click(selected, "关"))
+                self.assertEqual((hidden["windows"], hidden["items"]), (1, source["items"]))
+                self.quit()
+                self.doCleanups()
+
+    def test_last_window_offers_to_open_the_result_without_an_invalid_close_button(self):
+        self.launch("anvil", b"test.ts:1:1: error: first\n")
+        only = self.state(b"\x17j:only\r")
+        self.assertEqual((only["kind"], only["windows"]), ("quickfix", 1))
+        self.assertNotIn("[关闭]", only["status"][0])
+        self.assertEqual(self.state(self.click(only, "打"))["file"], "test.ts")
+        self.quit()
+
+    def test_rapid_arrow_clicks_keep_focus_and_advance_once_per_release(self):
+        data = b"test.ts:1:1: warning: first\ntest.ts:1:2: error: second\ntest.ts:1:3: warning: last\n"
+        self.launch("forge", data)
+        source = self.state(b"")
+        third = self.state(self.click(source, "›") * 2)
+        self.assertEqual((third["kind"], third["idx"]), ("", 3))
+        log = self.state(self.click(third, "志"))
+        first = self.state(self.click(log, "‹", 0) * 2)
+        self.assertEqual((first["kind"], first["pos"], first["idx"]), ("nofile", [1, 1], 3))
+        panel = self.state(self.click(first, "返", 0) + b"\x17jgg")
+        last = self.state(self.click(panel, "›") * 2)
+        self.assertEqual((last["kind"], last["pos"][0], last["idx"]), ("quickfix", 3, 3))
+        self.quit()
+
+    def test_mouse_uses_the_correct_location_stack_and_keeps_quickfix(self):
+        self.launch("aether", b"test.ts:1:1: error: old\n", settings="set mousetime=0\n")
+        (self.home / "local.log").write_text("out/test.ts:1:1: warning: local\n单价 #.rs:2:3: another\n")
+        both = self.state(b":JVideDiagnostics! local.log\r")
+        bar = next(i for i, text in enumerate(both["status"]) if "窗口诊断" in text)
+        self.assertIn("E 0  W 1", both["status"][bar])
+        moved = self.state(self.click(both, "›", bar))
+        self.assertEqual((moved["location"], moved["idx"], moved["file"]), (2, 1, self.first.name))
+        cleared = self.state(self.click(moved, "清", bar))
+        self.assertEqual((cleared["location"], cleared["windows"]), (0, 2))
+        self.assertEqual(cleared["items"], both["items"])
+        self.assertEqual(self.state(b":lolder\r")["location"], 2)
+        self.quit()
+
+    def test_bar_clicks_yield_to_personal_settings_and_dragging(self):
+        data = b"test.ts:1:1: error: first\ntest.ts:1:1: warning: second\n"
+        self.launch("ember", data, settings="set mousetime=0\n")
+        log = self.state(b" vB")
+        row, start, cells = log["bars"][0]
+        col = start + cells.index("返")
+        resized = self.state((f"\x1b[<0;{col};{row}M\x1b[<32;{col};{row-1}M"
+                              f"\x1b[<0;{col};{row-1}m").encode())
+        self.assertEqual(resized["kind"], "nofile")
+        self.assertEqual(resized["bars"][0][0], row-1)
+        down, up = self.click(resized, "返", 0).split(b"M")
+        moved = self.state(down + b"Mj" + up)
+        self.assertEqual(moved["kind"], "nofile")
+        guide = self.state(b":let g:simpleline_clickable = 0\r")
+        self.assertNotIn("[返回]", guide["status"][0])
+        self.assertIn("q 返回", guide["status"][0])
+        self.assertIn("P 预览", guide["status"][0])
+        personal = self.state(b":let g:simpleline_clickable = 1\r:nnoremap <LeftMouse> <Nop>\r")
+        self.assertIn("q 返回", personal["status"][0])
+        self.quit()
+
+    def test_narrow_bar_preserves_click_targets_and_respects_double_width(self):
+        for width in (24, 32, 48):
+            with self.subTest(width=width):
+                self.launch("anvil", b"test.ts:1:1: error: first\ntest.ts:1:1: warning: next\n", width=width)
+                state = self.state(b":set listchars= fillchars= ambiwidth=double\r")
+                self.assertIn("1/2", state["status"][-1])
+                self.assertIn("[关闭]", state["status"][-1])
+                if "›" in state["status"][-1]:
+                    state = self.state(self.click(state, "›"))
+                    self.assertEqual(state["idx"], 2)
+                closed = self.state(self.click(state, "关", offset=1))
+                self.assertEqual(closed["windows"], 1)
+                self.quit()
+                self.doCleanups()
+
     def test_pipeline_jumps_from_each_host_and_preserves_the_log(self):
         data = ("building\r\n\x1b[31merror[E0001]: bad value\x1b[0m\r\n"
                 "   --> ../单价 #.rs:2:4\r\nlink.rs:1: excluded\r\n"
@@ -150,18 +262,18 @@ class BuildLog(unittest.TestCase):
                 "test.ts:1:1: warning: two\n../单价 #.rs:2:4: error: three\nend\n").encode()
         self.launch("ember", data)
         source = self.state(b":call append('$', repeat(['a long line'], 80))\r53Gzt3l")
-        self.assertIn("Space vB", source["status"][-1])
+        self.assertIn("[日志]", source["status"][-1])
         log = self.state(b" vB]q")
         self.assertEqual((log["pos"], log["idx"]), ([4, 1], 1))
         self.assertFalse(log["relative"])
-        for label in ("构建日志 2/3", "E 2", "W 1", "P 预览", "q 返回"):
+        for label in ("构建日志", "‹ 2/3 ›", "E 2", "W 1", "[预览]", "[返回]"):
             self.assertIn(label, log["status"][0])
         for keys, line in ((b"3G[q", 2), (b"[q", 5), (b"2]q", 4), (b"2[q", 5),
                            (b"]e", 2), (b"[e", 5), (b"3G]e", 5), (b"gg[q", 5), (b"G]q", 2)):
             state = self.state(keys)
             self.assertEqual((state["kind"], state["pos"], state["idx"]), ("nofile", [line, 1], 1))
         context = self.state(b"3GP")
-        self.assertNotIn("P 预览", context["status"][0])
+        self.assertNotIn("[预览]", context["status"][0])
         back = self.state(b"q")
         for field in ("file", "text", "modified", "pos", "top", "relative", "id", "idx", "windows"):
             self.assertEqual(source[field], back[field], field)
@@ -243,7 +355,7 @@ class BuildLog(unittest.TestCase):
                     setup = b":cclose\r:JVideDiagnostics! local.log\r"
                 opened = self.state(b"A dirty\x1b" + setup + b"\x17j")
                 self.assertEqual(opened["kind"], "quickfix")
-                self.assertIn("P 预览", opened["status"][-1])
+                self.assertIn("[预览]", opened["status"][-1])
                 cancelled = self.state(b"P]q")
                 for key in ("kind", "idx", "location", "pos", "id", "windows", "text"):
                     self.assertEqual(cancelled[key], opened[key], key)
@@ -328,8 +440,9 @@ class BuildLog(unittest.TestCase):
         data = b"test.ts:1:1: warning: one\n"
         self.launch("anvil", data, width=30)
         narrow = self.state(b" vB]e")
-        self.assertIn("日志 1/1", narrow["status"][0])
-        self.assertIn("q 返回", narrow["status"][0])
+        self.assertIn("日志", narrow["status"][0])
+        self.assertIn("1/1", narrow["status"][0])
+        self.assertIn("[返回]", narrow["status"][0])
         self.assertNotIn("[Scratch]", narrow["status"][0])
         self.quit()
         self.doCleanups()
@@ -348,7 +461,7 @@ class BuildLog(unittest.TestCase):
         self.assertEqual((guarded["file"], guarded["text"]), ("test.ts", kept["text"]))
         missing = self.state(b":setlocal bufhidden=\r vB:bwipeout! #\rq")
         self.assertEqual(missing["kind"], "nofile")
-        self.assertIn("q 关闭", missing["status"][0])
+        self.assertIn("[关闭]", missing["status"][0])
         self.quit()
 
     def test_log_without_results_is_readable_and_does_not_open_external_paths(self):
@@ -358,7 +471,7 @@ class BuildLog(unittest.TestCase):
         self.assertEqual(log["text"], "completed")
         status = self.state(b"")["status"][0]
         self.assertIn("无可跳转位置", status)
-        self.assertIn("q 关闭", status)
+        self.assertIn("[关闭]", status)
         os.write(self.fd, b"q")
         read_until(self.fd)
         self.assertEqual(self.proc.wait(5), 0)

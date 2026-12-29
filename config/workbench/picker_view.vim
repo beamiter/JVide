@@ -298,13 +298,15 @@ export def MenuTitle(menu: dict<any>, name: string, width: number, counter: stri
     var left = prefix .. hint
     if strwidth(left .. counter) + pad + 1 <= width
       # Only the hints are buttons, never "F1" or "Esc" in a search.
-      for [key, label] in [['F1', ' 帮助'], ['Esc', ' 返回']] + get(menu, 'controls', [])
+      for control in [['F1', ' 帮助'], ['Esc', ' 返回']] + get(menu, 'controls', [])
+        var [key, label] = control[: 1]
         # Match whole keys so the s in Esc is never a launch button.
         var offset = stridx(' ' .. hint .. ' ', ' ' .. key .. ' ')
         if offset >= 0
           var start = 1 + strwidth(prefix .. strpart(hint, 0, offset))
           var text = stridx(hint, key .. label) == offset ? key .. label : key
-          menu.buttons[key] = [start, start + strwidth(text)]
+          # A visible button can use a caption instead of a key name.
+          menu.buttons[get(control, 2, key)] = [start, start + strwidth(text)]
         endif
       endfor
       return Pad(left, width - strwidth(counter) - pad) .. counter .. repeat(' ', pad)

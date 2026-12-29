@@ -11,6 +11,56 @@ class Diagnostics(unittest.TestCase):
     launch = terminal_host.Host.launch
     quit = terminal_host.Host.quit
 
+    def test_shell_buttons_on_the_diagnostic_bar(self):
+        def snapshot(keys):
+            self.send(keys + b":call Snapshot()\r", b"[buttons-ready]")
+            state = json.loads((self.log.parent / "bar").read_text())
+            self.assertEqual(state["err"], "")
+            return state
+
+        def click(state, name):
+            x = state["cells"].index(name) + 1
+            row = state["row"]
+            return f"\x1b[<0;{x};{row}M\x1b[<0;{x};{row}m".encode()
+
+        for local in (False, True):
+            with self.subTest(location=local):
+                self.launch("forge", "let g:simpleterminal_shell = '/bin/sh'\nset mousetime=0",
+                            VIMRC_SKIP_PLUGINS="0", local=r"""
+function! Snapshot() abort
+  redraw!
+  let state = {'row':&lines-1, 'err':v:errmsg, 'kind':&buftype, 'source':getline('.'),
+        \ 'size':len(getqflist()) + len(getloclist(0)), 'win':win_getid(), 'count':winnr('$')}
+  let state.cells = map(range(1,&columns), {_, col -> screenstring(state.row, col)})
+  call writefile([json_encode(state)], $HOME .. '/bar')
+  call echoraw('[buttons-ready]')
+endfunction
+""")
+                self.send(b"A dirty\x1b vTs", "F8 隐藏".encode())
+                self.send(b"pid=$$; printf '\\nsrc/text.txt:1:2: warning: original\\n'; echo first-'ready'\r",
+                          b"first-ready")
+                source = snapshot(b"\x1b[19~" + (b" vQ" if local else b" vq"))
+                self.assertIn("E 0  W 1", "".join(source["cells"]))
+                self.send(click(source, "原"), "F8 隐藏".encode())
+                self.send(b'test "$pid" = "$$" && printf "\\nsrc/text.txt:1:3: error: next\\n"; '
+                          b"echo same-'shell'\r", b"same-shell")
+                refreshed = snapshot(b"\x1b[19~" + click(source, "刷"))
+                self.assertEqual(refreshed["size"], 2)
+                self.assertIn("E 1  W 1", "".join(refreshed["cells"]))
+                self.assertEqual(refreshed["win"], source["win"])
+                panel = snapshot(b"\x17j2G")
+                self.assertEqual(panel["kind"], "quickfix")
+                self.send(click(panel, "原"), "F8 隐藏".encode())
+                restored = snapshot(b"\x1b[19~")
+                for field in ("win", "kind", "source", "size"):
+                    self.assertEqual(restored[field], panel[field])
+                back = snapshot(b"\x17k")
+                cleared = snapshot(click(back, "清"))
+                self.assertEqual((cleared["count"], cleared["size"], cleared["source"]), (1, 0, "initial dirty"))
+                snapshot(b":SimpleTerminalKill\r")
+                self.quit()
+                self.doCleanups()
+
     def test_hidden_shell_to_source_and_back(self):
         for host in terminal_host.HOSTS:
             with self.subTest(host=host):
@@ -209,7 +259,8 @@ endfunction
         self.send(b":call echoraw('[root=' .. VimrcCachedRoot() .. ']')\r", b"[root=]")
         self.send(b":call simpleterminal#OpenLocal(VimrcProjectRoot('', v:true))\r", "F8 隐藏".encode())
         self.send(b"original=$$; printf '\\n%s\\n' 'src/text.txt:1:2: original'; echo built-'one'\r", b"built-one")
-        self.refresh_state(b"\x1b[19~:JVideDiagnostics\r:cclose\r:JVideDiagnostics!\r:lclose\r")
+        source = self.refresh_state(b"\x1b[19~:JVideDiagnostics\r:cclose\r:JVideDiagnostics!\r:lclose\r")
+        self.assertEqual(source["can"], [True, True])
         for panel, close, bang in ((b":copen\r", b":cclose\r", ""), (b":lopen\r", b":lclose\r", "!")):
             opened = self.panel_state(panel)
             self.assertEqual(opened["key"], f"<Cmd>JVideDiagnosticsShell{bang}<CR>")

@@ -1,6 +1,7 @@
 vim9script
 
 import './task_results.vim' as Results
+import './diagnostic_bar.vim' as Bar
 import '../search/terminal_view.vim' as TerminalView
 
 # Resolve the history number afresh. Another command may have replaced the
@@ -20,101 +21,236 @@ def g:JVideHasBuildLog(): bool
     && (bufnr() == buf || (g:VimrcLocalSource(false) && empty(win_gettype()) && !&previewwindow))
 enddef
 
-# The statusline may be drawn from a different window. Only read metadata,
-# never the contents of a log, a quickfix list or a source file on redraw.
-def g:JVideDiagnosticsStatus(win: number, width: number): string
+# Keep the keyboard guide on terminals without mouse reporting and when
+# personal mappings own a gesture. In a direct shell the same panel also
+# provides the metadata for a row of mouse controls.
+def Clickable(): bool
+  return exists('*g:VimrcDiagnosticClicks') && g:VimrcDiagnosticClicks() && &laststatus != 3
+enddef
+
+def LogPanel(panel: dict<any>, win: number, log: dict<any>)
+  var back = get(get(w:, 'jvide_build_return', {}), 'win', 0) == win ? '返回' : '关闭'
+  if panel.active
+    add(panel.actions, back)
+    add(panel.hints, 'q ' .. back)
+  endif
+  panel.title = '构建日志'
+  panel.short = '日志'
+  panel.total = len(log.lines)
+  panel.id = get(log, 'id', 0)
+  panel.tick = log.changed
+  if panel.total == 0
+    panel.detail = '无可跳转位置'
+    if panel.active
+      add(panel.hints, '/ 搜索')
+    endif
+  elseif getbufvar(winbufnr(win), 'changedtick') != log.changed || empty(History(log))
+    panel.detail = '结果已变化'
+  else
+    panel.idx = get(log.positions, line('.', win), 0)
+    panel.pos = (panel.idx > 0 ? string(panel.idx) : '-') .. '/' .. panel.total
+    panel.counts = {E: len(log.errors), W: log.warnings}
+    if panel.active
+      panel.step = panel.total > 1 || panel.idx == 0
+      if panel.idx > 0
+        extend(panel.actions, ['预览', '打开'])
+        extend(panel.hints, ['P 预览', '回车 打开'])
+      endif
+      add(panel.hints, '[q ]q 定位')
+      if !empty(log.errors)
+        add(panel.hints, '[e ]e 错误')
+      endif
+    endif
+  endif
+enddef
+
+def ListPanel(panel: dict<any>, win: number, info: dict<any>)
+  var local = panel.local
+  panel.title = local ? '窗口诊断' : '终端诊断'
+  panel.short = local ? '窗口' : '诊断'
+  panel.idx = panel.active ? line('.', win) : info.idx
+  panel.total = info.size
+  panel.pos = panel.idx .. '/' .. info.size
+  panel.id = info.id
+  panel.tick = info.changedtick
+  # A location list belongs to its original editor. Reading Current() in
+  # another split would offer to operate on a completely different stack.
+  if !panel.active && ((local && get(info, 'filewinid', 0) != win_getid())
+      || !empty(win_gettype()) || !g:VimrcLocalSource(false))
+    return
+  endif
+  var list = TerminalView.Current(local)
+  var tracked = !empty(list) && list.id == info.id && list.tick == info.changedtick
+  var can_visit = tracked && exists('*g:JVideVisitDiagnostic') && (panel.active || g:VimrcCanResumeTerminal())
+  panel.step = can_visit && info.size > 1
+  if tracked
+    panel.counts = get(list, 'counts', {})
+  endif
+  # After :only the list may be the last window. :cclose and :lclose
+  # would raise E444, but the user can still open a result.
+  var closable = winnr('$') > 1
+  if closable
+    add(panel.actions, '关闭')
+  endif
+  if panel.active
+    add(panel.hints, '回车 打开')
+    if can_visit
+      extend(panel.actions, ['预览', '打开'])
+      if maparg('P', 'n') ==# '<Cmd>JVideDiagnosticPreview<CR>'
+        add(panel.hints, 'P 预览')
+      endif
+    endif
+    if has_key(info.context, 'session') && exists('*g:JVideCanResumeDiagnostics')
+        && g:JVideCanResumeDiagnostics(local)
+      add(panel.actions, '原终端')
+      if maparg('s', 'n') ==# '<Cmd>JVideDiagnosticsShell' .. (local ? '!' : '') .. '<CR>'
+        add(panel.hints, 's 原终端')
+      endif
+    endif
+    if closable
+      add(panel.hints, 'q 关闭')
+    endif
+    return
+  endif
+  if has_key(info.context, 'log') && g:JVideHasBuildLog()
+      && get(getbufvar(g:jvide_build_log_buffer, 'jvide_build_log', {}), 'id', 0) == info.id
+    add(panel.actions, '日志')
+    if maparg(' vB', 'n') ==# '<Cmd>JVideBuildLog<CR>'
+      add(panel.hints, 'Space vB 日志')
+    endif
+  endif
+  add(panel.hints, local ? '[l ]l 跳转' : '[q ]q 跳转')
+  if has_key(info.context, 'session') && exists('*g:JVideCanRefreshDiagnostics')
+      && g:JVideCanRefreshDiagnostics(local)
+    add(panel.actions, '刷新')
+    if maparg(local ? ' vG' : ' vg', 'n') ==# '<Cmd>JVideDiagnosticsRefresh' .. (local ? '!' : '') .. '<CR>'
+      add(panel.hints, local ? 'Space vG 刷新' : 'Space vg 刷新')
+    endif
+    if tracked
+      add(panel.actions, '原终端')
+      if maparg(local ? ' vJ' : ' vj', 'n') ==# '<Cmd>JVideDiagnosticsShell' .. (local ? '!' : '') .. '<CR>'
+        add(panel.hints, local ? 'Space vJ 原终端' : 'Space vj 原终端')
+      endif
+    endif
+  endif
+  if can_visit
+    add(panel.actions, '预览')
+  endif
+  if tracked && exists('*g:JVideCanClearDiagnostics') && g:JVideCanClearDiagnostics(local)
+    add(panel.actions, '清除')
+  endif
+enddef
+
+# Status redraws only use metadata. Counts are captured once at import.
+def Panel(win: number): dict<any>
   var buf = winbufnr(win)
-  var active = win == win_getid()
-  var title: string
-  var detail = ''
-  var hints: list<string> = []
-  if buf == get(g:, 'jvide_build_log_buffer', -1)
+  var panel: dict<any> = {active: win == win_getid(), local: win_gettype(win) ==# 'loclist',
+    log: buf == get(g:, 'jvide_build_log_buffer', -1), short: '诊断', title: '', detail: '',
+    hints: [], actions: [], step: false, counts: {}, idx: 0, pos: ''}
+  if panel.log
     var log = getbufvar(buf, 'jvide_build_log', {})
     if empty(log)
-      return ''
+      return {}
     endif
-    title = width < 36 ? '日志' : '构建日志'
-    var total = len(log.lines)
-    if active
-      add(hints, get(get(w:, 'jvide_build_return', {}), 'win', 0) == win ? 'q 返回' : 'q 关闭')
-    endif
-    if total == 0
-      detail = '无可跳转位置'
-      if active
-        add(hints, '/ 搜索')
-      endif
-    elseif getbufvar(buf, 'changedtick') != log.changed || empty(History(log))
-      detail = '结果已变化'
-    else
-      var idx = get(log.positions, line('.', win), 0)
-      title ..= ' ' .. (idx > 0 ? string(idx) : '-') .. '/' .. total
-      detail = 'E ' .. len(log.errors) .. '  W ' .. log.warnings
-      if active
-        if idx > 0
-          extend(hints, ['P 预览', '回车 打开'])
-        endif
-        add(hints, '[q ]q 定位')
-        if !empty(log.errors)
-          add(hints, '[e ]e 错误')
-        endif
-      endif
-    endif
+    LogPanel(panel, win, log)
   elseif getbufvar(buf, '&buftype') ==# 'quickfix'
-    var local = win_gettype(win) ==# 'loclist'
-    var fields = {context: 0, idx: 0, size: 0}
-    var info = local ? getloclist(win, extend(fields, {filewinid: 0})) : getqflist(fields)
+    var fields = {context: 0, idx: 0, size: 0, id: 0, changedtick: 0}
+    var info = panel.local ? getloclist(win, extend(fields, {filewinid: 0})) : getqflist(fields)
     if !TerminalView.Applies(get(info, 'context', {})) || info.size == 0
-      return ''
+      return {}
     endif
-    var idx = active ? line('.', win) : info.idx
-    title = (width < 24 ? '诊断 ' : local ? '窗口诊断 ' : '终端诊断 ') .. idx .. '/' .. info.size
-    if active
-      add(hints, '回车 打开')
-      if maparg('P', 'n') ==# '<Cmd>JVideDiagnosticPreview<CR>' && !empty(TerminalView.Current(local))
-        add(hints, 'P 预览')
-      endif
-      if has_key(info.context, 'session') && exists('*g:JVideCanResumeDiagnostics')
-          && maparg('s', 'n') ==# '<Cmd>JVideDiagnosticsShell' .. (local ? '!' : '') .. '<CR>'
-          && g:JVideCanResumeDiagnostics(local)
-        add(hints, 's 原终端')
-      endif
-      add(hints, 'q 关闭')
-    elseif (!local || get(info, 'filewinid', 0) == win_getid())
-        && empty(win_gettype()) && g:VimrcLocalSource(false)
-      if has_key(info.context, 'log') && g:JVideHasBuildLog()
-          && maparg(' vB', 'n') ==# '<Cmd>JVideBuildLog<CR>'
-        add(hints, 'Space vB 日志')
-      endif
-      add(hints, local ? '[l ]l 跳转' : '[q ]q 跳转')
-      if has_key(info.context, 'session') && exists('*g:JVideCanRefreshDiagnostics')
-          && g:JVideCanRefreshDiagnostics(local)
-        if maparg(local ? ' vG' : ' vg', 'n') ==# '<Cmd>JVideDiagnosticsRefresh' .. (local ? '!' : '') .. '<CR>'
-          add(hints, local ? 'Space vG 刷新' : 'Space vg 刷新')
-        endif
-        # Refresh can rebuild tracking after an external index change.
-        # Returning to a shell requires the unmodified list right now.
-        if !empty(TerminalView.Current(local))
-            && maparg(local ? ' vJ' : ' vj', 'n') ==# '<Cmd>JVideDiagnosticsShell' .. (local ? '!' : '') .. '<CR>'
-          add(hints, local ? 'Space vJ 原终端' : 'Space vj 原终端')
-        endif
-      endif
-    endif
+    ListPanel(panel, win, info)
   else
+    return {}
+  endif
+  return panel
+enddef
+
+def g:JVideDiagnosticsStatus(win: number, width: number): string
+  var panel = Panel(win)
+  if empty(panel)
     return ''
+  elseif Clickable()
+    return Bar.Render(panel, width, {}).text
+  endif
+  var title = width < (panel.log ? 36 : 24) ? panel.short : panel.title
+  if !empty(panel.pos)
+    title ..= ' ' .. panel.pos
   endif
   var room = width - strwidth(title) - 3
   var right = ''
-  for hint in hints
+  for hint in panel.hints
     var cells = strwidth(hint) + 2
     if cells <= room
       right = '  ' .. hint .. right
       room -= cells
     endif
   endfor
+  var detail = empty(panel.counts) ? panel.detail : 'E ' .. panel.counts.E .. '  W ' .. panel.counts.W
   var left = strwidth(detail) + 2 <= room ? ' ' .. detail : ''
-  var head = active ? '%#SimpleLineNormal#' : '%#SimpleLineInactive#'
-  var body = active ? '%#SimpleLineMid#' : '%#SimpleLineInactive#'
+  var head = panel.active ? '%#SimpleLineNormal#' : '%#SimpleLineInactive#'
+  var body = panel.active ? '%#SimpleLineMid#' : '%#SimpleLineInactive#'
   return head .. ' ' .. title .. ' ' .. body .. left .. '%=' .. right .. ' '
+enddef
+
+# Recompute the target on release. A redraw, job or window hook may have
+# changed the selection, list, buffer or pane since the button was pressed.
+def g:JVideDiagnosticHit(repeated: bool = false): list<number>
+  var point = getmousepos()
+  var win = point.winid
+  if win <= 0 || point.line != 0 || point.winrow != winheight(win) + 1
+      || getwinvar(win, '&statusline') !~# '^%!simpleline#\%(Active\|Inactive\)Statusline()$'
+      || mode(1) !=# 'n' || !empty(popup_list()) || !Clickable()
+    return []
+  endif
+  var panel = Panel(win)
+  if empty(panel)
+    return []
+  endif
+  var action = Bar.Render(panel, winwidth(win), point).action
+  if action <= 0 || (repeated && index(['‹', '›'], Bar.Name(action)) < 0)
+    return []
+  endif
+  return [action, win, winbufnr(win), win_getid(), bufnr(), b:changedtick, line('.'), col('.'),
+    panel.id, panel.tick, panel.idx, line('.', win), point.screenrow, point.screencol]
+enddef
+
+def g:JVideDiagnosticClick(press: list<number>)
+  if empty(press) || press !=# g:JVideDiagnosticHit()
+    return
+  endif
+  var name = Bar.Name(press[0])
+  var win = press[1]
+  var panel = Panel(win)
+  if panel.log
+    if name ==# '返回' || name ==# '关闭'
+      ReturnToSource()
+    elseif name ==# '预览' || name ==# '打开'
+      FromLog(name ==# '预览')
+    else
+      Step(name ==# '‹' ? -1 : 1)
+    endif
+  elseif name ==# '关闭'
+    execute panel.local ? 'lclose' : 'cclose'
+  elseif name ==# '日志'
+    BuildLog()
+  elseif name ==# '原终端'
+    execute panel.local ? 'JVideDiagnosticsShell!' : 'JVideDiagnosticsShell'
+  elseif name ==# '刷新'
+    execute panel.local ? 'JVideDiagnosticsRefresh!' : 'JVideDiagnosticsRefresh'
+  elseif name ==# '清除'
+    execute panel.local ? 'JVideDiagnosticsClear!' : 'JVideDiagnosticsClear'
+  elseif name ==# '预览' || name ==# '打开'
+    g:JVideVisitDiagnostic(panel.local, panel.idx, name ==# '预览')
+  else
+    var delta = name ==# '‹' ? -1 : 1
+    var idx = (panel.idx - 1 + delta + panel.total) % panel.total + 1
+    if panel.active
+      cursor(idx, 1)
+    else
+      g:JVideVisitDiagnostic(panel.local, idx, false)
+    endif
+  endif
 enddef
 
 def MarkLocations(rows: list<dict<any>>)

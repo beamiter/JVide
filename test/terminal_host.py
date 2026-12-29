@@ -470,7 +470,10 @@ function! SampleExit(timer) abort
   endif
   let terms = filter(popup_list(), {_,id -> getwinvar(id, '&buftype') ==# 'terminal'})
   if !empty(terms)
-    call echoraw('resized=' .. trim(popup_getoptions(terms[0]).title))
+    let title = trim(popup_getoptions(terms[0]).title)
+    if title =~# 'F8 返回' && strwidth(title) <= popup_getpos(terms[0]).core_width
+      call echoraw('resized=' .. title)
+    endif
   elseif mode() ==# 'n' && win_gettype() ==# ''
     call echoraw('editor=' .. getline(1) .. '/' .. v:errmsg .. '!')
   endif
@@ -482,7 +485,7 @@ autocmd VimEnter * call timer_start(80, function('SampleExit'), {'repeat': -1})
         self.send(b"echo check-failure; exit 7\r", "退出码 7".encode())
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 48, 0, 0))
         os.kill(self.proc.pid, signal.SIGWINCH)
-        self.send(b"", "resized=退出码 7  F8 返回".encode())
+        self.send(b"", "resized=退出码 7".encode())
         self.send(b"\x1b[19~", b"editor=initial/!")
         self.quit()
 

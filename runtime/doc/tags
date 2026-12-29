@@ -1207,6 +1207,7 @@ simpleterminal-commands	simpleterminal.txt	/*simpleterminal-commands*
 simpleterminal-mappings	simpleterminal.txt	/*simpleterminal-mappings*
 simpleterminal-options	simpleterminal.txt	/*simpleterminal-options*
 simpleterminal-remote	simpleterminal.txt	/*simpleterminal-remote*
+simpleterminal-title	simpleterminal.txt	/*simpleterminal-title*
 simpleterminal-workbench	simpleterminal.txt	/*simpleterminal-workbench*
 simpleterminal.txt	simpleterminal.txt	/*simpleterminal.txt*
 simpletree	simpletree.txt	/*simpletree*

@@ -41,15 +41,19 @@ export def Track(local: bool, owner: number, spec: dict<any>)
   endfor
   var marks: dict<dict<any>> = {}
   var paths: list<string> = []
+  var counts = {E: 0, W: 0}
   for row in spec.items
     var path = get(row, 'filename', '')
     add(paths, path)
     var kind = get(row, 'type', '')
+    if has_key(counts, kind)
+      counts[kind] += 1
+    endif
     if kind ==# 'E' || (kind ==# 'W' && !has_key(marks, path))
       marks[path] = {kind: kind, idx: len(paths)}
     endif
   endfor
-  stack[info.id] = {id: info.id, tick: info.changedtick, marks: marks,
+  stack[info.id] = {id: info.id, tick: info.changedtick, marks: marks, counts: counts,
     paths: paths, root: get(spec.context, 'root', ''), shell: Shell(spec.context)}
   if local
     setwinvar(win, 'jvide_location_history', stack)
